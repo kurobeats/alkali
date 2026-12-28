@@ -704,10 +704,30 @@ impl AlkaliApp {
         }
         let path_var = std::env::var("PATH").unwrap_or_default();
         self.wire.detected_editors = detect_editors_in_path(&path_var, |candidate| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(candidate)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(candidate)
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::metadata(candidate)
+                    .map(|m| {
+                        m.is_file()
+                            && candidate
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| {
+                                    matches!(
+                                        e.to_ascii_lowercase().as_str(),
+                                        "exe" | "bat" | "cmd" | "com"
+                                    )
+                                })
+                    })
+                    .unwrap_or(false)
+            }
         });
     }
 
