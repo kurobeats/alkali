@@ -70,9 +70,7 @@ pub struct ExtState {
     pub overdub: bool,
     pub sync_chase: bool,
     pub sync_status: String,
-    #[allow(dead_code)]
-    clock_ticks: u32,
-    mtc_pieces: [u8; 8],
+    pub sync: SyncChase,
     pub preset_name: String,
     beat_drag: Option<usize>,
     pub live_synth: std::sync::Arc<std::sync::Mutex<alkali_engine::LiveSynth>>,
@@ -103,8 +101,7 @@ impl ExtState {
             overdub: true,
             sync_chase: false,
             sync_status: String::new(),
-            clock_ticks: 0,
-            mtc_pieces: [0; 8],
+            sync: SyncChase::new(),
             preset_name: String::new(),
             beat_drag: None,
             live_synth: std::sync::Arc::new(std::sync::Mutex::new(alkali_engine::LiveSynth::new(
@@ -268,46 +265,151 @@ pub(crate) fn rewrite_media_paths(json: &str, dest: &std::path::Path) -> Result<
     serde_json::to_string(&value).map_err(|e| e.to_string())
 }
 
-// ---------- MIDI clock / MTC chase (pure) ----------
+// ---------- MIDI clock / MTC sync chase (pure state machine) ----------
 
-/// Feed one raw byte stream chunk; returns chased beat position when a
-/// clock tick (24ppqn) or a full MTC quarter-frame set completes.
-#[allow(dead_code)] // pending raw system-byte exposure in midi listener
-pub(crate) fn chase_bytes(ext: &mut ExtState, bytes: &[u8], bpm: f64) -> Option<f32> {
-    let mut result = None;
-    for &b in bytes {
-        match b {
-            0xFA => ext.clock_ticks = 0, // start
-            0xF8 => {
-                ext.clock_ticks += 1;
-                result = Some(ext.clock_ticks as f32 / 24.0);
-            }
-            0xF1 => {}
-            _ => {}
+/// Transport actions decoded from external MIDI sync bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SyncAction {
+    /// 0xFA: start from beat 0 (or SPP position if just received).
+    Start,
+    /// 0xFB: resume from current position.
+    Continue,
+    /// 0xFC: stop.
+    Stop,
+    /// Song Position Pointer / MTC while stopped: move cursor.
+    SetBeat(f32),
+    /// Clock/MTC position drifted from ours while playing: jump.
+    ChaseBeat(f32),
+}
+
+/// Pure decoder for MIDI clock (24 ppqn), transport (FA/FB/FC),
+/// Song Position Pointer (F2, 16th-note units) and MTC quarter
+/// frames (F1, 25 fps assumed). Feed raw system bytes plus our
+/// current beat/playing state; get transport actions back.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SyncChase {
+    clock_ticks: u32,
+    /// Beat position corresponding to clock_ticks = 0 anchor.
+    anchor_beat: f32,
+    running: bool,
+    spp_pending: Option<u8>,
+    mtc_pieces: [u8; 8],
+    mtc_seen: [bool; 8],
+    pending_mtc: Option<u8>,
+    /// Drift (beats) tolerated before a chase jump is emitted.
+    pub drift_threshold: f32,
+}
+
+impl SyncChase {
+    pub(crate) fn new() -> Self {
+        Self {
+            drift_threshold: 0.5,
+            ..Self::default()
         }
     }
-    // MTC quarter frames arrive as F1 xx pairs.
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == 0xF1 {
-            let piece = (bytes[i + 1] >> 4) & 0x07;
-            ext.mtc_pieces[piece as usize] = bytes[i + 1] & 0x0F;
-            if piece == 7 {
-                let p = ext.mtc_pieces;
-                let frames = p[0] | (p[1] << 4);
-                let secs = p[2] | (p[3] << 4);
-                let mins = p[4] | (p[5] << 4);
-                let hours = p[6] | ((p[7] & 0x01) << 4);
-                let total =
-                    hours as f64 * 3600.0 + mins as f64 * 60.0 + secs as f64 + frames as f64 / 25.0;
-                result = Some((total * bpm / 60.0) as f32);
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
+
+    fn clock_beat(&self) -> f32 {
+        self.anchor_beat + self.clock_ticks as f32 / 24.0
     }
-    result
+
+    pub(crate) fn feed(
+        &mut self,
+        bytes: &[u8],
+        playing: bool,
+        our_beat: f32,
+        bpm: f64,
+    ) -> Vec<SyncAction> {
+        if self.drift_threshold <= 0.0 {
+            self.drift_threshold = 0.5;
+        }
+        let mut actions = Vec::new();
+        for &b in bytes {
+            if self.spp_pending == Some(0xFF) && b < 0x80 {
+                self.spp_pending = Some(b);
+                continue;
+            }
+            if let Some(lsb) = self.spp_pending.take() {
+                if b < 0x80 {
+                    // SPP value in 16th notes; 4 per beat.
+                    let value = (lsb as u32) | ((b as u32) << 7);
+                    let beat = value as f32 / 4.0;
+                    self.anchor_beat = beat;
+                    self.clock_ticks = 0;
+                    actions.push(if playing {
+                        SyncAction::ChaseBeat(beat)
+                    } else {
+                        SyncAction::SetBeat(beat)
+                    });
+                    continue;
+                }
+                // Malformed: fall through and process b as status.
+            }
+            match b {
+                0xFA => {
+                    self.clock_ticks = 0;
+                    self.anchor_beat = 0.0;
+                    self.running = true;
+                    actions.push(SyncAction::Start);
+                }
+                0xFB => {
+                    self.running = true;
+                    actions.push(SyncAction::Continue);
+                }
+                0xFC => {
+                    self.running = false;
+                    actions.push(SyncAction::Stop);
+                }
+                0xF2 => {
+                    self.spp_pending = Some(0xFF); // sentinel: awaiting lsb
+                }
+                0xF8 => {
+                    if self.running || playing {
+                        self.clock_ticks += 1;
+                        if playing {
+                            let theirs = self.clock_beat();
+                            if (theirs - our_beat).abs() > self.drift_threshold {
+                                actions.push(SyncAction::ChaseBeat(theirs));
+                                // Re-anchor so we don't spam jumps.
+                                self.anchor_beat = theirs;
+                                self.clock_ticks = 0;
+                            }
+                        }
+                    }
+                }
+                0xF1 => {
+                    self.pending_mtc = Some(1);
+                }
+                _ if b < 0x80 && self.pending_mtc.is_some() => {
+                    self.pending_mtc = None;
+                    let piece = ((b >> 4) & 0x07) as usize;
+                    self.mtc_pieces[piece] = b & 0x0F;
+                    self.mtc_seen[piece] = true;
+                    if piece == 7 && self.mtc_seen.iter().all(|s| *s) {
+                        self.mtc_seen = [false; 8];
+                        let p = self.mtc_pieces;
+                        let frames = p[0] | (p[1] << 4);
+                        let secs = p[2] | (p[3] << 4);
+                        let mins = p[4] | (p[5] << 4);
+                        let hours = p[6] | ((p[7] & 0x01) << 4);
+                        let total = hours as f64 * 3600.0
+                            + mins as f64 * 60.0
+                            + secs as f64
+                            + frames as f64 / 25.0;
+                        let beat = (total * bpm / 60.0) as f32;
+                        if playing {
+                            if (beat - our_beat).abs() > self.drift_threshold {
+                                actions.push(SyncAction::ChaseBeat(beat));
+                            }
+                        } else {
+                            actions.push(SyncAction::SetBeat(beat));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        actions
+    }
 }
 
 impl AlkaliApp {
@@ -1229,10 +1331,49 @@ impl AlkaliApp {
     /// Chase external clock/MTC bytes from the MIDI listener's raw
     /// system-byte queue.
     pub(crate) fn chase_sync_bytes(&mut self, bytes: &[u8]) {
-        if let Some(beat) = chase_bytes(&mut self.ext, bytes, self.bpm) {
-            self.ext.sync_status = format!("Sync chase: beat {beat:.2}");
-            if self.ext.sync_chase {
-                self.cursor_beat = beat.clamp(0.0, self.project_beats());
+        let playing = self.player.is_some();
+        let our_beat = self.playhead_beat();
+        let actions = self.ext.sync.feed(bytes, playing, our_beat, self.bpm);
+        for action in actions {
+            match action {
+                SyncAction::Start => {
+                    self.ext.sync_status = "Sync: start".into();
+                    self.cursor_beat = 0.0;
+                    self.paused_beat = None;
+                    self.player = None;
+                    self.play_from_beat(0.0);
+                }
+                SyncAction::Continue => {
+                    self.ext.sync_status = "Sync: continue".into();
+                    if self.player.is_none() {
+                        let at = self.paused_beat.take().unwrap_or(self.cursor_beat);
+                        self.play_from_beat(at);
+                    }
+                }
+                SyncAction::Stop => {
+                    self.ext.sync_status = "Sync: stop".into();
+                    if self.player.is_some() {
+                        self.cursor_beat = self.playhead_beat();
+                        self.paused_beat = Some(self.cursor_beat);
+                        self.player = None;
+                        self.snapshot_slot = None;
+                    }
+                }
+                SyncAction::SetBeat(beat) => {
+                    let beat = beat.clamp(0.0, self.project_beats());
+                    self.ext.sync_status = format!("Sync position: beat {beat:.2}");
+                    self.cursor_beat = beat;
+                    self.paused_beat = Some(beat);
+                }
+                SyncAction::ChaseBeat(beat) => {
+                    let beat = beat.clamp(0.0, self.project_beats());
+                    self.ext.sync_status = format!("Sync chase jump: beat {beat:.2}");
+                    self.cursor_beat = beat;
+                    if self.player.is_some() {
+                        self.player = None;
+                        self.play_from_beat(beat);
+                    }
+                }
             }
         }
     }
@@ -1392,22 +1533,54 @@ mod tests {
 
     #[test]
     fn chase_clock_and_mtc() {
-        let mut ext = ExtState::load();
-        ext.clock_ticks = 0;
-        assert_eq!(chase_bytes(&mut ext, &[0xFA], 120.0), None);
-        let mut beat = None;
+        let mut sync = SyncChase::new();
+        assert_eq!(
+            sync.feed(&[0xFA], false, 0.0, 120.0),
+            vec![SyncAction::Start]
+        );
+        // 24 ticks = 1 beat; playing at beat 1 -> no drift jump.
+        let mut actions = Vec::new();
         for _ in 0..24 {
-            beat = chase_bytes(&mut ext, &[0xF8], 120.0);
+            actions = sync.feed(&[0xF8], true, 1.0, 120.0);
         }
-        assert_eq!(beat, Some(1.0));
-        // MTC: 00:00:02:00 at 25fps, 120bpm -> 4 beats.
+        assert!(actions.is_empty(), "{actions:?}");
+        // Drift: external at beat 2, we are at 0 -> chase.
+        let mut chase = Vec::new();
+        for _ in 0..24 {
+            chase.extend(sync.feed(&[0xF8], true, 0.0, 120.0));
+        }
+        assert!(
+            chase.iter().any(|a| matches!(a, SyncAction::ChaseBeat(_))),
+            "{chase:?}"
+        );
+        // SPP: 16 sixteenths = beat 4.
+        assert_eq!(
+            sync.feed(&[0xF2, 16, 0], false, 0.0, 120.0),
+            vec![SyncAction::SetBeat(4.0)]
+        );
+        // Continue / Stop.
+        assert_eq!(
+            sync.feed(&[0xFB], false, 4.0, 120.0),
+            vec![SyncAction::Continue]
+        );
+        assert_eq!(sync.feed(&[0xFC], true, 4.0, 120.0), vec![SyncAction::Stop]);
+        // MTC: 00:00:02:00 at 25fps, 120bpm -> beat 4 (stopped).
         let pieces = [0u8, 0, 2, 0, 0, 0, 0, 0];
         let mut bytes = Vec::new();
         for (i, v) in pieces.iter().enumerate() {
             bytes.push(0xF1);
             bytes.push(((i as u8) << 4) | v);
         }
-        assert_eq!(chase_bytes(&mut ext, &bytes, 120.0), Some(4.0));
+        assert_eq!(
+            sync.feed(&bytes, false, 0.0, 120.0),
+            vec![SyncAction::SetBeat(4.0)]
+        );
+        // MTC while playing in sync: no jump; out of sync: chase.
+        assert!(sync.feed(&bytes, true, 4.0, 120.0).is_empty());
+        assert_eq!(
+            sync.feed(&bytes, true, 0.0, 120.0),
+            vec![SyncAction::ChaseBeat(4.0)]
+        );
     }
 
     #[test]

@@ -67,6 +67,7 @@ end with something playable.
 - DirectX plug-ins, ReWire, WMA/RM/PCA codecs, Yamaha OPT (dead formats;
   note them in docs, don't build them)
 - Bundled commercial loop libraries
+- CD burning (cue/disc image + ripping stay; burning is OS territory)
 - Video functionality: video scoring track, frame-accurate preview, video
   mux/thumbnails (deferred — Alkali is an audio DAW; legacy ffmpeg helper
   paths remain optional and untested)
@@ -107,4 +108,7 @@ end with something playable.
 - [x] Time signatures 1..99 / 1..32, beatmapper editor, plugin state/presets, surround XY keyframes + LFE env
 - [x] release.yml aligned with CI (Linux+Windows)
 - [ ] Hardware acceptance: real audio/MIDI devices, real CLAP/VST3 plugins, Windows GUI
-- [ ] CD burning (detection only); VST2; native editor on Windows/macOS
+- [ ] VST2; native editor on Windows/macOS
+- [x] Session-snapshot live edits during playback (block-boundary swap, crossfade, FX/insert state carried over)
+- [x] Streaming plug-in latency compensation (per-track delay lines, metronome delayed)
+- [x] Sync-chase transport: MIDI Start/Continue/Stop/SPP, clock + MTC chase

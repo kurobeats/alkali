@@ -10,12 +10,14 @@ pub mod devices;
 pub mod live;
 pub mod recording;
 pub mod streaming;
-pub use devices::{list_input_devices, list_output_devices, AudioSettings, DeviceInfo};
+pub use devices::{
+    list_input_devices, list_output_devices, output_sample_rate, AudioSettings, DeviceInfo,
+};
 pub use live::{LiveInstrument, LiveSynth};
 pub use recording::{RecordBuffer, Recorder, Take};
 pub use streaming::{
-    BlockMixer, ChainParams, FxChainState, MixBus, MixTrack, PitchShiftState, RingDrainer,
-    RingFiller, StreamingPlayer, TrackInsert,
+    snapshot_slot, BlockMixer, ChainParams, FxChainState, MixBus, MixTrack, PitchShiftState,
+    RingDrainer, RingFiller, SnapshotMixer, SnapshotSlot, StreamingPlayer, TrackInsert,
 };
 
 pub struct Player {

@@ -3,7 +3,7 @@
 //! the cpal callback only drains the ring — no allocation, no locks.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 
@@ -204,6 +204,17 @@ pub struct MixTrack {
     pub conv_decay_seconds: f32,
     /// Optional insert processor; see [`TrackInsert`].
     pub insert: Option<TrackInsert>,
+    /// Stable identity (e.g. project track index) used to carry FX
+    /// state and the insert instance across snapshot swaps.
+    /// `usize::MAX` = anonymous (matched by position).
+    pub id: usize,
+    /// Plug-in latency compensation: delay this track (post-insert,
+    /// so master, bus sends and sidechain source all shift together)
+    /// by this many frames. Set to `max_insert_latency - own_latency`.
+    pub delay_frames: usize,
+    /// Latency reported by this track's insert, in frames (0 = none).
+    /// Informational; the GUI uses it to compute `delay_frames`.
+    pub insert_latency_frames: usize,
 }
 
 impl MixTrack {
@@ -222,6 +233,9 @@ impl MixTrack {
             conv_mix: 0.0,
             conv_decay_seconds: 1.0,
             insert: None,
+            id: usize::MAX,
+            delay_frames: 0,
+            insert_latency_frames: 0,
         }
     }
 }
@@ -297,9 +311,14 @@ pub struct BlockMixer {
     /// map, or `project_bpm` when no markers are set. Empty (or
     /// all-zero) bypasses the shifter entirely.
     pub key_env: Vec<(f32, f32)>,
+    /// Overall insert latency the graph is compensating for; the
+    /// metronome is delayed by this so clicks align with tracks.
+    pub latency_frames: usize,
     states: Vec<FxChainState>,
     conv_states: Vec<ConvState>,
     sidechain_envs: Vec<f32>,
+    delay_lines: Vec<Vec<f32>>,
+    delay_idx: Vec<usize>,
     track_bufs: Vec<Vec<f32>>,
     duck_bufs: Vec<Vec<f32>>,
     bus_states: Vec<FxChainState>,
@@ -352,9 +371,12 @@ impl BlockMixer {
             project_bpm: 120.0,
             tempo_markers: Vec::new(),
             key_env: Vec::new(),
+            latency_frames: 0,
             states: Vec::new(),
             conv_states: Vec::new(),
             sidechain_envs: Vec::new(),
+            delay_lines: Vec::new(),
+            delay_idx: Vec::new(),
             track_bufs: Vec::new(),
             duck_bufs: Vec::new(),
             bus_states: Vec::new(),
@@ -386,6 +408,8 @@ impl BlockMixer {
             track.conv_decay_seconds,
         ));
         self.sidechain_envs.push(0.0);
+        self.delay_lines.push(Vec::new());
+        self.delay_idx.push(0);
         self.track_bufs.push(Vec::new());
         self.duck_bufs.push(Vec::new());
         self.tracks.push(track);
@@ -446,6 +470,9 @@ impl BlockMixer {
             s.reset();
         }
         self.sidechain_envs.fill(0.0);
+        for line in &mut self.delay_lines {
+            line.fill(0.0);
+        }
         self.bus.reset();
         self.pitch.reset();
         self.metro_click_remaining = 0;
@@ -617,6 +644,8 @@ impl BlockMixer {
                 self.tracks[i].conv_decay_seconds,
             ));
             self.sidechain_envs.push(0.0);
+            self.delay_lines.push(Vec::new());
+            self.delay_idx.push(0);
             self.track_bufs.push(Vec::new());
             self.duck_bufs.push(Vec::new());
         }
@@ -714,6 +743,29 @@ impl BlockMixer {
             if let Some(insert) = track.insert.as_mut() {
                 insert(&mut self.track_bufs[i]);
             }
+            // Latency compensation delay line (post-insert).
+            let delay = track.delay_frames;
+            if delay > 0 {
+                let cap = delay * 2;
+                if self.delay_lines[i].len() != cap {
+                    self.delay_lines[i] = vec![0.0; cap];
+                    self.delay_idx[i] = 0;
+                }
+                let mut idx = self.delay_idx[i] % delay;
+                for f in 0..frames {
+                    let l = self.track_bufs[i][f * 2];
+                    let r = self.track_bufs[i][f * 2 + 1];
+                    self.track_bufs[i][f * 2] = self.delay_lines[i][idx * 2];
+                    self.track_bufs[i][f * 2 + 1] = self.delay_lines[i][idx * 2 + 1];
+                    self.delay_lines[i][idx * 2] = l;
+                    self.delay_lines[i][idx * 2 + 1] = r;
+                    idx = (idx + 1) % delay;
+                }
+                self.delay_idx[i] = idx;
+            } else if !self.delay_lines[i].is_empty() {
+                self.delay_lines[i].clear();
+                self.delay_idx[i] = 0;
+            }
         }
 
         // 2. Sidechain ducking. Gains are computed for every track
@@ -805,7 +857,11 @@ impl BlockMixer {
         if self.metronome {
             let click_len = ((self.sample_rate as f32 * 0.03) as usize).max(1);
             for f in 0..frames {
-                let mapped = self.map_frame(start_frame + f);
+                // Clicks delayed by the compensated insert latency so
+                // they align with the (delayed) tracks.
+                let mapped = self
+                    .map_frame(start_frame + f)
+                    .saturating_sub(self.latency_frames);
                 let beat = self.musical_beat_with(&markers, mapped, self.bpm);
                 let floor = beat.floor() as i64;
                 let contiguous = self.metro_last_frame == Some(mapped.wrapping_sub(1));
@@ -881,6 +937,161 @@ impl BlockMixer {
                 }
             }
         }
+    }
+}
+
+impl BlockMixer {
+    /// Carry DSP state (FX chains, convolution, sidechain envelopes,
+    /// delay lines, bus state, pitch shifter, metronome) and insert
+    /// instances over from a previous snapshot, matching tracks by
+    /// `id` (position when anonymous) and buses by name. Params come
+    /// from `self`; only state moves. Used on snapshot swap so tails
+    /// and plug-in instances survive live edits.
+    pub fn adopt_state_from(&mut self, old: &mut BlockMixer) {
+        self.sync_state_vecs();
+        old.sync_state_vecs();
+        for (i, track) in self.tracks.iter_mut().enumerate() {
+            let j = if track.id != usize::MAX {
+                old.tracks.iter().position(|o| o.id == track.id)
+            } else if i < old.tracks.len() {
+                Some(i)
+            } else {
+                None
+            };
+            let Some(j) = j else { continue };
+            std::mem::swap(&mut self.states[i], &mut old.states[j]);
+            std::mem::swap(&mut self.conv_states[i], &mut old.conv_states[j]);
+            self.sidechain_envs[i] = old.sidechain_envs[j];
+            std::mem::swap(&mut self.delay_lines[i], &mut old.delay_lines[j]);
+            self.delay_idx[i] = old.delay_idx[j];
+            if old.tracks[j].insert.is_some() {
+                // Keep the running plug-in instance; drop the fresh one.
+                track.insert = old.tracks[j].insert.take();
+                track.insert_latency_frames = old.tracks[j].insert_latency_frames;
+            }
+        }
+        for (i, bus) in self.buses.iter().enumerate() {
+            if let Some(j) = old.buses.iter().position(|o| o.name == bus.name) {
+                std::mem::swap(&mut self.bus_states[i], &mut old.bus_states[j]);
+            }
+        }
+        std::mem::swap(&mut self.bus, &mut old.bus);
+        std::mem::swap(&mut self.pitch, &mut old.pitch);
+        self.metro_click_remaining = old.metro_click_remaining;
+        self.metro_click_total = old.metro_click_total;
+        self.metro_click_freq = old.metro_click_freq;
+        self.metro_click_amp = old.metro_click_amp;
+        self.metro_last_frame = old.metro_last_frame;
+        self.metro_last_beat_floor = old.metro_last_beat_floor;
+    }
+
+    /// Max insert latency across tracks, in frames.
+    pub fn max_insert_latency(&self) -> usize {
+        self.tracks
+            .iter()
+            .map(|t| t.insert_latency_frames)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Set per-track compensation delays from insert latencies:
+    /// every track delayed by `max - own`, metronome by `max`.
+    /// Returns the max latency.
+    pub fn apply_latency_compensation(&mut self) -> usize {
+        let max = self.max_insert_latency();
+        for track in &mut self.tracks {
+            track.delay_frames = max.saturating_sub(track.insert_latency_frames);
+        }
+        self.latency_frames = max;
+        max
+    }
+}
+
+/// Shared slot the GUI posts rebuilt mixer snapshots into; the
+/// producer installs them at a block boundary.
+pub type SnapshotSlot = Arc<Mutex<Option<BlockMixer>>>;
+
+pub fn snapshot_slot() -> SnapshotSlot {
+    Arc::new(Mutex::new(None))
+}
+
+/// Mixer source with session-snapshot live edits: renders from the
+/// current [`BlockMixer`], checks the slot between blocks, and on a
+/// new snapshot crossfades (equal-power, `fade_frames`) from old to
+/// new at the same frame position, carrying DSP state/inserts over
+/// via [`BlockMixer::adopt_state_from`].
+pub struct SnapshotMixer {
+    current: BlockMixer,
+    fading: Option<(BlockMixer, usize)>,
+    slot: SnapshotSlot,
+    frame: usize,
+    fade_frames: usize,
+    scratch: Vec<f32>,
+    pub swaps: usize,
+}
+
+impl SnapshotMixer {
+    pub fn new(mixer: BlockMixer, slot: SnapshotSlot, start_frame: usize) -> Self {
+        Self {
+            current: mixer,
+            fading: None,
+            slot,
+            frame: start_frame,
+            fade_frames: 128,
+            scratch: Vec::new(),
+            swaps: 0,
+        }
+    }
+    pub fn set_fade_frames(&mut self, frames: usize) {
+        self.fade_frames = frames;
+    }
+    pub fn frame(&self) -> usize {
+        self.frame
+    }
+    /// Install a pending snapshot now (also done automatically in
+    /// `process_block`). Returns true if one was installed.
+    pub fn poll_snapshot(&mut self) -> bool {
+        let pending = self.slot.try_lock().ok().and_then(|mut s| s.take());
+        match pending {
+            Some(mut next) => {
+                next.adopt_state_from(&mut self.current);
+                let old = std::mem::replace(&mut self.current, next);
+                self.fading = if self.fade_frames > 0 {
+                    Some((old, 0))
+                } else {
+                    None
+                };
+                self.swaps += 1;
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn process_block(&mut self, out: &mut [f32]) {
+        self.poll_snapshot();
+        let frames = out.len() / 2;
+        self.current.process_block(out, self.frame);
+        if let Some((old, done)) = &mut self.fading {
+            let n = (self.fade_frames - *done).min(frames);
+            if n > 0 {
+                self.scratch.resize(n * 2, 0.0);
+                old.process_block(&mut self.scratch[..n * 2], self.frame);
+                for f in 0..n {
+                    let t = (*done + f) as f32 / self.fade_frames as f32;
+                    let (g_old, g_new) = (
+                        (t * std::f32::consts::FRAC_PI_2).cos(),
+                        (t * std::f32::consts::FRAC_PI_2).sin(),
+                    );
+                    out[f * 2] = self.scratch[f * 2] * g_old + out[f * 2] * g_new;
+                    out[f * 2 + 1] = self.scratch[f * 2 + 1] * g_old + out[f * 2 + 1] * g_new;
+                }
+                *done += n;
+            }
+            if *done >= self.fade_frames {
+                self.fading = None;
+            }
+        }
+        self.frame += frames;
     }
 }
 

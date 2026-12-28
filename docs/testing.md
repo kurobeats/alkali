@@ -6,8 +6,8 @@ hardware or third-party tools.
 
 ## Test layout and current counts
 
-The workspace has **387 `#[test]` functions** in the current tree (counted
-2026-12-28; 386 run by default and 1 slow Hybrid golden test is `#[ignore]`d)
+The workspace has **390 `#[test]` functions** in the current tree (counted
+2026-12-28; 389 run by default and 1 slow Hybrid golden test is `#[ignore]`d)
 split between unit tests beside the source and integration tests under each
 crate's `tests/` directory. Recount with
 `grep -rn '#\[test\]' crates apps --include='*.rs' | wc -l` or
@@ -18,14 +18,14 @@ crate's `tests/` directory. Recount with
 | `alkali-core` | 5 | `crates/core/tests/core_contracts.rs` (19) | 24 |
 | `alkali-audiofile` | `lib.rs` (4), `decode.rs` (7) | `analysis.rs` (10), `dsp.rs` (3), `encoders.rs` (9), `fuzz.rs` (3), `wav.rs` (16), `wav24.rs` (5) | 57 |
 | `alkali-stretch` | 7 | `crates/stretch/tests/stretch_integration.rs` (26) | 33 |
-| `alkali-engine` | 19 | `engine_integration.rs` (26), `new_features.rs` (13), `streaming.rs` (7) | 65 |
+| `alkali-engine` | 19 | `engine_integration.rs` (26), `new_features.rs` (13), `streaming.rs` (10) | 68 |
 | `alkali-midi` | 3 | `audio.rs` (5), `fuzz.rs` (3), `input.rs` (4), `musicxml.rs` (8), `ports.rs` (1), `render.rs` (9), `smf.rs` (18), `soundfont.rs` (2) | 53 |
 | `alkali-plugins` | 1 | `discovery.rs` (5), `errors.rs` (6), `instrument.rs` (4), `instance.rs` (12) | 28 |
 | `alkali-project` | 1 | `fuzz.rs` (3), `legacy_contracts.rs` (35) | 39 |
 | `alkali-ui` | 0 | none | 0 |
 | `alkali` (app) | `main.rs` (7), `gui.rs` (38), `gui_ext.rs` (5) | `cli.rs` (22), `mcp.rs` (14), `golden.rs` (2) | 88 |
 | `xtask` | 0 | none | 0 |
-| **Total** | **97** | **290** | **387** |
+| **Total** | **97** | **293** | **390** |
 
 What the suites cover:
 

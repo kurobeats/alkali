@@ -211,3 +211,106 @@ fn track_insert_processes_block() {
     mixer.process_block(&mut out, 0);
     assert!(out.iter().all(|s| (*s - (0.5f32).tanh()).abs() < 1e-6));
 }
+
+#[test]
+fn latency_compensation_aligns_insert_track() {
+    // Track A has a fake insert delaying 100 frames, reporting
+    // latency 100. Track B is dry. After compensation both impulses
+    // land at frame 100.
+    let sr = 44_100;
+    let mut impulse = vec![0.0f32; 512 * 2];
+    impulse[0] = 0.5;
+    impulse[1] = 0.5;
+    let mut mixer = BlockMixer::new(sr);
+    mixer.master_gain = 1.0;
+    let mut a = MixTrack::new(Arc::from(impulse.clone().into_boxed_slice()));
+    a.insert_latency_frames = 100;
+    let mut line = vec![0.0f32; 200];
+    let mut idx = 0usize;
+    a.insert = Some(Box::new(move |buf: &mut [f32]| {
+        for f in 0..buf.len() / 2 {
+            let (l, r) = (buf[f * 2], buf[f * 2 + 1]);
+            buf[f * 2] = line[idx * 2];
+            buf[f * 2 + 1] = line[idx * 2 + 1];
+            line[idx * 2] = l;
+            line[idx * 2 + 1] = r;
+            idx = (idx + 1) % 100;
+        }
+    }));
+    mixer.add_track(a);
+    mixer.add_track(MixTrack::new(Arc::from(impulse.into_boxed_slice())));
+    assert_eq!(mixer.apply_latency_compensation(), 100);
+    assert_eq!(mixer.tracks[0].delay_frames, 0);
+    assert_eq!(mixer.tracks[1].delay_frames, 100);
+    let mut out = vec![0.0f32; 512 * 2];
+    mixer.process_block(&mut out, 0);
+    let peak_frame = (0..512)
+        .max_by(|&x, &y| out[x * 2].abs().partial_cmp(&out[y * 2].abs()).unwrap())
+        .unwrap();
+    assert_eq!(peak_frame, 100, "both impulses aligned at 100");
+    assert!(out[0].abs() < 0.01, "nothing at frame 0: {}", out[0]);
+}
+
+#[test]
+fn snapshot_swap_crossfades_and_preserves_position() {
+    use alkali_engine::streaming::{snapshot_slot, SnapshotMixer};
+    let sr = 44_100;
+    let dc = |v: f32| -> Arc<[f32]> { Arc::from(vec![v; 8192 * 2].into_boxed_slice()) };
+    let mut m1 = BlockMixer::new(sr);
+    m1.add_track(MixTrack::new(dc(0.2)));
+    let slot = snapshot_slot();
+    let mut snap = SnapshotMixer::new(m1, slot.clone(), 0);
+    snap.set_fade_frames(128);
+    let mut out = vec![0.0f32; 512 * 2];
+    snap.process_block(&mut out);
+    assert_eq!(snap.frame(), 512);
+    // Post an edit: louder track.
+    let mut m2 = BlockMixer::new(sr);
+    let mut t = MixTrack::new(dc(0.8));
+    t.id = 7;
+    m2.add_track(t);
+    *slot.lock().unwrap() = Some(m2);
+    snap.process_block(&mut out);
+    assert_eq!(snap.swaps, 1);
+    assert_eq!(snap.frame(), 1024, "position preserved across swap");
+    // Crossfade is monotonic-ish and ends at the new level (tanh).
+    assert!(out[0] < out[127 * 2] && out[127 * 2] < out[511 * 2] + 0.01);
+    assert!((out[511 * 2] - 0.8f32.tanh()).abs() < 0.05);
+    // No click: max step during fade is small.
+    let max_step = out
+        .chunks(2)
+        .map(|f| f[0])
+        .collect::<Vec<_>>()
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_step < 0.05, "max step {max_step}");
+}
+
+#[test]
+fn snapshot_adopt_carries_insert_instance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sr = 44_100;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let mut old = BlockMixer::new(sr);
+    let mut t = MixTrack::new(Arc::from(vec![0.1f32; 1024].into_boxed_slice()));
+    t.id = 3;
+    t.insert = Some(Box::new(move |_buf: &mut [f32]| {
+        c.fetch_add(1, Ordering::Relaxed);
+    }));
+    old.add_track(t);
+    let mut out = vec![0.0f32; 256];
+    old.process_block(&mut out, 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    // New snapshot with a fresh (different) insert for same id:
+    // adopt must keep the running instance.
+    let mut next = BlockMixer::new(sr);
+    let mut t2 = MixTrack::new(Arc::from(vec![0.1f32; 1024].into_boxed_slice()));
+    t2.id = 3;
+    t2.insert = Some(Box::new(|_buf: &mut [f32]| panic!("fresh insert used")));
+    next.add_track(t2);
+    next.adopt_state_from(&mut old);
+    next.process_block(&mut out, 128);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}

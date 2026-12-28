@@ -152,6 +152,16 @@ pub fn list_input_devices() -> Vec<DeviceInfo> {
     list_devices(true)
 }
 
+/// Sample rate the output stream would run at for `settings`
+/// (same config choice as playback), or `None` headless. Lets the
+/// GUI build a mixer snapshot at the device rate before starting.
+pub fn output_sample_rate(settings: &AudioSettings) -> Option<u32> {
+    let device = find_output_device(settings)?;
+    choose_config(&device, settings, false)
+        .ok()
+        .map(|(_, _, r)| r)
+}
+
 pub(crate) fn find_output_device(settings: &AudioSettings) -> Option<cpal::Device> {
     let host = cpal::default_host();
     if let Some(name) = &settings.output_device {
