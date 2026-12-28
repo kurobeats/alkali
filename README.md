@@ -98,4 +98,4 @@ is organised as small crates — `core`, `audiofile`, `stretch`, `engine`,
 
 ## Licence
 
-MIT OR Apache-2.0.
+GPL-3.0. See [LICENSE](LICENSE).
