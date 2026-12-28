@@ -116,8 +116,8 @@ pub(crate) fn detect_editors_in_path(
         if found.iter().any(|(name, _)| name == display) {
             continue;
         }
-        for dir in path_var.split(':').filter(|d| !d.is_empty()) {
-            let candidate = std::path::Path::new(dir).join(program);
+        for dir in std::env::split_paths(path_var).filter(|d| !d.as_os_str().is_empty()) {
+            let candidate = dir.join(program);
             if exists(&candidate) {
                 found.push((
                     display.to_string(),
@@ -926,16 +926,25 @@ mod tests {
 
     #[test]
     fn detect_editors_scans_path() {
-        let found = detect_editors_in_path("/usr/bin:/opt/tools", |p| {
-            p == std::path::Path::new("/opt/tools/audacity")
-                || p == std::path::Path::new("/usr/bin/vlc")
+        let path_var = std::env::join_paths(["/usr/bin", "/opt/tools"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let audacity = std::path::Path::new("/opt/tools")
+            .join("audacity")
+            .to_string_lossy()
+            .into_owned();
+        let vlc = std::path::Path::new("/usr/bin")
+            .join("vlc")
+            .to_string_lossy()
+            .into_owned();
+        let found = detect_editors_in_path(&path_var, |p| {
+            p == std::path::Path::new("/opt/tools").join("audacity")
+                || p == std::path::Path::new("/usr/bin").join("vlc")
         });
         assert_eq!(
             found,
-            vec![
-                ("Audacity".to_string(), "/opt/tools/audacity".to_string()),
-                ("VLC".to_string(), "/usr/bin/vlc".to_string()),
-            ]
+            vec![("Audacity".to_string(), audacity), ("VLC".to_string(), vlc)]
         );
     }
 
