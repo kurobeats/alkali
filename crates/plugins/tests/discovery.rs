@@ -126,7 +126,9 @@ fn search_paths_without_home_keeps_system_dirs() {
 fn search_paths_splits_clap_path_and_ignores_empty_entries() {
     let _lock = env_lock();
     let home = TempDir::new("home-clap-path");
-    let _env = EnvGuard::set(Some(home.path()), Some("::/opt/clap-one::/opt/clap-two:"));
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let clap_path = format!("{sep}{sep}/opt/clap-one{sep}{sep}/opt/clap-two{sep}");
+    let _env = EnvGuard::set(Some(home.path()), Some(&clap_path));
 
     let paths = search_paths();
 
