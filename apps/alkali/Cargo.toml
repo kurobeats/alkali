@@ -1,0 +1,20 @@
+[package]
+name = "alkali"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alkali-core = { path = "../../crates/core" }
+alkali-audiofile = { path = "../../crates/audiofile" }
+alkali-stretch = { path = "../../crates/stretch" }
+eframe = "0.34"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+alkali-engine = { path = "../../crates/engine" }
+taktus = "0.1"
+alkali-midi = { path = "../../crates/midi" }
+alkali-plugins = { path = "../../crates/plugins" }
+alkali-project = { path = "../../crates/project" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+egui_dock = "0.19"

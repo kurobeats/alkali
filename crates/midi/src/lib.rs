@@ -1,0 +1,369 @@
+//! Standard MIDI File parsing and a small built-in synth, so MIDI
+//! tracks sound without plug-ins.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Note {
+    pub start_beat: f64,
+    pub length_beats: f64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub channel: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MidiFile {
+    pub notes: Vec<Note>,
+    pub tempo_bpm: Option<f64>,
+    pub beats: f64,
+}
+
+fn read_vlq(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    loop {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        value = (value << 7) | (b & 0x7f) as u32;
+        if b & 0x80 == 0 { return Some(value); }
+    }
+}
+
+/// Parse a format 0/1 Standard MIDI File. Tempo map is flattened to
+/// the first tempo event; note timing is in beats (quarter notes).
+pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
+    if bytes.get(0..4)? != b"MThd" { return None; }
+    let header_len = u32::from_be_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let division = u16::from_be_bytes(bytes.get(12..14)?.try_into().ok()?) as f64;
+    if division == 0.0 || division >= 0x8000 as f64 { return None; }
+    let mut pos = 8 + header_len;
+    let mut out = MidiFile::default();
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let track = bytes.get(pos + 8..pos + 8 + len)?;
+        pos += 8 + len;
+        if id != b"MTrk" { continue; }
+        let mut p = 0usize;
+        let mut tick = 0u32;
+        let mut running: Option<u8> = None;
+        let mut active: Vec<(u8, u8, u32, u8)> = Vec::new(); // ch, pitch, start, vel
+        while p < track.len() {
+            tick += read_vlq(track, &mut p)?;
+            let mut status = *track.get(p)?;
+            if status & 0x80 != 0 {
+                p += 1;
+                if status < 0xf0 { running = Some(status); }
+            } else {
+                status = running?;
+            }
+            match status {
+                0x80..=0x8f | 0x90..=0x9f => {
+                    let pitch = *track.get(p)?;
+                    let vel = *track.get(p + 1)?;
+                    p += 2;
+                    let ch = status & 0x0f;
+                    if status & 0xf0 == 0x90 && vel > 0 {
+                        active.push((ch, pitch, tick, vel));
+                    } else if let Some(idx) = active.iter().position(|&(c, n, _, _)| c == ch && n == pitch) {
+                        let (c, n, start, v) = active.remove(idx);
+                        out.notes.push(Note {
+                            start_beat: start as f64 / division,
+                            length_beats: ((tick - start) as f64 / division).max(0.05),
+                            pitch: n, velocity: v, channel: c,
+                        });
+                    }
+                }
+                0xa0..=0xbf | 0xe0..=0xef => { p += 2; }
+                0xc0..=0xdf => { p += 1; }
+                0xff => {
+                    let meta = *track.get(p)?;
+                    p += 1;
+                    let mlen = read_vlq(track, &mut p)? as usize;
+                    if meta == 0x51 && mlen == 3 && out.tempo_bpm.is_none() {
+                        let mpqn = ((track[p] as u32) << 16) | ((track[p + 1] as u32) << 8) | track[p + 2] as u32;
+                        if mpqn > 0 { out.tempo_bpm = Some(60_000_000.0 / mpqn as f64); }
+                    }
+                    p += mlen;
+                }
+                0xf0 | 0xf7 => {
+                    let slen = read_vlq(track, &mut p)? as usize;
+                    p += slen;
+                }
+                _ => return None,
+            }
+        }
+        out.beats = out.beats.max(tick as f64 / division);
+    }
+    out.notes.sort_by(|a, b| a.start_beat.partial_cmp(&b.start_beat).unwrap());
+    Some(out)
+}
+
+fn note_hz(pitch: u8) -> f64 {
+    440.0 * 2f64.powf((pitch as f64 - 69.0) / 12.0)
+}
+
+/// Render notes to interleaved stereo with a simple two-oscillator
+/// synth (sine + triangle-ish harmonic, exponential decay envelope).
+/// Channel 9 (drums) renders as short noise/sine hits by pitch class.
+pub fn render(notes: &[Note], bpm: f64, sample_rate: u32, total_beats: f64) -> Vec<f32> {
+    let frames = (total_beats * 60.0 / bpm * sample_rate as f64) as usize;
+    let mut out = vec![0.0f32; frames * 2];
+    let frames_per_beat = sample_rate as f64 * 60.0 / bpm;
+    let mut noise_state = 0x2545_f491u32;
+    let mut noise = move || {
+        noise_state ^= noise_state << 13;
+        noise_state ^= noise_state >> 17;
+        noise_state ^= noise_state << 5;
+        (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    for note in notes {
+        let start = (note.start_beat * frames_per_beat) as usize;
+        let len = (note.length_beats * frames_per_beat) as usize;
+        let gain = note.velocity as f32 / 127.0 * 0.35;
+        let freq = note_hz(note.pitch);
+        for i in 0..len {
+            let f = start + i;
+            if f >= frames { break; }
+            let t = i as f64 / sample_rate as f64;
+            let env = (-t * 3.0).exp() as f32 * (1.0 - (-t * 200.0).exp() as f32);
+            let v = if note.channel == 9 {
+                if note.pitch <= 36 {
+                    (2.0 * std::f64::consts::PI * 60.0 * t).sin() as f32 * (-t * 25.0).exp() as f32
+                } else {
+                    noise() * (-t * 60.0).exp() as f32 * 0.7
+                }
+            } else {
+                ((2.0 * std::f64::consts::PI * freq * t).sin()
+                    + 0.3 * (4.0 * std::f64::consts::PI * freq * t).sin()
+                    + 0.1 * (6.0 * std::f64::consts::PI * freq * t).sin()) as f32
+                    * env
+            };
+            out[f * 2] += v * gain;
+            out[f * 2 + 1] += v * gain;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_smf() -> Vec<u8> {
+        // Format 0, 480 ppq, one note C4 for one beat at 120 BPM.
+        let mut track = Vec::new();
+        track.extend([0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20]); // 500000 mpqn
+        track.extend([0x00, 0x90, 60, 100]);
+        track.extend([0x83, 0x60, 0x80, 60, 0]); // delta 480
+        track.extend([0x00, 0xff, 0x2f, 0x00]);
+        let mut out = Vec::new();
+        out.extend(b"MThd");
+        out.extend(6u32.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+        out.extend(1u16.to_be_bytes());
+        out.extend(480u16.to_be_bytes());
+        out.extend(b"MTrk");
+        out.extend((track.len() as u32).to_be_bytes());
+        out.extend(track);
+        out
+    }
+
+    #[test]
+    fn parses_note_and_tempo() {
+        let midi = parse_smf(&tiny_smf()).unwrap();
+        assert_eq!(midi.notes.len(), 1);
+        assert_eq!(midi.notes[0].pitch, 60);
+        assert!((midi.notes[0].length_beats - 1.0).abs() < 0.01);
+        assert!((midi.tempo_bpm.unwrap() - 120.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn synth_renders_audible() {
+        let midi = parse_smf(&tiny_smf()).unwrap();
+        let audio = render(&midi.notes, 120.0, 44_100, 4.0);
+        assert_eq!(audio.len(), 44_100 * 2 * 2);
+        assert!(audio.iter().any(|s| s.abs() > 0.05));
+    }
+}
+
+/// List external MIDI input/output port names (midir, MIT).
+pub fn list_ports() -> (Vec<String>, Vec<String>) {
+    let inputs = midir::MidiInput::new("alkali")
+        .map(|m| m.ports().iter().filter_map(|p| m.port_name(p).ok()).collect())
+        .unwrap_or_default();
+    let outputs = midir::MidiOutput::new("alkali")
+        .map(|m| m.ports().iter().filter_map(|p| m.port_name(p).ok()).collect())
+        .unwrap_or_default();
+    (inputs, outputs)
+}
+
+/// Send MIDI clock (24 ppqn) + start/stop to first output for `beats`.
+pub fn send_clock(bpm: f64, beats: u32) -> Result<String, String> {
+    let out = midir::MidiOutput::new("alkali").map_err(|e| e.to_string())?;
+    let ports = out.ports();
+    let port = ports.first().ok_or("no MIDI output ports")?;
+    let name = out.port_name(port).unwrap_or_default();
+    let mut conn = out.connect(port, "alkali-clock").map_err(|e| e.to_string())?;
+    let interval = std::time::Duration::from_secs_f64(60.0 / bpm / 24.0);
+    std::thread::spawn(move || {
+        let _ = conn.send(&[0xfa]);
+        for _ in 0..beats * 24 {
+            let _ = conn.send(&[0xf8]);
+            std::thread::sleep(interval);
+        }
+        let _ = conn.send(&[0xfc]);
+    });
+    Ok(name)
+}
+
+/// Send MTC quarter-frame messages for `seconds` at 25fps.
+pub fn send_mtc(seconds: u32) -> Result<String, String> {
+    let out = midir::MidiOutput::new("alkali").map_err(|e| e.to_string())?;
+    let ports = out.ports();
+    let port = ports.first().ok_or("no MIDI output ports")?;
+    let name = out.port_name(port).unwrap_or_default();
+    let mut conn = out.connect(port, "alkali-mtc").map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        // Full-frame SysEx then quarter frames: F1 0n / F1 1n ...
+        let _ = conn.send(&[0xf0, 0x7f, 0x7f, 0x01, 0x01, 0x01, 0, 0, 0, 0, 0xf7]);
+        let start = std::time::Instant::now();
+        let mut piece = 0u8;
+        while start.elapsed().as_secs() < seconds as u64 {
+            let elapsed = start.elapsed().as_secs_f64();
+            let frames = (elapsed * 25.0) as u32;
+            let ff = (frames % 25) as u8;
+            let ss = ((frames / 25) % 60) as u8;
+            let mm = ((frames / 1500) % 60) as u8;
+            let hh = ((frames / 90000) % 24) as u8;
+            let values = [ff & 0x0f, ff >> 4, ss & 0x0f, ss >> 4,
+                          mm & 0x0f, mm >> 4, hh & 0x0f, (hh >> 4) | 0x02];
+            let _ = conn.send(&[0xf1, (piece << 4) | values[piece as usize]]);
+            piece = (piece + 1) % 8;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    Ok(name)
+}
+
+/// Monophonic audio-to-MIDI via autocorrelation pitch tracking.
+pub fn audio_to_notes(samples: &[f32], sample_rate: u32, bpm: f64) -> Vec<(f32, f32, u8)> {
+    let window = 2048usize;
+    let hop = 1024usize;
+    let frames_per_beat = sample_rate as f64 * 60.0 / bpm;
+    let mut notes: Vec<(f32, f32, u8)> = Vec::new();
+    let mut pos = 0;
+    while pos + window <= samples.len() / 2 {
+        let frame: Vec<f32> = (0..window).map(|i| samples[(pos + i) * 2]).collect();
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / window as f32).sqrt();
+        if rms > 0.02 {
+            let min_lag = sample_rate as usize / 1000;
+            let max_lag = sample_rate as usize / 50;
+            let mut best_lag = 0;
+            let mut best = f32::MIN;
+            for lag in min_lag..max_lag.min(window / 2) {
+                let mut corr = 0.0f32;
+                for i in 0..window - lag {
+                    corr += frame[i] * frame[i + lag];
+                }
+                if corr > best { best = corr; best_lag = lag; }
+            }
+            if best_lag > 0 {
+                let freq = sample_rate as f32 / best_lag as f32;
+                let note = (69.0 + 12.0 * (freq / 440.0).log2()).round().clamp(0.0, 127.0) as u8;
+                let start = (pos as f64 / frames_per_beat) as f32;
+                let len = (hop as f64 / frames_per_beat) as f32;
+                if let Some(last) = notes.last_mut() {
+                    if last.2 == note && (last.0 + last.1 - start).abs() < 0.01 {
+                        last.1 += len;
+                        pos += hop;
+                        continue;
+                    }
+                }
+                notes.push((start, len, note));
+            }
+        }
+        pos += hop;
+    }
+    notes
+}
+
+/// Minimal MusicXML 3.1 score-partwise export.
+pub fn notes_to_musicxml(tracks: &[(String, Vec<(f32, f32, u8)>)], bpm: f64) -> String {
+    let steps = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"];
+    let alters = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"3.1\">\n<part-list>\n");
+    for (i, (name, _)) in tracks.iter().enumerate() {
+        xml += &format!("<score-part id=\"P{}\"><part-name>{}</part-name></score-part>\n", i + 1, name);
+    }
+    xml += "</part-list>\n";
+    for (i, (_name, notes)) in tracks.iter().enumerate() {
+        xml += &format!("<part id=\"P{}\"><measure number=\"1\">\n", i + 1);
+        xml += &format!("<attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>\n<direction><sound tempo=\"{bpm:.0}\"/></direction>\n");
+        let mut sorted = notes.clone();
+        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        for (start, len, note) in sorted {
+            let _ = start;
+            let duration = ((len * 4.0).round() as i32).max(1);
+            let step = steps[(note % 12) as usize];
+            let alter = alters[(note % 12) as usize];
+            let octave = note / 12 - 1;
+            xml += "<note><pitch>";
+            xml += &format!("<step>{step}</step>");
+            if alter != 0 { xml += &format!("<alter>{alter}</alter>"); }
+            xml += &format!("<octave>{octave}</octave></pitch><duration>{duration}</duration></note>\n");
+        }
+        xml += "</measure></part>\n";
+    }
+    xml += "</score-partwise>\n";
+    xml
+}
+
+#[cfg(test)]
+mod audio_tests {
+    #[test]
+    fn detects_440() {
+        let sr = 44100;
+        let samples: Vec<f32> = (0..sr).flat_map(|i| {
+            let s = (i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 0.5;
+            [s, s]
+        }).collect();
+        let notes = super::audio_to_notes(&samples, sr, 120.0);
+        assert!(notes.iter().any(|n| n.2 == 69), "{notes:?}");
+        let xml = super::notes_to_musicxml(&[("Lead".into(), notes)], 120.0);
+        assert!(xml.contains("<score-partwise"));
+    }
+}
+
+/// Render notes through a DLS/SF2 soundfont (fluidsynth-rs, pure Rust).
+pub fn render_soundfont(
+    notes: &[Note], font_bytes: &[u8], bpm: f64, sample_rate: u32, total_beats: f64,
+) -> Option<Vec<f32>> {
+    let settings = fluidsynth_rs::Settings { sample_rate: sample_rate as f32, ..Default::default() };
+    let mut synth = fluidsynth_rs::Synth::new(settings);
+    synth.load_soundfont(font_bytes).ok()?;
+    let frames = (total_beats * 60.0 / bpm * sample_rate as f64) as usize;
+    let frames_per_beat = sample_rate as f64 * 60.0 / bpm;
+    let mut events: Vec<(usize, bool, u8, u8, u8)> = Vec::new();
+    for n in notes {
+        events.push((((n.start_beat * frames_per_beat) as usize), true, n.channel, n.pitch, n.velocity));
+        events.push(((((n.start_beat + n.length_beats) * frames_per_beat) as usize), false, n.channel, n.pitch, 0));
+    }
+    events.sort_by_key(|e| e.0);
+    let mut out = vec![0.0f32; frames * 2];
+    let mut pos = 0usize;
+    for (at, on, channel, pitch, velocity) in events {
+        let at = at.min(frames);
+        if at > pos {
+            synth.render(&mut out[pos * 2..at * 2]);
+            pos = at;
+        }
+        if on {
+            let _ = synth.note_on(channel, pitch, velocity);
+        } else {
+            let _ = synth.note_off(channel, pitch);
+        }
+    }
+    if pos < frames {
+        synth.render(&mut out[pos * 2..]);
+    }
+    Some(out)
+}

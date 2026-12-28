@@ -1,0 +1,12 @@
+[package]
+name = "alkali-audiofile"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "WAV decode/encode and the loop-metadata WAV chunk."
+
+[dependencies]
+alkali-core = { path = "../core" }
+flacenc = "0.5"
+rusty_mp3 = "1"
+rusty-opus = "1"

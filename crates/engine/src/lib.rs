@@ -1,0 +1,535 @@
+//! Real-time playback engine (cpal). Plays a rendered stereo buffer,
+//! optionally looping a frame region, and reports playhead position.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+pub struct Player {
+    stop: Arc<AtomicBool>,
+    position_frames: Arc<AtomicUsize>,
+    pub sample_rate: u32,
+}
+
+impl Player {
+    pub fn position_frames(&self) -> usize {
+        self.position_frames.load(Ordering::Relaxed)
+    }
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Play interleaved stereo f32 `samples` at `sample_rate`.
+/// `loop_region` is (start_frame, end_frame); playback wraps inside it.
+/// Returns Err with a human message when no output device exists
+/// (headless machines, CI) instead of panicking.
+pub fn play_buffer(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    loop_region: Option<(usize, usize)>,
+) -> Result<Player, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let position = Arc::new(AtomicUsize::new(0));
+    let (stop_t, pos_t) = (stop.clone(), position.clone());
+    let stop_cb = stop.clone();
+
+    // Probe device on this thread so errors surface immediately.
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "no audio output device".to_string())?;
+    let config = device
+        .default_output_config()
+        .map_err(|e| format!("no output config: {e}"))?;
+    let channels = config.channels() as usize;
+    let device_rate = config.sample_rate();
+
+    std::thread::spawn(move || {
+        let total_frames = samples.len() / 2;
+        let mut frame = loop_region.map(|(s, _)| s).unwrap_or(0);
+        // Simple linear resample step if device rate differs.
+        let step = sample_rate as f64 / device_rate as f64;
+        let mut frac = 0.0f64;
+        let stream = device.build_output_stream(
+            config.into(),
+            move |out: &mut [f32], _| {
+                for chunk in out.chunks_mut(channels) {
+                    if stop_cb.load(Ordering::Relaxed) || total_frames == 0 {
+                        for s in chunk.iter_mut() { *s = 0.0; }
+                        continue;
+                    }
+                    let idx = (frame % total_frames) * 2;
+                    for (c, s) in chunk.iter_mut().enumerate() {
+                        *s = samples[idx + c.min(1)];
+                    }
+                    frac += step;
+                    while frac >= 1.0 {
+                        frac -= 1.0;
+                        frame += 1;
+                        if let Some((ls, le)) = loop_region {
+                            if frame >= le { frame = ls; }
+                        } else if frame >= total_frames {
+                            stop_cb.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    pos_t.store(frame, Ordering::Relaxed);
+                }
+            },
+            |err| eprintln!("audio stream error: {err}"),
+            None,
+        );
+        match stream {
+            Ok(stream) => {
+                let _ = stream.play();
+                while !stop_t.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            Err(e) => eprintln!("could not open audio stream: {e}"),
+        }
+    });
+
+    Ok(Player { stop, position_frames: position, sample_rate })
+}
+
+/// Built-in track FX: biquad lowpass, feedback delay, Schroeder reverb.
+/// All allocation-light, stereo, sample-rate aware.
+pub mod fx {
+    #[derive(Clone, Copy, Debug)]
+    pub struct FxParams {
+        /// Lowpass cutoff Hz; >= 18000 = effectively open.
+        pub cutoff_hz: f32,
+        /// Delay time in beats (tempo-synced by caller via seconds).
+        pub delay_seconds: f32,
+        pub delay_mix: f32,
+        pub delay_feedback: f32,
+        pub reverb_mix: f32,
+    }
+
+    impl Default for FxParams {
+        fn default() -> Self {
+            Self { cutoff_hz: 18_000.0, delay_seconds: 0.375, delay_mix: 0.0, delay_feedback: 0.35, reverb_mix: 0.0 }
+        }
+    }
+
+    struct Biquad {
+        b0: f32, b1: f32, b2: f32, a1: f32, a2: f32,
+        x1: f32, x2: f32, y1: f32, y2: f32,
+    }
+    impl Biquad {
+        fn lowpass(cutoff: f32, sr: f32) -> Self {
+            let w = 2.0 * std::f32::consts::PI * cutoff.clamp(40.0, sr * 0.45) / sr;
+            let alpha = w.sin() / (2.0 * 0.7071);
+            let cos = w.cos();
+            let a0 = 1.0 + alpha;
+            Self {
+                b0: ((1.0 - cos) / 2.0) / a0,
+                b1: (1.0 - cos) / a0,
+                b2: ((1.0 - cos) / 2.0) / a0,
+                a1: (-2.0 * cos) / a0,
+                a2: (1.0 - alpha) / a0,
+                x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+            }
+        }
+        fn process(&mut self, x: f32) -> f32 {
+            let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+                - self.a1 * self.y1 - self.a2 * self.y2;
+            self.x2 = self.x1; self.x1 = x;
+            self.y2 = self.y1; self.y1 = y;
+            y
+        }
+    }
+
+    struct Comb {
+        buf: Vec<f32>, idx: usize, feedback: f32, damp: f32, store: f32,
+    }
+    impl Comb {
+        fn new(len: usize, feedback: f32) -> Self {
+            Self { buf: vec![0.0; len.max(1)], idx: 0, feedback, damp: 0.25, store: 0.0 }
+        }
+        fn process(&mut self, x: f32) -> f32 {
+            let y = self.buf[self.idx];
+            self.store = y * (1.0 - self.damp) + self.store * self.damp;
+            self.buf[self.idx] = x + self.store * self.feedback;
+            self.idx = (self.idx + 1) % self.buf.len();
+            y
+        }
+    }
+
+    struct Allpass {
+        buf: Vec<f32>, idx: usize,
+    }
+    impl Allpass {
+        fn new(len: usize) -> Self { Self { buf: vec![0.0; len.max(1)], idx: 0 } }
+        fn process(&mut self, x: f32) -> f32 {
+            let buffered = self.buf[self.idx];
+            let y = -x + buffered;
+            self.buf[self.idx] = x + buffered * 0.5;
+            self.idx = (self.idx + 1) % self.buf.len();
+            y
+        }
+    }
+
+    /// Process interleaved stereo in place.
+    pub fn process(samples: &mut [f32], sample_rate: u32, p: &FxParams) {
+        if p.cutoff_hz >= 17_999.0 && p.delay_mix <= 0.001 && p.reverb_mix <= 0.001 {
+            return;
+        }
+        let sr = sample_rate as f32;
+        let mut lp = [Biquad::lowpass(p.cutoff_hz, sr), Biquad::lowpass(p.cutoff_hz, sr)];
+        let delay_len = ((p.delay_seconds * sr) as usize).max(1);
+        let mut delay = [vec![0.0f32; delay_len], vec![0.0f32; delay_len]];
+        let mut delay_idx = 0usize;
+        // Schroeder: 4 combs + 2 allpasses per channel, classic tunings
+        // scaled from 44.1 kHz.
+        let scale = sr / 44_100.0;
+        let comb_lens = [1116usize, 1188, 1277, 1356];
+        let mut combs: Vec<Vec<Comb>> = (0..2)
+            .map(|ch| comb_lens.iter().map(|&l| Comb::new(((l + ch * 23) as f32 * scale) as usize, 0.78)).collect())
+            .collect();
+        let mut allpasses: Vec<Vec<Allpass>> = (0..2)
+            .map(|ch| [556usize, 441].iter().map(|&l| Allpass::new(((l + ch * 17) as f32 * scale) as usize)).collect())
+            .collect();
+
+        for frame in samples.chunks_mut(2) {
+            for ch in 0..2 {
+                let dry = lp[ch].process(frame[ch]);
+                let delayed = delay[ch][delay_idx];
+                delay[ch][delay_idx] = dry + delayed * p.delay_feedback.clamp(0.0, 0.9);
+                let mut wet = dry + delayed * p.delay_mix;
+                if p.reverb_mix > 0.001 {
+                    let mut rev = 0.0;
+                    for comb in &mut combs[ch] { rev += comb.process(dry * 0.25); }
+                    for ap in &mut allpasses[ch] { rev = ap.process(rev); }
+                    wet += rev * p.reverb_mix;
+                }
+                frame[ch] = wet;
+            }
+            delay_idx = (delay_idx + 1) % delay_len;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bypass_is_identity() {
+            let mut s = vec![0.5, -0.5, 0.25, -0.25];
+            process(&mut s, 44_100, &FxParams::default());
+            assert_eq!(s, vec![0.5, -0.5, 0.25, -0.25]);
+        }
+
+        #[test]
+        fn delay_echoes() {
+            let sr = 44_100;
+            let mut s = vec![0.0f32; sr as usize * 2];
+            s[0] = 1.0; s[1] = 1.0;
+            let p = FxParams { delay_seconds: 0.1, delay_mix: 0.5, delay_feedback: 0.0, ..Default::default() };
+            process(&mut s, sr, &p);
+            let echo = s[(0.1 * sr as f32) as usize * 2];
+            assert!(echo > 0.3, "echo {echo}");
+        }
+
+        #[test]
+        fn lowpass_attenuates_highs() {
+            let sr = 44_100;
+            let mut s: Vec<f32> = (0..sr as usize)
+                .flat_map(|i| { let v = if i % 2 == 0 { 0.8 } else { -0.8 }; [v, v] })
+                .collect();
+            let before: f32 = s.iter().map(|x| x.abs()).sum();
+            let p = FxParams { cutoff_hz: 200.0, ..Default::default() };
+            process(&mut s, sr, &p);
+            let after: f32 = s[s.len() / 2..].iter().map(|x| x.abs()).sum();
+            assert!(after < before * 0.1, "{after} vs {before}");
+        }
+    }
+}
+
+/// Chorus/flange (modulated delay), distortion (tanh drive), 3-band EQ
+/// (low shelf / peaking / high shelf biquads). Stereo, in place.
+pub mod fx2 {
+    #[derive(Clone, Copy, Debug)]
+    pub struct Fx2Params {
+        pub chorus_mix: f32,
+        pub flange_mix: f32,
+        pub drive: f32,
+        pub eq_low_db: f32,
+        pub eq_mid_db: f32,
+        pub eq_high_db: f32,
+    }
+    impl Default for Fx2Params {
+        fn default() -> Self {
+            Self { chorus_mix: 0.0, flange_mix: 0.0, drive: 0.0,
+                   eq_low_db: 0.0, eq_mid_db: 0.0, eq_high_db: 0.0 }
+        }
+    }
+
+    struct Biquad { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, x1: f32, x2: f32, y1: f32, y2: f32 }
+    impl Biquad {
+        fn shelf(freq: f32, gain_db: f32, sr: f32, high: bool) -> Self {
+            let a = 10f32.powf(gain_db / 40.0);
+            let w = 2.0 * std::f32::consts::PI * freq / sr;
+            let alpha = w.sin() / 2.0 * (2.0f32).sqrt();
+            let cos = w.cos();
+            let sq = 2.0 * a.sqrt() * alpha;
+            let (b0, b1, b2, a0, a1, a2) = if high {
+                (a * ((a + 1.0) + (a - 1.0) * cos + sq),
+                 -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+                 a * ((a + 1.0) + (a - 1.0) * cos - sq),
+                 (a + 1.0) - (a - 1.0) * cos + sq,
+                 2.0 * ((a - 1.0) - (a + 1.0) * cos),
+                 (a + 1.0) - (a - 1.0) * cos - sq)
+            } else {
+                (a * ((a + 1.0) - (a - 1.0) * cos + sq),
+                 2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+                 a * ((a + 1.0) - (a - 1.0) * cos - sq),
+                 (a + 1.0) + (a - 1.0) * cos + sq,
+                 -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+                 (a + 1.0) + (a - 1.0) * cos - sq)
+            };
+            Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0,
+                   x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+        }
+        fn peaking(freq: f32, gain_db: f32, sr: f32) -> Self {
+            let a = 10f32.powf(gain_db / 40.0);
+            let w = 2.0 * std::f32::consts::PI * freq / sr;
+            let alpha = w.sin() / 2.0;
+            let cos = w.cos();
+            let a0 = 1.0 + alpha / a;
+            Self { b0: (1.0 + alpha * a) / a0, b1: -2.0 * cos / a0,
+                   b2: (1.0 - alpha * a) / a0, a1: -2.0 * cos / a0,
+                   a2: (1.0 - alpha / a) / a0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+        }
+        fn process(&mut self, x: f32) -> f32 {
+            let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+                - self.a1 * self.y1 - self.a2 * self.y2;
+            self.x2 = self.x1; self.x1 = x;
+            self.y2 = self.y1; self.y1 = y;
+            y
+        }
+    }
+
+    pub fn process(samples: &mut [f32], sample_rate: u32, p: &Fx2Params) {
+        if p.chorus_mix <= 0.001 && p.flange_mix <= 0.001 && p.drive <= 0.001
+            && p.eq_low_db.abs() < 0.01 && p.eq_mid_db.abs() < 0.01 && p.eq_high_db.abs() < 0.01 {
+            return;
+        }
+        let sr = sample_rate as f32;
+        let mut eq: Vec<[Biquad; 3]> = (0..2).map(|_| [
+            Biquad::shelf(200.0, p.eq_low_db, sr, false),
+            Biquad::peaking(1000.0, p.eq_mid_db, sr),
+            Biquad::shelf(6000.0, p.eq_high_db, sr, true),
+        ]).collect();
+        let max_delay = (sr * 0.03) as usize;
+        let mut delay = [vec![0.0f32; max_delay], vec![0.0f32; max_delay]];
+        let mut idx = 0usize;
+        for (f, frame) in samples.chunks_mut(2).enumerate() {
+            let t = f as f32 / sr;
+            for ch in 0..2 {
+                let mut x = frame[ch];
+                for band in &mut eq[ch] { x = band.process(x); }
+                if p.drive > 0.001 {
+                    x = (x * (1.0 + p.drive * 9.0)).tanh() / (1.0 + p.drive * 2.0);
+                }
+                delay[ch][idx] = x;
+                let mut wet = x;
+                if p.chorus_mix > 0.001 {
+                    let d = sr * (0.015 + 0.007 * (2.0 * std::f32::consts::PI * 0.8 * t + ch as f32).sin());
+                    let back = (idx + max_delay - d as usize) % max_delay;
+                    wet += delay[ch][back] * p.chorus_mix;
+                }
+                if p.flange_mix > 0.001 {
+                    let d = sr * (0.003 + 0.002 * (2.0 * std::f32::consts::PI * 0.25 * t).sin());
+                    let back = (idx + max_delay - d as usize) % max_delay;
+                    wet += delay[ch][back] * p.flange_mix;
+                }
+                frame[ch] = wet;
+            }
+            idx = (idx + 1) % max_delay;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn drive_saturates() {
+            let mut s = vec![0.9, 0.9, -0.9, -0.9];
+            process(&mut s, 44_100, &Fx2Params { drive: 1.0, ..Default::default() });
+            assert!(s[0] < 0.9 && s[0] > 0.2);
+        }
+        #[test]
+        fn eq_boosts() {
+            let sr = 44_100;
+            let mut s: Vec<f32> = (0..sr).flat_map(|i| {
+                let v = (2.0 * std::f32::consts::PI * 100.0 * i as f32 / sr as f32).sin() * 0.3;
+                [v, v]
+            }).collect();
+            let before: f32 = s.iter().map(|x| x.abs()).sum();
+            process(&mut s, sr, &Fx2Params { eq_low_db: 12.0, ..Default::default() });
+            let after: f32 = s[s.len() / 2..].iter().map(|x| x.abs()).sum();
+            assert!(after > before * 0.8, "{after} vs {before}");
+        }
+    }
+}
+
+/// More one-knob effects: phaser, ring modulator, auto-pan, phase
+/// invert, DC removal. Stereo in place.
+pub mod fx3 {
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Fx3Params {
+        pub phaser_mix: f32,
+        pub ring_mix: f32,
+        pub autopan_depth: f32,
+        pub invert: bool,
+        pub dc_remove: bool,
+    }
+    pub fn process(samples: &mut [f32], sample_rate: u32, p: &Fx3Params) {
+        let sr = sample_rate as f32;
+        let mut ap = [[0.0f32; 2]; 4]; // allpass states per stage [x1,y1] mono-ish per ch packed
+        let mut ap_state = [[[0.0f32; 2]; 4]; 2];
+        let mut dc = [0.0f32; 2];
+        for (f, frame) in samples.chunks_mut(2).enumerate() {
+            let t = f as f32 / sr;
+            for ch in 0..2 {
+                let mut x = frame[ch];
+                if p.dc_remove {
+                    dc[ch] += 0.001 * (x - dc[ch]);
+                    x -= dc[ch];
+                }
+                if p.invert { x = -x; }
+                if p.phaser_mix > 0.001 {
+                    let coeff = (2.0 * std::f32::consts::PI * (400.0 + 300.0 * (2.0 * std::f32::consts::PI * 0.5 * t).sin()) / sr).tan();
+                    let a = (coeff - 1.0) / (coeff + 1.0);
+                    let mut y = x;
+                    for stage in &mut ap_state[ch] {
+                        let out = a * y + stage[0] - a * stage[1];
+                        stage[0] = y;
+                        stage[1] = out;
+                        y = out;
+                    }
+                    x = x * (1.0 - p.phaser_mix) + y * p.phaser_mix;
+                }
+                if p.ring_mix > 0.001 {
+                    let carrier = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+                    x = x * (1.0 - p.ring_mix) + x * carrier * p.ring_mix;
+                }
+                frame[ch] = x;
+            }
+            if p.autopan_depth > 0.001 {
+                let pan = (2.0 * std::f32::consts::PI * 0.25 * t).sin() * p.autopan_depth;
+                let l = ((1.0 - pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
+                let r = ((1.0 + pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
+                frame[0] *= l.min(1.4);
+                frame[1] *= r.min(1.4);
+            }
+            let _ = &mut ap;
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn invert_and_dc() {
+            let mut s = vec![0.5, 0.5, 0.5, 0.5];
+            process(&mut s, 44_100, &Fx3Params { invert: true, ..Default::default() });
+            assert_eq!(s[0], -0.5);
+            let mut s = vec![0.5; 44_100 * 2];
+            process(&mut s, 44_100, &Fx3Params { dc_remove: true, ..Default::default() });
+            assert!(s[s.len() - 1].abs() < 0.05);
+        }
+    }
+}
+
+/// Direct convolution reverb with a generated exponential-decay noise IR.
+pub mod conv {
+    pub fn process(samples: &mut [f32], sample_rate: u32, mix: f32, decay_seconds: f32) {
+        if mix <= 0.001 { return; }
+        let ir_len = ((sample_rate as f32 * decay_seconds) as usize).min(sample_rate as usize);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut ir = vec![0.0f32; ir_len];
+        for (i, v) in ir.iter_mut().enumerate() {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            let noise = (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+            *v = noise * (-3.0 * i as f32 / ir_len as f32).exp();
+        }
+        let frames = samples.len() / 2;
+        let dry = samples.to_vec();
+        // Sparse direct convolution (every 4th IR tap) keeps it cheap.
+        for f in 0..frames {
+            let mut acc = [0.0f32; 2];
+            let mut tap = 0;
+            while tap < ir_len && tap <= f {
+                let src = f - tap;
+                acc[0] += dry[src * 2] * ir[tap];
+                acc[1] += dry[src * 2 + 1] * ir[tap];
+                tap += 4;
+            }
+            samples[f * 2] = dry[f * 2] * (1.0 - mix) + acc[0] * mix * 0.5;
+            samples[f * 2 + 1] = dry[f * 2 + 1] * (1.0 - mix) + acc[1] * mix * 0.5;
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn conv_adds_tail() {
+            let mut s = vec![0.0f32; 44_100 * 2];
+            s[0] = 1.0; s[1] = 1.0;
+            process(&mut s, 44_100, 0.5, 0.5);
+            assert!(s[20_000].abs() > 0.0);
+        }
+    }
+}
+
+/// Record from the default input device for `seconds`, interleaved stereo.
+pub fn record(seconds: f32, sample_rate: u32) -> Result<Vec<f32>, String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or("no input device")?;
+    let config = device.default_input_config().map_err(|e| e.to_string())?;
+    let channels = config.channels() as usize;
+    let rate = config.sample_rate();
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+    let buf = buffer.clone();
+    let stream = device.build_input_stream(
+        config.into(),
+        move |data: &[f32], _| {
+            if let Ok(mut b) = buf.lock() {
+                for frame in data.chunks(channels) {
+                    b.push(frame[0]);
+                    b.push(*frame.get(1).unwrap_or(&frame[0]));
+                }
+            }
+        },
+        |_| {},
+        None,
+    ).map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    std::thread::sleep(std::time::Duration::from_secs_f32(seconds));
+    drop(stream);
+    let mut samples = buffer.lock().map_err(|_| "record lock")?.clone();
+    if rate != sample_rate && rate > 0 {
+        let frames = samples.len() / 2;
+        let out_frames = (frames as f64 * sample_rate as f64 / rate as f64) as usize;
+        let mut out = vec![0.0f32; out_frames * 2];
+        for f in 0..out_frames {
+            let src = (f as f64 * rate as f64 / sample_rate as f64) as usize;
+            if src < frames {
+                out[f * 2] = samples[src * 2];
+                out[f * 2 + 1] = samples[src * 2 + 1];
+            }
+        }
+        samples = out;
+    }
+    Ok(samples)
+}

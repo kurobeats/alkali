@@ -1,1 +1,101 @@
-# alkali
+# Alkali
+
+Alkali is a loop-based digital audio workstation for the desktop, written
+in pure Rust. Paint loops onto a timeline, change the project tempo and
+key, and everything conforms in real time. It runs on Linux, Windows and
+macOS.
+
+## Arranging
+
+- Paint, erase and select tools with beat snapping, drag-painting and
+  right-click erase; equal-power crossfades at event edges
+- Loop, one-shot, beat-mapped, MIDI, bus and video tracks, unlimited count
+- Real-time tempo and key: rooted loops pitch-shift to the project key,
+  drums stretch only; tempo and key envelopes warp and transpose the render
+- Beat mapping for unlooped audio, with half/double and fine BPM adjustment
+- Ripple editing, split/join, duplicate, paste-repeat, nudge, trim keys,
+  chopper loop cloning, markers, loop region, punch region, time selection
+- Track rename, colour, reorder, clone, playlists of alternate event sets,
+  VCA groups, freeze/consolidate
+- Undo/redo (100 deep), autosave, project save/load, project zip packing
+  with referenced media
+
+## Sound
+
+- High-quality time-stretch and pitch-shift (timestretch-rs) with a WSOLA
+  fallback; loop crossfading
+- Built-in effects: filter, feedback delay, Schroeder and convolution
+  reverb, chorus, flange, drive, 3-band EQ, phaser, ring modulator,
+  auto-pan, phase invert, DC removal, clip gain, reverse
+- Volume and pan envelopes with linear and smooth curves, equal-power
+  pan law, surround placement with 5.1 render
+- Sidechain ducking from any track, shared reverb bus with per-track sends
+- Mixer window with channel strips, faders, mute/solo and bus sends
+- Metronome, recording, live tempo/key changes during playback
+
+## MIDI and instruments
+
+- Standard MIDI File import, piano roll with step recording, event list,
+  quantize and transpose
+- Built-in synth so MIDI tracks sound immediately, plus DLS and SF2
+  soundfont rendering for sampled instruments
+- External MIDI ports, MIDI clock and MTC output
+- Audio-to-MIDI pitch tracking, MusicXML score export, MIDI export
+
+## Plug-ins
+
+- CLAP hosting with parameter automation, generic parameter editor and
+  native plug-in GUI embedding, delay compensation
+- VST3 hosting
+- Crash-isolated plug-in scanning, so a bad plug-in cannot take the
+  session down
+
+## Files and rendering
+
+- Explorer with folder navigation, loop-metadata readout, and preview in
+  project tempo and key before you commit; drag files to the timeline
+- Legacy project import: tempo, meter, tracks, events and media recovered
+  from old project files, including MIDI tracks and their soundfonts
+- Render to WAV, FLAC, MP3, Ogg Opus, AIFF, BWF, RF64, 5.1 WAV, stems,
+  MIDI, MusicXML, video mux, disc image, and a publishable HTML page
+- Peak and loudness reporting, peak and LUFS normalise renders, TPDF dither
+- Loop metadata is read and written in WAV files, so loops carry their
+  root note, beats, meter and tempo with them
+
+## Interface
+
+- Menu bar, transport with time and measures.beats.ticks readouts,
+  timecode ruler, alternate meters, dockable panels, light and dark themes
+- Preferences, text scaling, full keyboard control: Space play, D tools,
+  S split, J join, M marker, [ ] trim, Ctrl+Z undo, and more
+
+## Command line
+
+Alkali is also scriptable, with an MCP server for agent control:
+
+```
+alkali                                  # GUI
+alkali demo [out.wav] [bpm] [key]       # generated demo arrangement
+alkali info <file.wav>                  # format and loop metadata
+alkali beatmap <file.wav>               # detect tempo and beats
+alkali convert <in.wav> <out.flac|out.mp3|out.wav>
+alkali scan-plugins                     # crash-isolated CLAP scan
+alkali import-legacy <project-file>     # inspect a legacy project
+alkali render-legacy <project-file> [out.wav]
+alkali mcp                              # MCP stdio server
+```
+
+## Building
+
+```
+cargo run -p alkali
+```
+
+On Fedora, install `alsa-lib-devel` first for audio output. The workspace
+is organised as small crates — `core`, `audiofile`, `stretch`, `engine`,
+`midi`, `plugins`, `project` — under `crates/`, with the desktop app in
+`apps/alkali`.
+
+## Licence
+
+MIT OR Apache-2.0.
