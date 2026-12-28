@@ -8,7 +8,7 @@ license.workspace = true
 alkali-core = { path = "../../crates/core" }
 alkali-audiofile = { path = "../../crates/audiofile" }
 alkali-stretch = { path = "../../crates/stretch" }
-eframe = { version = "0.34", features = ["glow"] }
+eframe = "0.34"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 alkali-engine = { path = "../../crates/engine" }

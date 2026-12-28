@@ -12712,7 +12712,6 @@ impl eframe::App for AlkaliApp {
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1920.0, 1033.0]),
-        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     eframe::run_native(
