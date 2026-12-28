@@ -248,8 +248,7 @@ default `cargo test` run.
 | Job | Runner | What it runs | Blocking |
 | --- | --- | --- | --- |
 | `test` | `ubuntu-latest` | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; installs `libasound2-dev`; rust-cache | Yes |
-| `test-matrix` | `ubuntu-latest`, `windows-latest`, `macos-latest` | `cargo test --workspace`; Linux installs `libasound2-dev`; rust-cache; `fail-fast: false` | Yes |
-| `freebsd` | `ubuntu-latest` running `vmactions/freebsd-vm@v1` | `pkg install -y rust alsa-lib`, `cargo test --workspace` | Yes |
+| `test-matrix` | `ubuntu-latest`, `windows-latest` | `cargo test --workspace`; Linux installs `libasound2-dev libxcb1-dev`; rust-cache; `fail-fast: false` | Yes |
 | `coverage` | `ubuntu-latest` | installs `libasound2-dev` and `cargo-llvm-cov`; `cargo llvm-cov --workspace --all-targets --summary-only`, LCOV report, uploads `coverage-report` artifact | No (`continue-on-error`) |
 
 The release workflow `.github/workflows/release.yml` is separate and triggers
