@@ -270,7 +270,7 @@ fn generated_smf_case(rng: &mut Rng) -> (Vec<u8>, Vec<ExpectedNote>, Option<f64>
     }
 
     expected.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    let tempo_bpm = include_tempo.then(|| 60_000_000.0 / mpqn as f64);
+    let tempo_bpm = include_tempo.then_some(60_000_000.0 / mpqn as f64);
     (smf(format, ppq, &tracks), expected, tempo_bpm, beats)
 }
 
