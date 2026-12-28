@@ -1,6 +1,7 @@
 //! Classic-styled modal/floating dialogs for the timeline GUI.
 //!
-//! Self-contained: depends only on `eframe::egui` (0.34). The parent
+//! Self-contained: depends only on crates already in the app
+//! manifest (`eframe::egui` 0.34, `egui-phosphor`, `rfd`, `serde`). The parent
 //! module wires it in with `mod gui_dialogs;` (or a `#[path]` attribute)
 //! and owns the state structs below, e.g.
 //!
@@ -26,8 +27,12 @@
 //! borders. See [`dialog_frame`], [`field_frame`] and
 //! [`classic_light_visuals`].
 
+use std::path::{Path, PathBuf};
+
 use eframe::egui;
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke, Ui};
+use egui_phosphor::regular as ph;
+use serde::{Deserialize, Serialize};
 
 /// Dialog / panel background grey.
 pub const DIALOG_GREY: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
@@ -429,7 +434,7 @@ pub fn show_event_properties(
 /// The eight preferences tabs, in reference order. The Video tab is
 /// present for layout fidelity but video is out of scope for this app,
 /// so it only shows a note.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrefsTab {
     #[default]
     General,
@@ -459,7 +464,7 @@ impl PrefsTab {
             PrefsTab::General => "General",
             PrefsTab::Audio => "Audio",
             PrefsTab::Midi => "MIDI",
-            PrefsTab::Instruments => "Instruments",
+            PrefsTab::Instruments => "VST Instruments",
             PrefsTab::Video => "Video",
             PrefsTab::Editing => "Editing",
             PrefsTab::Sync => "Sync",
@@ -477,13 +482,183 @@ pub enum PrefsAction {
     /// OK or Apply was pressed: persist/apply `PrefsState` now. OK
     /// also closes the dialog; Apply leaves it open.
     Applied,
+    /// Refresh on the Instruments tab: rescan `plugin_paths()` and
+    /// pass the result back in via [`PrefsLists::instruments`] next
+    /// frame. The dialog stays open.
+    RescanPlugins,
+}
+
+/// One instrument row for the Instruments tab, supplied by the
+/// caller's plug-in scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstrumentInfo {
+    pub name: String,
+    pub vendor: String,
+    pub location: String,
+}
+
+/// Live device/instrument lists the caller passes to
+/// [`show_preferences_with`]. Audio names come from the engine's
+/// device enumeration (`list_output_devices` / `list_input_devices`,
+/// mapping `DeviceInfo::name`); MIDI names from the caller's MIDI
+/// port enumeration. Empty slices are fine: every device combo then
+/// offers only "(None)" / "System default" plus the currently stored
+/// value, so a saved device is never silently dropped.
+#[derive(Clone, Copy, Default)]
+pub struct PrefsLists<'a> {
+    pub audio_outputs: &'a [String],
+    pub audio_inputs: &'a [String],
+    pub midi_inputs: &'a [String],
+    pub midi_outputs: &'a [String],
+    pub instruments: &'a [InstrumentInfo],
+}
+
+/// How an imported audio file is classified by length (Audio tab
+/// "open files as loops if between" range).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportKind {
+    Loop,
+    OneShot,
+    Beatmapped,
+}
+
+impl ImportKind {
+    /// Track-kind string used by the timeline (`"loop"`, ...).
+    pub fn kind_str(self) -> &'static str {
+        match self {
+            ImportKind::Loop => "loop",
+            ImportKind::OneShot => "oneshot",
+            ImportKind::Beatmapped => "beatmapped",
+        }
+    }
+}
+
+/// Explorer preview plan derived from the Other tab (see
+/// [`PrefsState::preview_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewPlan {
+    /// How many times to play the media (loops repeat; others once).
+    pub repeats: u32,
+    /// Hard cap on total preview time, in seconds.
+    pub max_seconds: f64,
+}
+
+/// Sync settings derived from the Sync tab. A device of `None` means
+/// that sync role is off.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SyncEffects {
+    pub generate_timecode_device: Option<String>,
+    pub generate_frame_rate: f32,
+    pub generate_clock_device: Option<String>,
+    pub trigger_device: Option<String>,
+    pub trigger_frame_rate: f32,
+}
+
+/// Plain-data snapshot of everything a preference affects, produced
+/// by [`PrefsState::effects`]. The coordinator copies the fields it
+/// owns into live app state on [`PrefsAction::Applied`] (and once at
+/// startup after loading), instead of re-deriving sentinels such as
+/// `"(None)"`, `0 = unlimited` or the grid label in several places.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefsEffects {
+    // General
+    pub autosave_interval: Option<std::time::Duration>,
+    pub theme_light: bool,
+    pub open_last_project: bool,
+    pub show_splash: bool,
+    pub draw_event_contents: bool,
+    pub undo_for_fx_params: bool,
+    /// `None` = unlimited undo history.
+    pub undo_limit: Option<usize>,
+    pub confirm_media_delete: bool,
+    pub close_media_when_inactive: bool,
+    pub close_ports_when_inactive: bool,
+    pub multimedia_keyboard: bool,
+    pub prompt_region_marker_names: bool,
+    pub large_render_64bit: bool,
+    /// `None` = recent-project list disabled.
+    pub recent_limit: Option<usize>,
+    pub temp_dir: PathBuf,
+    pub snap_enabled: bool,
+    pub snap_grid_only: bool,
+    /// Snap grid in beats (quarter note = 1) for a 4-beat measure;
+    /// call [`PrefsState::grid_beats`] for other time signatures.
+    pub grid_beats: f32,
+    pub ripple_edits: bool,
+    pub lock_envelopes_to_events: bool,
+    // Audio (`None` device = system default / unassigned)
+    pub playback_device: Option<String>,
+    pub rear_device: Option<String>,
+    pub center_lfe_device: Option<String>,
+    pub record_device: Option<String>,
+    pub buffer_seconds: f32,
+    pub buffer_frames: u32,
+    pub sample_rate: u32,
+    pub record_bit_depth: u32,
+    pub auto_latency_offset: bool,
+    /// Manual recording latency offset; 0 while auto-detect is on.
+    pub latency_offset_ms: f32,
+    pub loop_min_seconds: f32,
+    pub loop_max_seconds: f32,
+    /// Quick-fade length in samples at `sample_rate`; `None` = off.
+    pub quick_fade_samples: Option<usize>,
+    // MIDI (`None` port = unassigned)
+    pub midi_in: Option<String>,
+    pub midi_out: Option<String>,
+    pub midi_thru: bool,
+    pub generate_midi_clock: bool,
+    pub enable_realtime_midi: bool,
+    /// 0-based input channel filter; `None` = omni.
+    pub midi_input_channel: Option<u8>,
+    // Instruments
+    pub plugin_paths: Vec<PathBuf>,
+    pub plugin_scan_on_startup: bool,
+    pub disabled_instruments: Vec<String>,
+    // Editing
+    pub tempo_min_bpm: f32,
+    pub tempo_max_bpm: f32,
+    /// `(display name, program path)` for each configured editor.
+    pub editing_apps: Vec<(String, String)>,
+    pub detect_external_editors: bool,
+    pub default_track_kind: String,
+    pub default_fade_curve: String,
+    // Sync
+    pub sync: SyncEffects,
+    // Other
+    pub browser_multi_preview: bool,
+    pub preview_loop_repeats: u32,
+    pub preview_oneshot_seconds: u32,
+    pub preview_tempo_mapped_measures: u32,
+}
+
+/// Stored device/port sentinel meaning "none / system default".
+pub const NO_DEVICE: &str = "(None)";
+
+/// Map a stored device/port name to `None` for the
+/// `"(None)"`/empty sentinel, else the trimmed name.
+pub fn device_option(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() || name == NO_DEVICE {
+        None
+    } else {
+        Some(name.to_string())
+    }
 }
 
 /// All preferences-dialog fields, grouped by tab. Defaults follow the
 /// reference captures (autosave on, 0.35 s playback buffering, quick
 /// fade 10 ms, tempo range 70-200 BPM, preview counts 1/5/4, ...).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The whole struct is serde-persisted: embed it in the app settings
+/// file (`prefs: PrefsState` with `#[serde(default)]`) or use
+/// [`PrefsState::save_to_path`] / [`PrefsState::load_from_path`].
+/// Missing fields in older files fall back to the defaults, and
+/// loading runs [`PrefsState::normalize`]. The active tab is UI
+/// state and is not persisted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PrefsState {
+    #[serde(skip)]
     pub tab: PrefsTab,
 
     // General
@@ -500,9 +675,16 @@ pub struct PrefsState {
     /// Undo history depth; 0 = unlimited.
     pub undo_depth: u32,
     pub confirm_media_delete: bool,
+    /// Close media files while the app is not active.
+    pub close_media_when_inactive: bool,
     /// Close audio/MIDI ports while the app is not active.
     pub close_ports_when_inactive: bool,
     pub multimedia_keyboard: bool,
+    /// Prompt for a name when inserting a region/marker.
+    pub prompt_region_marker_names: bool,
+    /// Render very large Wave files in 64-bit float format.
+    pub large_render_64bit: bool,
+    pub recent_enabled: bool,
     pub recent_projects: u32,
     pub temp_folder: String,
     /// Snapping enabled on the timeline.
@@ -515,16 +697,22 @@ pub struct PrefsState {
     pub lock_envelopes_to_events: bool,
 
     // Audio
-    pub audio_device_type: String,
     /// Default stereo/front playback device name.
+    #[serde(default = "default_audio_device_type")]
+    pub audio_device_type: String,
     pub playback_device: String,
     pub rear_device: String,
     pub center_lfe_device: String,
-    /// Playback buffering in seconds (reference slider).
+    /// Default recording (input) device name.
+    pub record_device: String,
+    /// Playback buffering in seconds (reference slider); sizes the
+    /// streaming ring via [`PrefsState::streaming_ring_frames`].
     pub buffer_seconds: f32,
     /// Audio buffer size in frames.
     pub buffer_frames: u32,
     pub sample_rate: u32,
+    /// Recording bit depth: 16, 24 or 32 (float).
+    pub record_bit_depth: u32,
     pub auto_latency_offset: bool,
     pub latency_offset_ms: f32,
     /// Open files as loops if between these lengths, in seconds.
@@ -540,12 +728,17 @@ pub struct PrefsState {
     /// Generate MIDI clock for track playback devices.
     pub generate_midi_clock: bool,
     pub enable_realtime_midi: bool,
+    /// Live-input channel filter: -1 = omni, else 0..=15.
+    pub midi_input_channel: i32,
 
     // Instruments (plug-in search folders)
     pub plugin_path: String,
     pub plugin_path_alt1: String,
     pub plugin_path_alt2: String,
     pub plugin_scan_on_startup: bool,
+    /// Names of scanned instruments the user unchecked (hidden from
+    /// the soft-synth chooser).
+    pub disabled_instruments: Vec<String>,
 
     // Editing
     pub tempo_min_bpm: f32,
@@ -553,30 +746,44 @@ pub struct PrefsState {
     /// External editing application paths (3 slots).
     pub editing_apps: [String; 3],
     pub editing_app_names: [String; 3],
+    /// Detect installed external editors on startup.
+    pub detect_external_editors: bool,
     /// Default kind for newly added tracks: "loop", "oneshot", ...
     pub default_track_kind: String,
     /// Default envelope fade curve: "smooth", "linear", "fast", ...
     pub default_fade_curve: String,
 
-    // Sync
-    /// "Off", "Generate timecode", "Generate clock" or
-    /// "Trigger from timecode".
-    pub sync_mode: String,
-    pub sync_output_device: String,
-    pub sync_input_device: String,
+    // Sync (a "(None)" device disables that role)
+    pub sync_generate_device: String,
     /// Timecode frame rate label: "24", "25", "29.97" or "30".
-    pub sync_frame_rate: String,
+    pub sync_generate_frame_rate: String,
+    pub sync_clock_device: String,
+    pub sync_trigger_device: String,
+    pub sync_trigger_frame_rate: String,
 
     // Other
     /// Envelope colour being edited: "Volume", "Pan" or "Bus send".
     pub envelope_color_target: String,
-    pub envelope_color_custom: bool,
-    pub envelope_rgb: [u8; 3],
+    /// Per-target custom colours, indexed like
+    /// [`ENVELOPE_TARGETS`].
+    pub envelope_colors: [[u8; 3]; 3],
+    /// Per-target "use custom colour" flags.
+    pub envelope_color_custom: [bool; 3],
     /// Enable multiple-selection preview in the media browser.
     pub browser_multi_preview: bool,
     pub preview_loop_repeats: u32,
     pub preview_oneshot_seconds: u32,
     pub preview_tempo_mapped_measures: u32,
+}
+
+/// Envelope colour targets, in Other-tab order.
+pub const ENVELOPE_TARGETS: [&str; 3] = ["Volume", "Pan", "Bus send"];
+
+/// Built-in envelope colours used when a target is not customised.
+pub const ENVELOPE_DEFAULT_COLORS: [[u8; 3]; 3] = [[127, 127, 255], [255, 69, 63], [120, 220, 140]];
+
+fn default_audio_device_type() -> String {
+    "System default".to_string()
 }
 
 impl Default for PrefsState {
@@ -592,8 +799,12 @@ impl Default for PrefsState {
             undo_for_fx_params: true,
             undo_depth: 0,
             confirm_media_delete: true,
+            close_media_when_inactive: true,
             close_ports_when_inactive: true,
             multimedia_keyboard: true,
+            prompt_region_marker_names: false,
+            large_render_64bit: false,
+            recent_enabled: true,
             recent_projects: 6,
             temp_folder: String::new(),
             snap: true,
@@ -602,13 +813,15 @@ impl Default for PrefsState {
             ripple_edits: false,
             lock_envelopes_to_events: false,
 
-            audio_device_type: "System default".to_string(),
-            playback_device: "(None)".to_string(),
-            rear_device: "(None)".to_string(),
-            center_lfe_device: "(None)".to_string(),
+            audio_device_type: default_audio_device_type(),
+            playback_device: NO_DEVICE.to_string(),
+            rear_device: NO_DEVICE.to_string(),
+            center_lfe_device: NO_DEVICE.to_string(),
+            record_device: NO_DEVICE.to_string(),
             buffer_seconds: 0.35,
             buffer_frames: 512,
             sample_rate: 44_100,
+            record_bit_depth: 16,
             auto_latency_offset: true,
             latency_offset_ms: 0.0,
             loop_min_seconds: 0.5,
@@ -616,32 +829,36 @@ impl Default for PrefsState {
             quick_fade_edges: true,
             quick_fade_ms: 10,
 
-            midi_in: "(None)".to_string(),
-            midi_out: "(None)".to_string(),
+            midi_in: NO_DEVICE.to_string(),
+            midi_out: NO_DEVICE.to_string(),
             midi_thru: false,
             generate_midi_clock: false,
             enable_realtime_midi: true,
+            midi_input_channel: -1,
 
             plugin_path: String::new(),
             plugin_path_alt1: String::new(),
             plugin_path_alt2: String::new(),
             plugin_scan_on_startup: false,
+            disabled_instruments: Vec::new(),
 
             tempo_min_bpm: 70.0,
             tempo_max_bpm: 200.0,
             editing_apps: [String::new(), String::new(), String::new()],
             editing_app_names: [String::new(), String::new(), String::new()],
+            detect_external_editors: true,
             default_track_kind: "loop".to_string(),
             default_fade_curve: "smooth".to_string(),
 
-            sync_mode: "Off".to_string(),
-            sync_output_device: "(None)".to_string(),
-            sync_input_device: "(None)".to_string(),
-            sync_frame_rate: "25".to_string(),
+            sync_generate_device: NO_DEVICE.to_string(),
+            sync_generate_frame_rate: "25".to_string(),
+            sync_clock_device: NO_DEVICE.to_string(),
+            sync_trigger_device: NO_DEVICE.to_string(),
+            sync_trigger_frame_rate: "25".to_string(),
 
             envelope_color_target: "Volume".to_string(),
-            envelope_color_custom: false,
-            envelope_rgb: [127, 127, 255],
+            envelope_colors: ENVELOPE_DEFAULT_COLORS,
+            envelope_color_custom: [false; 3],
             browser_multi_preview: true,
             preview_loop_repeats: 1,
             preview_oneshot_seconds: 5,
@@ -651,6 +868,105 @@ impl Default for PrefsState {
 }
 
 impl PrefsState {
+    /// Clamp every field into its valid range and repair inverted
+    /// ranges. Called on load and before applying, so hand-edited or
+    /// older settings files cannot put the app in a bad state.
+    pub fn normalize(&mut self) {
+        self.autosave_minutes = self.autosave_minutes.clamp(1, 120);
+        self.undo_depth = self.undo_depth.min(10_000);
+        self.recent_projects = self.recent_projects.min(32);
+        if !GRID_SPACINGS.contains(&self.grid.as_str()) {
+            self.grid = "Ruler Marks".to_string();
+        }
+        self.buffer_seconds = self.buffer_seconds.clamp(0.05, 2.0);
+        self.buffer_frames = self.buffer_frames.clamp(16, 16_384);
+        if ![22_050, 44_100, 48_000, 88_200, 96_000, 192_000].contains(&self.sample_rate) {
+            self.sample_rate = 44_100;
+        }
+        if ![16, 24, 32].contains(&self.record_bit_depth) {
+            self.record_bit_depth = 16;
+        }
+        self.latency_offset_ms = self.latency_offset_ms.clamp(-1000.0, 1000.0);
+        self.loop_min_seconds = self.loop_min_seconds.clamp(0.0, 3600.0);
+        self.loop_max_seconds = self.loop_max_seconds.clamp(0.0, 3600.0);
+        if self.loop_max_seconds < self.loop_min_seconds {
+            std::mem::swap(&mut self.loop_min_seconds, &mut self.loop_max_seconds);
+        }
+        self.quick_fade_ms = self.quick_fade_ms.min(1000);
+        self.midi_input_channel = self.midi_input_channel.clamp(-1, 15);
+        self.tempo_min_bpm = self.tempo_min_bpm.clamp(40.0, 300.0);
+        self.tempo_max_bpm = self.tempo_max_bpm.clamp(40.0, 300.0);
+        if self.tempo_max_bpm < self.tempo_min_bpm {
+            std::mem::swap(&mut self.tempo_min_bpm, &mut self.tempo_max_bpm);
+        }
+        if !["loop", "oneshot", "beatmapped", "midi"].contains(&self.default_track_kind.as_str()) {
+            self.default_track_kind = "loop".to_string();
+        }
+        if !["smooth", "linear", "fast", "slow", "sharp", "hold"]
+            .contains(&self.default_fade_curve.as_str())
+        {
+            self.default_fade_curve = "smooth".to_string();
+        }
+        for rate in [
+            &mut self.sync_generate_frame_rate,
+            &mut self.sync_trigger_frame_rate,
+        ] {
+            if !["24", "25", "29.97", "30"].contains(&rate.as_str()) {
+                *rate = "25".to_string();
+            }
+        }
+        if !ENVELOPE_TARGETS.contains(&self.envelope_color_target.as_str()) {
+            self.envelope_color_target = "Volume".to_string();
+        }
+        self.preview_loop_repeats = self.preview_loop_repeats.clamp(1, 64);
+        self.preview_oneshot_seconds = self.preview_oneshot_seconds.clamp(1, 600);
+        self.preview_tempo_mapped_measures = self.preview_tempo_mapped_measures.clamp(1, 256);
+        self.disabled_instruments.sort();
+        self.disabled_instruments.dedup();
+    }
+
+    /// Serialise to pretty JSON (the persisted form).
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Parse persisted JSON; unknown/missing fields fall back to
+    /// defaults and the result is normalised.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let mut prefs: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        prefs.normalize();
+        Ok(prefs)
+    }
+
+    /// Default standalone preferences file:
+    /// `$HOME/.config/alkali/preferences.json`. (If the coordinator
+    /// embeds `PrefsState` in the existing settings file instead,
+    /// this is unused.)
+    pub fn default_prefs_path() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".config/alkali/preferences.json"))
+            .unwrap_or_else(|| PathBuf::from("alkali-preferences.json"))
+    }
+
+    /// Write the persisted form to `path`, creating parent folders.
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_json())
+    }
+
+    /// Load from `path`; a missing file yields the defaults (first
+    /// run), a corrupt file is an error the caller can surface.
+    pub fn load_from_path(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The non-empty plug-in search folders, in order.
     pub fn plugin_paths(&self) -> Vec<&str> {
         [
@@ -661,6 +977,218 @@ impl PrefsState {
         .into_iter()
         .filter(|p| !p.trim().is_empty())
         .collect()
+    }
+
+    /// Whether a scanned instrument is enabled in the chooser.
+    pub fn instrument_enabled(&self, name: &str) -> bool {
+        !self.disabled_instruments.iter().any(|n| n == name)
+    }
+
+    pub fn set_instrument_enabled(&mut self, name: &str, enabled: bool) {
+        self.disabled_instruments.retain(|n| n != name);
+        if !enabled {
+            self.disabled_instruments.push(name.to_string());
+            self.disabled_instruments.sort();
+        }
+    }
+
+    /// Configured external editors as `(display name, path)`; the
+    /// name falls back to the program's file stem.
+    pub fn editing_app_list(&self) -> Vec<(String, String)> {
+        self.editing_apps
+            .iter()
+            .zip(&self.editing_app_names)
+            .filter(|(path, _)| !path.trim().is_empty())
+            .map(|(path, name)| {
+                let name = if name.trim().is_empty() {
+                    Path::new(path.trim())
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.trim().to_string())
+                } else {
+                    name.trim().to_string()
+                };
+                (name, path.trim().to_string())
+            })
+            .collect()
+    }
+
+    /// Clamp a project tempo into the Editing-tab range.
+    pub fn clamp_tempo(&self, bpm: f32) -> f32 {
+        bpm.clamp(self.tempo_min_bpm, self.tempo_max_bpm)
+    }
+
+    /// Classify imported audio by length: shorter than the loop
+    /// range is a one-shot, inside it a loop, longer tempo-mapped.
+    pub fn classify_import(&self, seconds: f32) -> ImportKind {
+        if seconds < self.loop_min_seconds {
+            ImportKind::OneShot
+        } else if seconds <= self.loop_max_seconds {
+            ImportKind::Loop
+        } else {
+            ImportKind::Beatmapped
+        }
+    }
+
+    /// Snap-grid spacing in beats (quarter note = 1) for the chosen
+    /// label. "Ruler Marks" follows the visible ruler, approximated
+    /// here as one beat; "Measures" uses `beats_per_measure`.
+    pub fn grid_beats(&self, beats_per_measure: f32) -> f32 {
+        match self.grid.as_str() {
+            "Measures" => beats_per_measure.max(1.0),
+            "Half Notes" => 2.0,
+            "Quarter Note Triplets" => 2.0 / 3.0,
+            "8th Notes" => 0.5,
+            "8th Note Triplets" => 1.0 / 3.0,
+            "16th Notes" => 0.25,
+            "16th Note Triplets" => 1.0 / 6.0,
+            "32nd Notes" => 0.125,
+            "32nd Note Triplets" => 1.0 / 12.0,
+            "64th Notes" => 0.0625,
+            "64th Note Triplets" => 1.0 / 24.0,
+            _ => 1.0, // Ruler Marks, Quarter Notes
+        }
+    }
+
+    /// Effective colour for an envelope target (`"Volume"`, `"Pan"`,
+    /// `"Bus send"`): the custom colour when enabled for that
+    /// target, else the built-in colour.
+    pub fn envelope_color(&self, target: &str) -> Color32 {
+        let idx = ENVELOPE_TARGETS
+            .iter()
+            .position(|t| *t == target)
+            .unwrap_or(0);
+        let rgb = if self.envelope_color_custom[idx] {
+            self.envelope_colors[idx]
+        } else {
+            ENVELOPE_DEFAULT_COLORS[idx]
+        };
+        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+    }
+
+    /// Explorer preview plan for one file of `media_seconds` at the
+    /// project tempo. `kind` is a track-kind string.
+    pub fn preview_plan(
+        &self,
+        kind: &str,
+        media_seconds: f64,
+        bpm: f64,
+        beats_per_measure: f64,
+    ) -> PreviewPlan {
+        match kind {
+            "loop" => PreviewPlan {
+                repeats: self.preview_loop_repeats,
+                max_seconds: media_seconds * self.preview_loop_repeats as f64,
+            },
+            "beatmapped" => {
+                let measures_seconds = if bpm > 0.0 {
+                    self.preview_tempo_mapped_measures as f64 * beats_per_measure * 60.0 / bpm
+                } else {
+                    media_seconds
+                };
+                PreviewPlan {
+                    repeats: 1,
+                    max_seconds: measures_seconds.min(media_seconds),
+                }
+            }
+            _ => PreviewPlan {
+                repeats: 1,
+                max_seconds: (self.preview_oneshot_seconds as f64).min(media_seconds),
+            },
+        }
+    }
+
+    /// Folder for temporary/autosave files: the configured folder,
+    /// or the system temp folder when blank.
+    pub fn temp_dir(&self) -> PathBuf {
+        if self.temp_folder.trim().is_empty() {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from(self.temp_folder.trim())
+        }
+    }
+
+    pub fn temp_file(&self, name: &str) -> PathBuf {
+        self.temp_dir().join(name)
+    }
+
+    /// Streaming ring size in frames from the buffering slider.
+    pub fn streaming_ring_frames(&self) -> usize {
+        (self.buffer_seconds * self.sample_rate as f32).round() as usize
+    }
+
+    /// Snapshot of every behavioural effect; see [`PrefsEffects`].
+    pub fn effects(&self) -> PrefsEffects {
+        PrefsEffects {
+            autosave_interval: self
+                .autosave
+                .then(|| std::time::Duration::from_secs(self.autosave_minutes as u64 * 60)),
+            theme_light: self.theme_light,
+            open_last_project: self.open_last_project,
+            show_splash: self.show_splash,
+            draw_event_contents: self.draw_event_contents,
+            undo_for_fx_params: self.undo_for_fx_params,
+            undo_limit: (self.undo_depth > 0).then_some(self.undo_depth as usize),
+            confirm_media_delete: self.confirm_media_delete,
+            close_media_when_inactive: self.close_media_when_inactive,
+            close_ports_when_inactive: self.close_ports_when_inactive,
+            multimedia_keyboard: self.multimedia_keyboard,
+            prompt_region_marker_names: self.prompt_region_marker_names,
+            large_render_64bit: self.large_render_64bit,
+            recent_limit: self.recent_enabled.then_some(self.recent_projects as usize),
+            temp_dir: self.temp_dir(),
+            snap_enabled: self.snap,
+            snap_grid_only: self.snap_grid_only,
+            grid_beats: self.grid_beats(4.0),
+            ripple_edits: self.ripple_edits,
+            lock_envelopes_to_events: self.lock_envelopes_to_events,
+            playback_device: device_option(&self.playback_device),
+            rear_device: device_option(&self.rear_device),
+            center_lfe_device: device_option(&self.center_lfe_device),
+            record_device: device_option(&self.record_device),
+            buffer_seconds: self.buffer_seconds,
+            buffer_frames: self.buffer_frames,
+            sample_rate: self.sample_rate,
+            record_bit_depth: self.record_bit_depth,
+            auto_latency_offset: self.auto_latency_offset,
+            latency_offset_ms: if self.auto_latency_offset {
+                0.0
+            } else {
+                self.latency_offset_ms
+            },
+            loop_min_seconds: self.loop_min_seconds,
+            loop_max_seconds: self.loop_max_seconds,
+            quick_fade_samples: self
+                .quick_fade_edges
+                .then(|| (self.quick_fade_ms as usize * self.sample_rate as usize) / 1000),
+            midi_in: device_option(&self.midi_in),
+            midi_out: device_option(&self.midi_out),
+            midi_thru: self.midi_thru,
+            generate_midi_clock: self.generate_midi_clock,
+            enable_realtime_midi: self.enable_realtime_midi,
+            midi_input_channel: (self.midi_input_channel >= 0)
+                .then_some(self.midi_input_channel as u8),
+            plugin_paths: self.plugin_paths().into_iter().map(PathBuf::from).collect(),
+            plugin_scan_on_startup: self.plugin_scan_on_startup,
+            disabled_instruments: self.disabled_instruments.clone(),
+            tempo_min_bpm: self.tempo_min_bpm,
+            tempo_max_bpm: self.tempo_max_bpm,
+            editing_apps: self.editing_app_list(),
+            detect_external_editors: self.detect_external_editors,
+            default_track_kind: self.default_track_kind.clone(),
+            default_fade_curve: self.default_fade_curve.clone(),
+            sync: SyncEffects {
+                generate_timecode_device: device_option(&self.sync_generate_device),
+                generate_frame_rate: self.sync_generate_frame_rate.parse().unwrap_or(25.0),
+                generate_clock_device: device_option(&self.sync_clock_device),
+                trigger_device: device_option(&self.sync_trigger_device),
+                trigger_frame_rate: self.sync_trigger_frame_rate.parse().unwrap_or(25.0),
+            },
+            browser_multi_preview: self.browser_multi_preview,
+            preview_loop_repeats: self.preview_loop_repeats,
+            preview_oneshot_seconds: self.preview_oneshot_seconds,
+            preview_tempo_mapped_measures: self.preview_tempo_mapped_measures,
+        }
     }
 }
 
@@ -681,14 +1209,66 @@ pub const GRID_SPACINGS: [&str; 13] = [
     "64th Note Triplets",
 ];
 
-/// Show the tabbed Preferences dialog. `keyboard_ui` is rendered at
-/// the bottom of the General tab (under a "Keyboard" heading) so the
-/// caller can embed its existing key-binding editor without this
-/// module knowing about bindings.
-pub fn show_preferences(
+/// Device/port combo: `"(None)"` first (labelled `none_label`), then
+/// the caller's list, plus the stored value if it is not listed (so
+/// an unplugged device stays visible instead of vanishing).
+fn combo_device(
+    ui: &mut Ui,
+    id: &str,
+    value: &mut String,
+    options: &[String],
+    none_label: &str,
+    width: f32,
+) {
+    let selected = if device_option(value).is_none() {
+        none_label.to_string()
+    } else {
+        value.clone()
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(width)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, NO_DEVICE.to_string(), none_label);
+            for name in options {
+                ui.selectable_value(value, name.clone(), name.as_str());
+            }
+            if device_option(value).is_some() && !options.iter().any(|o| o == value) {
+                let current = value.clone();
+                ui.selectable_value(value, current.clone(), format!("{current} (not present)"));
+            }
+        });
+}
+
+/// Folder text field with a Browse button (native folder picker).
+fn folder_field(ui: &mut Ui, value: &mut String, width: f32) {
+    ui.horizontal(|ui| {
+        text_field(ui, value, width);
+        if ui
+            .button(format!("{} Browse...", ph::FOLDER_OPEN))
+            .clicked()
+        {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                *value = dir.to_string_lossy().into_owned();
+            }
+        }
+    });
+}
+
+/// Show the tabbed Preferences dialog with live device/instrument
+/// lists. `keyboard_ui` is rendered at the bottom of the General tab
+/// (under a "Keyboard" heading) so the caller can embed its existing
+/// key-binding editor without this module knowing about bindings.
+///
+/// On [`PrefsAction::Applied`] the caller should `normalize()`,
+/// persist the state, and copy [`PrefsState::effects`] into live
+/// app state. On [`PrefsAction::RescanPlugins`] rescan the plug-in
+/// folders and pass fresh [`PrefsLists::instruments`].
+pub fn show_preferences_with(
     ctx: &egui::Context,
     state: &mut PrefsState,
     open: &mut bool,
+    lists: &PrefsLists<'_>,
     mut keyboard_ui: impl FnMut(&mut Ui),
 ) -> PrefsAction {
     if !*open {
@@ -696,7 +1276,7 @@ pub fn show_preferences(
     }
     let mut action = PrefsAction::None;
     let mut close = false;
-    dialog_window("Preferences", open, 520.0, true).show(ctx, |ui| {
+    dialog_window("Preferences", open, 560.0, true).show(ctx, |ui| {
         style_dialog_ui(ui);
         ui.horizontal_wrapped(|ui| {
             for tab in PrefsTab::ALL {
@@ -706,15 +1286,19 @@ pub fn show_preferences(
         ui.separator();
         group_frame().show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(380.0)
+                .max_height(400.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_min_width(470.0);
+                    ui.set_min_width(510.0);
                     match state.tab {
                         PrefsTab::General => prefs_general(ui, state, &mut keyboard_ui),
-                        PrefsTab::Audio => prefs_audio(ui, state),
-                        PrefsTab::Midi => prefs_midi(ui, state),
-                        PrefsTab::Instruments => prefs_instruments(ui, state),
+                        PrefsTab::Audio => prefs_audio(ui, state, lists),
+                        PrefsTab::Midi => prefs_midi(ui, state, lists),
+                        PrefsTab::Instruments => {
+                            if prefs_instruments(ui, state, lists) {
+                                action = PrefsAction::RescanPlugins;
+                            }
+                        }
                         PrefsTab::Video => {
                             ui.label("Video preferences");
                             ui.add_space(4.0);
@@ -724,7 +1308,7 @@ pub fn show_preferences(
                             );
                         }
                         PrefsTab::Editing => prefs_editing(ui, state),
-                        PrefsTab::Sync => prefs_sync(ui, state),
+                        PrefsTab::Sync => prefs_sync(ui, state, lists),
                         PrefsTab::Other => prefs_other(ui, state),
                     }
                 });
@@ -756,6 +1340,17 @@ pub fn show_preferences(
     action
 }
 
+/// [`show_preferences_with`] with no device/instrument lists (device
+/// combos offer only the sentinel plus the stored value).
+pub fn show_preferences(
+    ctx: &egui::Context,
+    state: &mut PrefsState,
+    open: &mut bool,
+    keyboard_ui: impl FnMut(&mut Ui),
+) -> PrefsAction {
+    show_preferences_with(ctx, state, open, &PrefsLists::default(), keyboard_ui)
+}
+
 fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&mut Ui)) {
     ui.label("General preferences:");
     field_frame().show(ui, |ui| {
@@ -774,12 +1369,24 @@ fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&
             "Confirm media file deletion when still in use",
         );
         ui.checkbox(
+            &mut s.close_media_when_inactive,
+            "Close media files when this is not the active application",
+        );
+        ui.checkbox(
             &mut s.close_ports_when_inactive,
             "Close audio and MIDI ports when this is not the active application",
         );
         ui.checkbox(
             &mut s.multimedia_keyboard,
             "Enable multimedia keyboard support",
+        );
+        ui.checkbox(
+            &mut s.large_render_64bit,
+            "Automatically render large Wave files in 64-bit float format",
+        );
+        ui.checkbox(
+            &mut s.prompt_region_marker_names,
+            "Prompt for region and marker names if not playing",
         );
         ui.checkbox(&mut s.theme_light, "Use classic light theme");
         ui.checkbox(&mut s.autosave, "Enable autosave (crash recovery)");
@@ -799,11 +1406,14 @@ fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&
             ui.label("Undo history depth (0 = unlimited):");
             ui.add(egui::DragValue::new(&mut s.undo_depth).range(0..=10_000));
             ui.end_row();
-            ui.label("Recently used project list:");
-            ui.add(egui::DragValue::new(&mut s.recent_projects).range(0..=32));
+            ui.checkbox(&mut s.recent_enabled, "Recently used project list:");
+            ui.add_enabled(
+                s.recent_enabled,
+                egui::DragValue::new(&mut s.recent_projects).range(0..=32),
+            );
             ui.end_row();
             ui.label("Temporary files folder:");
-            text_field(ui, &mut s.temp_folder, 280.0);
+            folder_field(ui, &mut s.temp_folder, 280.0);
             ui.end_row();
             ui.label("Grid spacing:");
             combo_plain(ui, "prefs-grid", &mut s.grid, &GRID_SPACINGS, 200.0);
@@ -820,22 +1430,59 @@ fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&
     keyboard_ui(ui);
 }
 
-fn prefs_audio(ui: &mut Ui, s: &mut PrefsState) {
+fn prefs_audio(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
     egui::Grid::new("prefs-audio-grid")
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
             ui.label("Audio device type:");
-            text_field(ui, &mut s.audio_device_type, 240.0);
+            combo_plain(
+                ui,
+                "prefs-audio-device-type",
+                &mut s.audio_device_type,
+                &["System default", "ALSA", "JACK", "PulseAudio / PipeWire"],
+                260.0,
+            );
             ui.end_row();
             ui.label("Default stereo and front playback device:");
-            text_field(ui, &mut s.playback_device, 240.0);
+            combo_device(
+                ui,
+                "prefs-playback-device",
+                &mut s.playback_device,
+                lists.audio_outputs,
+                "System default",
+                260.0,
+            );
             ui.end_row();
             ui.label("Default rear playback device:");
-            text_field(ui, &mut s.rear_device, 240.0);
+            combo_device(
+                ui,
+                "prefs-rear-device",
+                &mut s.rear_device,
+                lists.audio_outputs,
+                "System default",
+                260.0,
+            );
             ui.end_row();
             ui.label("Default center and LFE playback device:");
-            text_field(ui, &mut s.center_lfe_device, 240.0);
+            combo_device(
+                ui,
+                "prefs-center-device",
+                &mut s.center_lfe_device,
+                lists.audio_outputs,
+                "System default",
+                260.0,
+            );
+            ui.end_row();
+            ui.label("Default record device:");
+            combo_device(
+                ui,
+                "prefs-record-device",
+                &mut s.record_device,
+                lists.audio_inputs,
+                "System default",
+                260.0,
+            );
             ui.end_row();
             ui.label("Sample rate (Hz):");
             egui::ComboBox::from_id_salt("prefs-sample-rate")
@@ -844,6 +1491,16 @@ fn prefs_audio(ui: &mut Ui, s: &mut PrefsState) {
                 .show_ui(ui, |ui| {
                     for rate in [22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000] {
                         ui.selectable_value(&mut s.sample_rate, rate, format!("{rate}"));
+                    }
+                });
+            ui.end_row();
+            ui.label("Record bit depth:");
+            egui::ComboBox::from_id_salt("prefs-bit-depth")
+                .selected_text(format!("{} Bit", s.record_bit_depth))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for bits in [16u32, 24, 32] {
+                        ui.selectable_value(&mut s.record_bit_depth, bits, format!("{bits} Bit"));
                     }
                 });
             ui.end_row();
@@ -861,6 +1518,7 @@ fn prefs_audio(ui: &mut Ui, s: &mut PrefsState) {
     ui.horizontal(|ui| {
         ui.label("Playback buffering (seconds):");
         ui.add(egui::Slider::new(&mut s.buffer_seconds, 0.05..=2.0).fixed_decimals(2));
+        ui.weak(format!("{} frames", s.streaming_ring_frames()));
     });
     ui.checkbox(
         &mut s.auto_latency_offset,
@@ -905,27 +1563,55 @@ fn prefs_audio(ui: &mut Ui, s: &mut PrefsState) {
     });
 }
 
-fn prefs_midi(ui: &mut Ui, s: &mut PrefsState) {
-    ui.label("Make these devices available for MIDI track playback:");
+fn prefs_midi(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
+    ui.label("Make this device available for MIDI track playback and Generate MIDI Clock:");
     field_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.strong("Output port");
-            ui.add_space(120.0);
+            ui.add_space(150.0);
             ui.strong("MIDI thru from");
         });
         ui.separator();
-        text_field(ui, &mut s.midi_out, 320.0);
+        ui.horizontal(|ui| {
+            combo_device(
+                ui,
+                "prefs-midi-out",
+                &mut s.midi_out,
+                lists.midi_outputs,
+                NO_DEVICE,
+                240.0,
+            );
+            ui.weak(if s.midi_thru {
+                device_option(&s.midi_in).unwrap_or_else(|| "(Not Enabled)".to_string())
+            } else {
+                "(Not Enabled)".to_string()
+            });
+        });
     });
     ui.add_space(6.0);
-    ui.label("Make these devices available for MIDI input:");
+    ui.label("Make this device available for MIDI input:");
     field_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.strong("Input port");
-            ui.add_space(120.0);
+            ui.add_space(150.0);
             ui.strong("MIDI thru to");
         });
         ui.separator();
-        text_field(ui, &mut s.midi_in, 320.0);
+        ui.horizontal(|ui| {
+            combo_device(
+                ui,
+                "prefs-midi-in",
+                &mut s.midi_in,
+                lists.midi_inputs,
+                NO_DEVICE,
+                240.0,
+            );
+            ui.weak(if s.midi_thru {
+                device_option(&s.midi_out).unwrap_or_else(|| "(Not Enabled)".to_string())
+            } else {
+                "(Not Enabled)".to_string()
+            });
+        });
     });
     ui.add_space(4.0);
     ui.checkbox(&mut s.midi_thru, "Enable MIDI thru");
@@ -934,21 +1620,38 @@ fn prefs_midi(ui: &mut Ui, s: &mut PrefsState) {
         "Generate MIDI clock on playback devices",
     );
     ui.checkbox(&mut s.enable_realtime_midi, "Enable real-time MIDI");
+    ui.horizontal(|ui| {
+        ui.label("Live input channel:");
+        egui::ComboBox::from_id_salt("prefs-midi-channel")
+            .selected_text(if s.midi_input_channel < 0 {
+                "Omni".to_string()
+            } else {
+                format!("{}", s.midi_input_channel + 1)
+            })
+            .width(100.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.midi_input_channel, -1, "Omni");
+                for ch in 0..16 {
+                    ui.selectable_value(&mut s.midi_input_channel, ch, format!("{}", ch + 1));
+                }
+            });
+    });
 }
 
-fn prefs_instruments(ui: &mut Ui, s: &mut PrefsState) {
+/// Returns true when Refresh was pressed (caller rescans).
+fn prefs_instruments(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) -> bool {
     egui::Grid::new("prefs-instruments-grid")
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
             ui.label("Default instrument search folder:");
-            text_field(ui, &mut s.plugin_path, 280.0);
+            folder_field(ui, &mut s.plugin_path, 280.0);
             ui.end_row();
             ui.label("Alternate search folder 1:");
-            text_field(ui, &mut s.plugin_path_alt1, 280.0);
+            folder_field(ui, &mut s.plugin_path_alt1, 280.0);
             ui.end_row();
             ui.label("Alternate search folder 2:");
-            text_field(ui, &mut s.plugin_path_alt2, 280.0);
+            folder_field(ui, &mut s.plugin_path_alt2, 280.0);
             ui.end_row();
         });
     ui.checkbox(
@@ -956,18 +1659,44 @@ fn prefs_instruments(ui: &mut Ui, s: &mut PrefsState) {
         "Scan for instruments on startup",
     );
     ui.add_space(4.0);
-    ui.label("Instruments available as soft synths:");
+    ui.label("Select instruments to be available as soft synths:");
     field_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.strong("Name");
-            ui.add_space(140.0);
-            ui.strong("Vendor");
-            ui.add_space(80.0);
-            ui.strong("Location");
-        });
-        ui.separator();
-        ui.weak("(populated by the caller's plug-in scan)");
+        egui::Grid::new("prefs-instruments-list")
+            .num_columns(4)
+            .spacing([8.0, 2.0])
+            .striped(true)
+            .show(ui, |ui| {
+                ui.strong("");
+                ui.strong("Name");
+                ui.strong("Vendor");
+                ui.strong("Location");
+                ui.end_row();
+                if lists.instruments.is_empty() {
+                    ui.label("");
+                    ui.weak("(none found — set a search folder and Refresh)");
+                    ui.label("");
+                    ui.label("");
+                    ui.end_row();
+                }
+                for inst in lists.instruments {
+                    let mut enabled = s.instrument_enabled(&inst.name);
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        s.set_instrument_enabled(&inst.name, enabled);
+                    }
+                    ui.label(&inst.name);
+                    ui.label(&inst.vendor);
+                    ui.weak(&inst.location);
+                    ui.end_row();
+                }
+            });
     });
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            dialog_button(ui, "Refresh").clicked()
+        })
+        .inner
+    })
+    .inner
 }
 
 fn prefs_editing(ui: &mut Ui, s: &mut PrefsState) {
@@ -990,17 +1719,46 @@ fn prefs_editing(ui: &mut Ui, s: &mut PrefsState) {
     for i in 0..3 {
         ui.add_space(4.0);
         ui.label(format!("Editing application {}:", i + 1));
-        text_field(ui, &mut s.editing_apps[i], 360.0);
+        ui.horizontal(|ui| {
+            text_field(ui, &mut s.editing_apps[i], 360.0);
+            if ui
+                .button(format!("{} Browse...", ph::FOLDER_OPEN))
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    s.editing_apps[i] = path.to_string_lossy().into_owned();
+                    if s.editing_app_names[i].trim().is_empty() {
+                        if let Some(stem) = path.file_stem() {
+                            s.editing_app_names[i] = stem.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
+        });
         ui.horizontal(|ui| {
             ui.add_space(60.0);
             ui.label("Name:");
             text_field(ui, &mut s.editing_app_names[i], 200.0);
-            if dialog_button(ui, "Clear").clicked() {
+            let has_app =
+                !s.editing_apps[i].trim().is_empty() || !s.editing_app_names[i].trim().is_empty();
+            if ui
+                .add_enabled(
+                    has_app,
+                    egui::Button::new("Clear")
+                        .corner_radius(CornerRadius::ZERO)
+                        .min_size(egui::vec2(75.0, 23.0)),
+                )
+                .clicked()
+            {
                 s.editing_apps[i].clear();
                 s.editing_app_names[i].clear();
             }
         });
     }
+    ui.checkbox(
+        &mut s.detect_external_editors,
+        "Check for installed external editors on startup",
+    );
     ui.separator();
     egui::Grid::new("prefs-editing-grid")
         .num_columns(2)
@@ -1032,45 +1790,83 @@ fn prefs_editing(ui: &mut Ui, s: &mut PrefsState) {
         });
 }
 
-fn prefs_sync(ui: &mut Ui, s: &mut PrefsState) {
+fn prefs_sync(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
     ui.weak(
         "The timecode generate device can't be shared with MIDI playback \
          devices. If no devices are listed, check the MIDI page and \
          deselect the device you want to use for timecode generation.",
     );
     ui.add_space(4.0);
-    egui::Grid::new("prefs-sync-grid")
+    ui.label("Generate MIDI Timecode settings:");
+    egui::Grid::new("prefs-sync-gen-grid")
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
-            ui.label("Sync mode:");
-            combo_plain(
+            ui.label("Output device:");
+            combo_device(
                 ui,
-                "prefs-sync-mode",
-                &mut s.sync_mode,
-                &[
-                    "Off",
-                    "Generate timecode",
-                    "Generate clock",
-                    "Trigger from timecode",
-                ],
-                220.0,
+                "prefs-sync-generate-device",
+                &mut s.sync_generate_device,
+                lists.midi_outputs,
+                NO_DEVICE,
+                260.0,
             );
-            ui.end_row();
-            ui.label("Generate: output device:");
-            text_field(ui, &mut s.sync_output_device, 240.0);
-            ui.end_row();
-            ui.label("Trigger: input device:");
-            text_field(ui, &mut s.sync_input_device, 240.0);
             ui.end_row();
             ui.label("Frame rate:");
-            combo_plain(
+            ui.add_enabled_ui(device_option(&s.sync_generate_device).is_some(), |ui| {
+                combo_plain(
+                    ui,
+                    "prefs-sync-generate-rate",
+                    &mut s.sync_generate_frame_rate,
+                    &["24", "25", "29.97", "30"],
+                    140.0,
+                );
+            });
+            ui.end_row();
+        });
+    ui.add_space(4.0);
+    ui.label("Generate MIDI Clock settings:");
+    egui::Grid::new("prefs-sync-clock-grid")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("Output device:");
+            combo_device(
                 ui,
-                "prefs-sync-frame-rate",
-                &mut s.sync_frame_rate,
-                &["24", "25", "29.97", "30"],
-                120.0,
+                "prefs-sync-clock-device",
+                &mut s.sync_clock_device,
+                lists.midi_outputs,
+                NO_DEVICE,
+                260.0,
             );
+            ui.end_row();
+        });
+    ui.add_space(4.0);
+    ui.label("Trigger from MIDI Timecode settings:");
+    egui::Grid::new("prefs-sync-trigger-grid")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("Input device:");
+            combo_device(
+                ui,
+                "prefs-sync-trigger-device",
+                &mut s.sync_trigger_device,
+                lists.midi_inputs,
+                NO_DEVICE,
+                260.0,
+            );
+            ui.end_row();
+            ui.label("Frame rate:");
+            ui.add_enabled_ui(device_option(&s.sync_trigger_device).is_some(), |ui| {
+                combo_plain(
+                    ui,
+                    "prefs-sync-trigger-rate",
+                    &mut s.sync_trigger_frame_rate,
+                    &["24", "25", "29.97", "30"],
+                    140.0,
+                );
+            });
             ui.end_row();
         });
 }
@@ -1082,26 +1878,30 @@ fn prefs_other(ui: &mut Ui, s: &mut PrefsState) {
             ui,
             "prefs-envelope-target",
             &mut s.envelope_color_target,
-            &["Volume", "Pan", "Bus send"],
+            &ENVELOPE_TARGETS,
             160.0,
         );
     });
-    ui.radio_value(&mut s.envelope_color_custom, false, "Default");
-    ui.radio_value(&mut s.envelope_color_custom, true, "Custom:");
-    ui.add_enabled_ui(s.envelope_color_custom, |ui| {
+    let idx = ENVELOPE_TARGETS
+        .iter()
+        .position(|t| *t == s.envelope_color_target)
+        .unwrap_or(0);
+    ui.radio_value(&mut s.envelope_color_custom[idx], false, "Default");
+    ui.radio_value(&mut s.envelope_color_custom[idx], true, "Custom:");
+    ui.add_enabled_ui(s.envelope_color_custom[idx], |ui| {
         for (i, name) in ["Red:", "Green:", "Blue:"].iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(*name);
-                ui.add(egui::Slider::new(&mut s.envelope_rgb[i], 0..=255));
+                ui.add(egui::Slider::new(&mut s.envelope_colors[idx][i], 0..=255));
             });
         }
     });
-    // Colour swatch.
+    // Colour swatch (effective colour for the selected target).
     let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 28.0), egui::Sense::hover());
     ui.painter().rect_filled(
         rect,
         CornerRadius::ZERO,
-        Color32::from_rgb(s.envelope_rgb[0], s.envelope_rgb[1], s.envelope_rgb[2]),
+        s.envelope_color(ENVELOPE_TARGETS[idx]),
     );
     ui.painter().rect_stroke(
         rect,
@@ -1112,19 +1912,19 @@ fn prefs_other(ui: &mut Ui, s: &mut PrefsState) {
     ui.separator();
     ui.checkbox(
         &mut s.browser_multi_preview,
-        "Enable multiple-selection preview in media browser",
+        "Enable multiple-selection preview in Explorer window",
     );
     egui::Grid::new("prefs-other-grid")
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
-            ui.label("Number of times to repeat each loop:");
+            ui.label("Number of times to repeat each Loop:");
             ui.add(egui::DragValue::new(&mut s.preview_loop_repeats).range(1..=64));
             ui.end_row();
-            ui.label("Seconds of each one-shot to play:");
+            ui.label("Seconds of each One-Shot to play:");
             ui.add(egui::DragValue::new(&mut s.preview_oneshot_seconds).range(1..=600));
             ui.end_row();
-            ui.label("Number of tempo-mapped measures to play:");
+            ui.label("Number of Beatmapped measures to play:");
             ui.add(egui::DragValue::new(&mut s.preview_tempo_mapped_measures).range(1..=256));
             ui.end_row();
         });
@@ -1140,7 +1940,7 @@ pub const RENDER_FORMATS: [(&str, &str); 6] = [
     ("wav", "Wave (*.wav)"),
     ("flac", "FLAC (*.flac)"),
     ("mp3", "MP3 Audio (*.mp3)"),
-    ("ogg", "Ogg Vorbis (*.ogg)"),
+    ("ogg", "Ogg Opus (*.ogg)"),
     ("aiff", "AIFF (*.aif)"),
     ("opus", "Opus (*.opus)"),
 ];
@@ -1172,6 +1972,14 @@ pub struct RenderAsState {
     pub markers: bool,
     /// Save each track as a separate file.
     pub separate_tracks: bool,
+    /// Folder the render is saved into ("" = current folder).
+    pub folder: String,
+    /// Video options from the reference dialog; audio renders leave
+    /// them disabled (video is out of scope for this DAW).
+    pub stretch_video: bool,
+    pub fast_video_resize: bool,
+    /// About... toggles the format description readout.
+    pub about_shown: bool,
 }
 
 impl Default for RenderAsState {
@@ -1184,6 +1992,10 @@ impl Default for RenderAsState {
             loop_only: false,
             markers: true,
             separate_tracks: false,
+            folder: String::new(),
+            stretch_video: false,
+            fast_video_resize: false,
+            about_shown: false,
         }
     }
 }
@@ -1238,8 +2050,57 @@ pub fn show_render_as(
         return None;
     }
     let mut action = None;
-    dialog_window("Render As", open, 460.0, true).show(ctx, |ui| {
+    dialog_window("Render As", open, 520.0, true).show(ctx, |ui| {
         style_dialog_ui(ui);
+        ui.horizontal(|ui| {
+            ui.label("Save in:");
+            folder_field(ui, &mut state.folder, 340.0);
+        });
+        // File list for the save folder, as in the reference dialog.
+        let dir = if state.folder.trim().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            std::path::PathBuf::from(state.folder.trim())
+        };
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        field_frame().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(90.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Name");
+                        ui.add_space(240.0);
+                        ui.strong("Date modified");
+                    });
+                    for name in names.iter().take(50) {
+                        let modified = std::fs::metadata(dir.join(name))
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| format!("{} days ago", d.as_secs() / 86_400))
+                            .unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(state.filename == *name, name).clicked() {
+                                state.filename = name
+                                    .rsplit_once('.')
+                                    .map(|(stem, _)| stem.to_string())
+                                    .unwrap_or_else(|| name.clone());
+                            }
+                            ui.weak(modified);
+                        });
+                    }
+                    if names.is_empty() {
+                        ui.weak("(empty folder)");
+                    }
+                });
+        });
         egui::Grid::new("render-as-grid")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -1293,6 +2154,17 @@ pub fn show_render_as(
             &mut state.separate_tracks,
             "Save each track as a separate file",
         );
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(
+                &mut state.stretch_video,
+                "Stretch video to fill output frame (do not letterbox)",
+            ),
+        );
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(&mut state.fast_video_resize, "Fast video resizing"),
+        );
         ui.separator();
         ui.horizontal(|ui| {
             let can_save = !state.filename.trim().is_empty();
@@ -1310,10 +2182,33 @@ pub fn show_render_as(
             if dialog_button(ui, "Cancel").clicked() {
                 action = Some(RenderAction::Cancel);
             }
+            if dialog_button(ui, "Custom...").clicked() {
+                // Cycle template presets; the description follows.
+                let presets = [
+                    "Default Template",
+                    "44,100 Hz, 16 Bit, Stereo",
+                    "48,000 Hz, 16 Bit, Stereo",
+                    "44,100 Hz, 24 Bit, Stereo",
+                    "48,000 Hz, 24 Bit, Stereo",
+                    "96,000 Hz, 24 Bit, Stereo",
+                ];
+                let idx = presets
+                    .iter()
+                    .position(|p| *p == state.template)
+                    .unwrap_or(0);
+                state.template = presets[(idx + 1) % presets.len()].to_string();
+                state.description = format!("Render {}", state.template);
+            }
+            if dialog_button(ui, "About...").clicked() {
+                state.about_shown = !state.about_shown;
+            }
             if can_save {
                 ui.weak(state.file_name_with_extension());
             }
         });
+        if state.about_shown {
+            ui.weak(render_format_description(&state.format));
+        }
     });
     if action.is_some() {
         *open = false;
@@ -1325,32 +2220,61 @@ pub fn show_render_as(
 // Record
 // ---------------------------------------------------------------------
 
-/// State for the Record dialog. There is deliberately no count-in
-/// option: recording starts immediately from the project start or the
-/// given position.
+/// State for the Record dialog. The reference dialog has no count-in
+/// or punch controls; both are included here (defaulting to off, so
+/// the default behaviour matches the reference: recording starts
+/// immediately from the project start or the given position).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordState {
     /// Record type: false = Audio, true = MIDI.
     pub midi: bool,
+    /// Take file name (no folder). Kept in sync with
+    /// [`RecordState::take_file_name`] when Start is pressed.
     pub filename: String,
     pub folder: String,
+    /// Take naming template; `{track}`, `{project}` and `{n}`
+    /// (take number) are substituted. Empty = use `filename` as-is.
+    pub take_template: String,
+    pub take_number: u32,
+    /// Name of the track being recorded onto (for `{track}`).
+    pub track_name: String,
     /// Record from start of project (true) or from `position`.
     pub from_start: bool,
     /// Start position as a measure.beat.tick string, e.g. "5.1.000".
     pub position: String,
+    /// Count-in length in bars before recording starts (0 = none).
+    pub count_in_bars: u32,
+    /// Punch recording: only `punch_in_beat..punch_out_beat` (in
+    /// timeline beats) is kept from the take.
+    pub punch_enabled: bool,
+    pub punch_in_beat: f64,
+    pub punch_out_beat: f64,
     /// Make the new track follow project tempo (tempo-mapped track).
     pub beatmapped: bool,
     pub monitor: bool,
-    /// Record device name; "(None)" when unselected.
+    /// Record device name; "(None)" = system default / unselected.
+    /// For MIDI recording this holds the MIDI input port name.
     pub device: String,
+    /// Input channel selection: "stereo", "left", "right" or "mono"
+    /// (mix). Ignored for MIDI.
+    pub input_channel: String,
     pub sample_rate: u32,
     pub bit_depth: u32,
     /// Free-space readout for `folder`, filled in by the caller.
     pub free_space: String,
     /// Elapsed recording time readout, filled in by the caller.
     pub time_recorded: String,
-    /// Input level 0.0..=1.0 for the L/R meter, filled in by the caller.
+    /// True between Start and Stop (set by the dialog; the caller
+    /// may also clear it when the take ends on its own, e.g. at the
+    /// punch-out point).
+    pub recording: bool,
+    /// Input levels 0.0..=1.0 for the L/R meter. Updated by
+    /// [`show_record_full`] from the passed-in levels each frame.
     pub level: f32,
+    pub level_r: f32,
+    /// Peak-hold levels for the meter, decayed by the dialog.
+    pub peak_l: f32,
+    pub peak_r: f32,
 }
 
 impl Default for RecordState {
@@ -1359,16 +2283,57 @@ impl Default for RecordState {
             midi: false,
             filename: "Record Take 1".to_string(),
             folder: String::new(),
+            take_template: "Record Take {n}".to_string(),
+            take_number: 1,
+            track_name: "Record".to_string(),
             from_start: false,
             position: "1.1.000".to_string(),
+            count_in_bars: 0,
+            punch_enabled: false,
+            punch_in_beat: 0.0,
+            punch_out_beat: 8.0,
             beatmapped: true,
             monitor: true,
-            device: "(None)".to_string(),
+            device: NO_DEVICE.to_string(),
+            input_channel: "stereo".to_string(),
             sample_rate: 44_100,
             bit_depth: 16,
             free_space: String::new(),
             time_recorded: "00:00:00".to_string(),
+            recording: false,
             level: 0.0,
+            level_r: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+        }
+    }
+}
+
+/// Live lists/levels the caller passes to [`show_record_full`].
+/// `input_devices` comes from the engine's input enumeration
+/// (`list_input_devices`, mapping `DeviceInfo::name`),
+/// `midi_inputs` from the caller's MIDI port enumeration, and
+/// `level_l`/`level_r` from the recorder's meter (0.0..=1.0).
+#[derive(Clone, Copy)]
+pub struct RecordLists<'a> {
+    pub input_devices: &'a [String],
+    pub midi_inputs: &'a [String],
+    pub level_l: f32,
+    pub level_r: f32,
+    pub project_name: &'a str,
+    /// Beats per measure, for position parsing and count-in length.
+    pub beats_per_measure: f64,
+}
+
+impl Default for RecordLists<'_> {
+    fn default() -> Self {
+        Self {
+            input_devices: &[],
+            midi_inputs: &[],
+            level_l: 0.0,
+            level_r: 0.0,
+            project_name: "",
+            beats_per_measure: 4.0,
         }
     }
 }
@@ -1376,119 +2341,456 @@ impl Default for RecordState {
 /// What the user did in the Record dialog this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordAction {
+    /// Start pressed: begin recording per [`RecordState::plan`].
+    /// The dialog stays open (Stop/Cancel remain available) unless
+    /// the caller closes it.
     Start,
+    /// Stop pressed: finish and keep the take; dialog closes.
+    Stop,
+    /// Cancel pressed: discard (stopping first if recording);
+    /// dialog closes.
     Cancel,
 }
 
-/// Show the Record dialog. Returns `Some(action)` on the frame the
-/// user presses Start or Cancel (both close the dialog), else `None`.
+/// Validated recording setup derived from [`RecordState`] by
+/// [`RecordState::plan`]; everything the caller needs to start the
+/// recorder without re-parsing dialog fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordPlan {
+    pub midi: bool,
+    /// `None` = system default input / unselected MIDI port.
+    pub device: Option<String>,
+    pub input_channel: String,
+    pub sample_rate: u32,
+    pub bit_depth: u32,
+    /// Timeline beat recording starts at (0 = project start).
+    pub start_beat: f64,
+    /// Count-in length in beats before `start_beat` (play the
+    /// metronome/project for this long first; may start before 0,
+    /// in which case the caller pads with metronome-only bars).
+    pub count_in_beats: f64,
+    /// Kept region in timeline beats when punch is enabled.
+    pub punch: Option<(f64, f64)>,
+    pub beatmapped: bool,
+    pub monitor: bool,
+    /// Take file name (template expanded, no folder/extension
+    /// munging beyond what the template contains).
+    pub file_name: String,
+    /// Full output path: `folder` joined with `file_name`
+    /// (just `file_name` when no folder is set).
+    pub output_path: PathBuf,
+}
+
+/// Expand a take naming template: `{track}`, `{project}` and `{n}`
+/// are substituted; unknown placeholders are left as-is.
+pub fn expand_take_template(template: &str, track: &str, project: &str, n: u32) -> String {
+    template
+        .replace("{track}", track)
+        .replace("{project}", project)
+        .replace("{n}", &n.to_string())
+}
+
+/// Parse a measure.beat.tick position ("5.1.000", ticks are
+/// thousandths of a beat) into timeline beats. Measure and beat are
+/// 1-based. A bare number is taken as a beat count.
+pub fn parse_position_beats(position: &str, beats_per_measure: f64) -> Result<f64, String> {
+    let text = position.trim();
+    if text.is_empty() {
+        return Err("position is empty".to_string());
+    }
+    let parts: Vec<&str> = text.split('.').collect();
+    match parts.len() {
+        // Bare beat count, integer or decimal ("12", "12.5").
+        1 | 2 => text
+            .parse::<f64>()
+            .map_err(|_| format!("invalid position {position:?}")),
+        3 => {
+            let measure: f64 = parts[0]
+                .parse()
+                .map_err(|_| format!("invalid measure in {position:?}"))?;
+            let beat: f64 = parts[1]
+                .parse()
+                .map_err(|_| format!("invalid beat in {position:?}"))?;
+            let ticks: f64 = parts[2]
+                .parse()
+                .map_err(|_| format!("invalid ticks in {position:?}"))?;
+            if measure < 1.0 || beat < 1.0 || !(0.0..1000.0).contains(&ticks) {
+                return Err(format!("position {position:?} is out of range"));
+            }
+            Ok((measure - 1.0) * beats_per_measure.max(1.0) + (beat - 1.0) + ticks / 1000.0)
+        }
+        _ => Err(format!(
+            "position {position:?} should look like measure.beat.tick"
+        )),
+    }
+}
+
+/// Format timeline beats as a measure.beat.tick position string.
+pub fn format_position_beats(beats: f64, beats_per_measure: f64) -> String {
+    let bpm = beats_per_measure.max(1.0);
+    let beats = beats.max(0.0);
+    let measure = (beats / bpm).floor();
+    let within = beats - measure * bpm;
+    let beat = within.floor();
+    let ticks = ((within - beat) * 1000.0).round() as i64;
+    if ticks >= 1000 {
+        return format_position_beats(beats + 0.001, beats_per_measure);
+    }
+    format!("{}.{}.{:03}", measure as i64 + 1, beat as i64 + 1, ticks)
+}
+
+impl RecordState {
+    /// Take file name from the template (or `filename` when the
+    /// template is blank).
+    pub fn take_file_name(&self, project_name: &str) -> String {
+        if self.take_template.trim().is_empty() {
+            self.filename.trim().to_string()
+        } else {
+            expand_take_template(
+                self.take_template.trim(),
+                if self.track_name.trim().is_empty() {
+                    "Record"
+                } else {
+                    self.track_name.trim()
+                },
+                project_name,
+                self.take_number,
+            )
+        }
+    }
+
+    /// Validate the dialog fields into a [`RecordPlan`].
+    pub fn plan(&self, beats_per_measure: f64, project_name: &str) -> Result<RecordPlan, String> {
+        let file_name = self.take_file_name(project_name);
+        if file_name.is_empty() {
+            return Err("take file name is empty".to_string());
+        }
+        if file_name.contains(['/', '\\']) {
+            return Err("take file name must not contain a path separator".to_string());
+        }
+        let start_beat = if self.from_start {
+            0.0
+        } else {
+            parse_position_beats(&self.position, beats_per_measure)?
+        };
+        let punch = if self.punch_enabled {
+            if self.punch_out_beat <= self.punch_in_beat {
+                return Err("punch-out beat must be after punch-in beat".to_string());
+            }
+            if self.punch_in_beat < 0.0 {
+                return Err("punch-in beat must not be negative".to_string());
+            }
+            Some((self.punch_in_beat, self.punch_out_beat))
+        } else {
+            None
+        };
+        let output_path = if self.folder.trim().is_empty() {
+            PathBuf::from(&file_name)
+        } else {
+            PathBuf::from(self.folder.trim()).join(&file_name)
+        };
+        Ok(RecordPlan {
+            midi: self.midi,
+            device: device_option(&self.device),
+            input_channel: self.input_channel.clone(),
+            sample_rate: self.sample_rate,
+            bit_depth: self.bit_depth,
+            start_beat,
+            count_in_beats: self.count_in_bars as f64 * beats_per_measure.max(1.0),
+            punch,
+            beatmapped: self.beatmapped,
+            monitor: self.monitor,
+            file_name,
+            output_path,
+        })
+    }
+}
+
+/// Stereo L/R meter with dB scale and peak-hold ticks, classic
+/// green/yellow/red segments on dark.
+fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f32) {
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.label("-Inf.");
+            ui.label("-Inf.");
+        });
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 190.0), egui::Sense::hover());
+        let painter = ui.painter();
+        for (i, (level, peak)) in [(level_l, peak_l), (level_r, peak_r)].iter().enumerate() {
+            let x = rect.left() + i as f32 * 22.0;
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(x, rect.top()),
+                egui::vec2(16.0, rect.height()),
+            );
+            painter.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(60));
+            // Segmented fill: green below -12 dB, yellow to -3, red above.
+            let level = level.clamp(0.0, 1.0);
+            let segments = 24;
+            for seg in 0..segments {
+                let frac = (seg + 1) as f32 / segments as f32;
+                if frac > level {
+                    break;
+                }
+                let seg_h = rect.height() / segments as f32;
+                let y = rect.bottom() - (seg + 1) as f32 * seg_h;
+                let colour = if frac > 0.92 {
+                    Color32::from_rgb(220, 40, 40)
+                } else if frac > 0.75 {
+                    Color32::from_rgb(230, 200, 40)
+                } else {
+                    Color32::from_rgb(0, 200, 85)
+                };
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x + 1.0, y + 1.0),
+                        egui::vec2(14.0, seg_h - 2.0),
+                    ),
+                    CornerRadius::ZERO,
+                    colour,
+                );
+            }
+            let peak = peak.clamp(0.0, 1.0);
+            if peak > 0.0 {
+                let y = rect.bottom() - rect.height() * peak;
+                painter.line_segment(
+                    [egui::pos2(x, y), egui::pos2(x + 16.0, y)],
+                    Stroke::new(2.0_f32, Color32::WHITE),
+                );
+            }
+            painter.rect_stroke(
+                bar,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, BORDER_GREY),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label("-57");
+            ui.label("-57");
+        });
+        ui.label("L     R");
+    });
+}
+
+/// Show the full Record dialog with device lists and live meter
+/// levels passed in. Returns `Some(action)` on the frame the user
+/// presses Start, Stop or Cancel. Start leaves the dialog open with
+/// `state.recording == true` (the caller starts the recorder from
+/// [`RecordState::plan`] and keeps feeding levels); Stop and Cancel
+/// close it. While recording, the setup fields are disabled.
+pub fn show_record_full(
+    ctx: &egui::Context,
+    state: &mut RecordState,
+    open: &mut bool,
+    lists: &RecordLists<'_>,
+) -> Option<RecordAction> {
+    if !*open {
+        return None;
+    }
+    state.level = lists.level_l.clamp(0.0, 1.0);
+    state.level_r = lists.level_r.clamp(0.0, 1.0);
+    state.peak_l = (state.peak_l * 0.98).max(state.level);
+    state.peak_r = (state.peak_r * 0.98).max(state.level_r);
+    let mut action = None;
+    let mut close = false;
+    dialog_window("Record", open, 660.0, true).show(ctx, |ui| {
+        style_dialog_ui(ui);
+        ui.horizontal_top(|ui| {
+            record_meter(ui, state.level, state.level_r, state.peak_l, state.peak_r);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add_enabled_ui(!state.recording, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Record type:");
+                        ui.radio_value(&mut state.midi, false, "Audio");
+                        ui.radio_value(&mut state.midi, true, "MIDI");
+                    });
+                    egui::Grid::new("record-grid")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("File name:");
+                            ui.horizontal(|ui| {
+                                ui.label(state.take_file_name(lists.project_name));
+                                ui.label("Take:");
+                                ui.add(egui::DragValue::new(&mut state.take_number).range(1..=999));
+                            });
+                            ui.end_row();
+                            ui.label("Record folder:");
+                            folder_field(ui, &mut state.folder, 280.0);
+                            ui.end_row();
+                            ui.label("Free space:");
+                            ui.label(if state.free_space.is_empty() {
+                                "—"
+                            } else {
+                                state.free_space.as_str()
+                            });
+                            ui.end_row();
+                            ui.label("Time recorded:");
+                            ui.monospace(state.time_recorded.as_str());
+                            ui.end_row();
+                        });
+                    ui.separator();
+                    ui.label("Record from:");
+                    ui.radio_value(&mut state.from_start, true, "Start of project");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut state.from_start, false, "Position:");
+                        ui.add_enabled(
+                            !state.from_start,
+                            egui::TextEdit::singleline(&mut state.position)
+                                .desired_width(90.0)
+                                .background_color(FIELD_WHITE),
+                        );
+                    });
+                    ui.checkbox(
+                        &mut state.beatmapped,
+                        "Make new track follow project tempo (tempo-mapped track)",
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Record device:");
+                        if state.midi {
+                            combo_device(
+                                ui,
+                                "record-midi-device",
+                                &mut state.device,
+                                lists.midi_inputs,
+                                NO_DEVICE,
+                                240.0,
+                            );
+                        } else {
+                            combo_device(
+                                ui,
+                                "record-audio-device",
+                                &mut state.device,
+                                lists.input_devices,
+                                "System default",
+                                240.0,
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut state.monitor, "Monitor");
+                        if !state.midi {
+                            ui.label("Input:");
+                            combo_str(
+                                ui,
+                                "record-input-channel",
+                                &mut state.input_channel,
+                                &[
+                                    ("stereo", "Stereo"),
+                                    ("left", "Left"),
+                                    ("right", "Right"),
+                                    ("mono", "Mono mix"),
+                                ],
+                                110.0,
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Attributes:");
+                        ui.label(format!("{}, {} Bit", state.sample_rate, state.bit_depth));
+                        ui.label("Change...");
+                        egui::ComboBox::from_id_salt("record-sample-rate")
+                            .selected_text(format!("{} Hz", state.sample_rate))
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for rate in [22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000] {
+                                    ui.selectable_value(
+                                        &mut state.sample_rate,
+                                        rate,
+                                        format!("{rate} Hz"),
+                                    );
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("record-bit-depth")
+                            .selected_text(format!("{} Bit", state.bit_depth))
+                            .width(90.0)
+                            .show_ui(ui, |ui| {
+                                for bits in [16u32, 24, 32] {
+                                    ui.selectable_value(
+                                        &mut state.bit_depth,
+                                        bits,
+                                        format!("{bits} Bit"),
+                                    );
+                                }
+                            });
+                    });
+                });
+                if let Err(err) = state.plan(lists.beats_per_measure, lists.project_name) {
+                    ui.colored_label(Color32::from_rgb(180, 30, 30), err);
+                }
+                if state.recording {
+                    ui.colored_label(
+                        Color32::from_rgb(180, 30, 30),
+                        format!("{} Recording...", ph::RECORD),
+                    );
+                }
+            });
+            // Reference capture 52: Start/Stop/Cancel stacked at the
+            // top-right of the dialog, beside the fields.
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                let valid = state
+                    .plan(lists.beats_per_measure, lists.project_name)
+                    .is_ok();
+                if ui
+                    .add_enabled(
+                        !state.recording && valid,
+                        egui::Button::new(format!("{} Start", ph::RECORD))
+                            .corner_radius(CornerRadius::ZERO)
+                            .min_size(egui::vec2(75.0, 23.0)),
+                    )
+                    .clicked()
+                {
+                    state.filename = state.take_file_name(lists.project_name);
+                    state.recording = true;
+                    state.peak_l = 0.0;
+                    state.peak_r = 0.0;
+                    action = Some(RecordAction::Start);
+                }
+                if ui
+                    .add_enabled(
+                        state.recording,
+                        egui::Button::new(format!("{} Stop", ph::STOP))
+                            .corner_radius(CornerRadius::ZERO)
+                            .min_size(egui::vec2(75.0, 23.0)),
+                    )
+                    .clicked()
+                {
+                    state.recording = false;
+                    action = Some(RecordAction::Stop);
+                    close = true;
+                }
+                if dialog_button(ui, "Cancel").clicked() {
+                    state.recording = false;
+                    action = Some(RecordAction::Cancel);
+                    close = true;
+                }
+            });
+        });
+    });
+    if close {
+        *open = false;
+    }
+    action
+}
+
+/// Legacy Record dialog without device lists/levels: same dialog,
+/// but Start also closes it (the original behaviour). Prefer
+/// [`show_record_full`] so the user can stop the take here.
 pub fn show_record(
     ctx: &egui::Context,
     state: &mut RecordState,
     open: &mut bool,
 ) -> Option<RecordAction> {
-    if !*open {
-        return None;
-    }
-    let mut action = None;
-    dialog_window("Record", open, 500.0, true).show(ctx, |ui| {
-        style_dialog_ui(ui);
-        ui.horizontal_top(|ui| {
-            // L/R level meter, classic green-on-dark bars.
-            ui.vertical(|ui| {
-                ui.label("-Inf.");
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(26.0, 150.0), egui::Sense::hover());
-                let painter = ui.painter();
-                for i in 0..2 {
-                    let x = rect.left() + i as f32 * 14.0;
-                    let bar = egui::Rect::from_min_size(
-                        egui::pos2(x, rect.top()),
-                        egui::vec2(10.0, rect.height()),
-                    );
-                    painter.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(60));
-                    let level = state.level.clamp(0.0, 1.0);
-                    let filled = egui::Rect::from_min_size(
-                        egui::pos2(x, rect.bottom() - rect.height() * level),
-                        egui::vec2(10.0, rect.height() * level),
-                    );
-                    painter.rect_filled(filled, CornerRadius::ZERO, Color32::from_rgb(0, 200, 85));
-                    painter.rect_stroke(
-                        bar,
-                        CornerRadius::ZERO,
-                        Stroke::new(1.0_f32, BORDER_GREY),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                ui.label("-57");
-            });
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Record type:");
-                    ui.radio_value(&mut state.midi, false, "Audio");
-                    ui.radio_value(&mut state.midi, true, "MIDI");
-                });
-                egui::Grid::new("record-grid")
-                    .num_columns(2)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label("File name:");
-                        text_field(ui, &mut state.filename, 280.0);
-                        ui.end_row();
-                        ui.label("Record folder:");
-                        text_field(ui, &mut state.folder, 280.0);
-                        ui.end_row();
-                        ui.label("Free space:");
-                        ui.label(if state.free_space.is_empty() {
-                            "—"
-                        } else {
-                            state.free_space.as_str()
-                        });
-                        ui.end_row();
-                        ui.label("Time recorded:");
-                        ui.monospace(state.time_recorded.as_str());
-                        ui.end_row();
-                    });
-                ui.separator();
-                ui.label("Record from:");
-                ui.radio_value(&mut state.from_start, true, "Start of project");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut state.from_start, false, "Position:");
-                    ui.add_enabled(
-                        !state.from_start,
-                        egui::TextEdit::singleline(&mut state.position)
-                            .desired_width(90.0)
-                            .background_color(FIELD_WHITE),
-                    );
-                });
-                ui.checkbox(
-                    &mut state.beatmapped,
-                    "Make new track follow project tempo (tempo-mapped track)",
-                );
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Record device:");
-                    text_field(ui, &mut state.device, 240.0);
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut state.monitor, "Monitor");
-                    ui.label("Attributes:");
-                    ui.label(format!("{} Hz, {} Bit", state.sample_rate, state.bit_depth));
-                });
-            });
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            if dialog_button(ui, "Start").clicked() {
-                action = Some(RecordAction::Start);
-            }
-            if dialog_button(ui, "Cancel").clicked() {
-                action = Some(RecordAction::Cancel);
-            }
-        });
-    });
-    if action.is_some() {
+    let lists = RecordLists {
+        level_l: state.level,
+        level_r: state.level_r,
+        ..RecordLists::default()
+    };
+    let action = show_record_full(ctx, state, open, &lists);
+    if action == Some(RecordAction::Start) {
         *open = false;
     }
     action
@@ -1613,4 +2915,328 @@ pub fn show_tempo_key(
         *open = false;
     }
     confirmed.then_some(())
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mutated_prefs() -> PrefsState {
+        let mut p = PrefsState {
+            tab: PrefsTab::Audio,
+            autosave: false,
+            autosave_minutes: 17,
+            theme_light: false,
+            open_last_project: false,
+            show_splash: false,
+            draw_event_contents: false,
+            undo_for_fx_params: false,
+            undo_depth: 42,
+            confirm_media_delete: false,
+            close_media_when_inactive: false,
+            close_ports_when_inactive: false,
+            multimedia_keyboard: false,
+            prompt_region_marker_names: true,
+            large_render_64bit: true,
+            recent_enabled: false,
+            recent_projects: 9,
+            temp_folder: "/tmp/alkali-temp".to_string(),
+            snap: false,
+            snap_grid_only: true,
+            grid: "8th Note Triplets".to_string(),
+            ripple_edits: true,
+            lock_envelopes_to_events: true,
+            playback_device: "USB Interface".to_string(),
+            rear_device: "Rear Out".to_string(),
+            center_lfe_device: "Center Out".to_string(),
+            record_device: "Mic In".to_string(),
+            buffer_seconds: 0.5,
+            buffer_frames: 256,
+            sample_rate: 48_000,
+            record_bit_depth: 24,
+            auto_latency_offset: false,
+            latency_offset_ms: -12.5,
+            loop_min_seconds: 1.0,
+            loop_max_seconds: 20.0,
+            quick_fade_edges: false,
+            quick_fade_ms: 25,
+            midi_in: "Keys In".to_string(),
+            midi_out: "Synth Out".to_string(),
+            midi_thru: true,
+            generate_midi_clock: true,
+            enable_realtime_midi: false,
+            midi_input_channel: 3,
+            plugin_path: "/plugins".to_string(),
+            plugin_path_alt1: "/more-plugins".to_string(),
+            plugin_scan_on_startup: true,
+            tempo_min_bpm: 60.0,
+            tempo_max_bpm: 180.0,
+            detect_external_editors: false,
+            default_track_kind: "oneshot".to_string(),
+            default_fade_curve: "linear".to_string(),
+            sync_generate_device: "Sync Out".to_string(),
+            sync_generate_frame_rate: "29.97".to_string(),
+            sync_clock_device: "Clock Out".to_string(),
+            sync_trigger_device: "Sync In".to_string(),
+            sync_trigger_frame_rate: "24".to_string(),
+            envelope_color_target: "Pan".to_string(),
+            browser_multi_preview: false,
+            preview_loop_repeats: 3,
+            preview_oneshot_seconds: 9,
+            preview_tempo_mapped_measures: 8,
+            ..PrefsState::default()
+        };
+        p.editing_apps[0] = "/usr/bin/editor".to_string();
+        p.editing_app_names[0] = "Editor".to_string();
+        p.editing_apps[1] = "/opt/wave-edit".to_string();
+        p.envelope_colors[1] = [1, 2, 3];
+        p.envelope_color_custom[1] = true;
+        p.set_instrument_enabled("Hidden Synth", false);
+        p
+    }
+
+    #[test]
+    fn prefs_json_round_trip() {
+        let p = mutated_prefs();
+        let json = p.to_json();
+        // Tab is UI state and must not be persisted.
+        assert!(!json.contains("\"tab\""));
+        let back = PrefsState::from_json(&json).unwrap();
+        let mut expected = p.clone();
+        expected.tab = PrefsTab::General;
+        assert_eq!(back, expected);
+    }
+
+    #[test]
+    fn prefs_partial_json_uses_defaults() {
+        let p = PrefsState::from_json(r#"{"snap": false, "future_field": 1}"#).unwrap();
+        assert!(!p.snap);
+        assert_eq!(p.autosave_minutes, 5);
+        assert_eq!(p.grid, "Ruler Marks");
+        assert_eq!(p.playback_device, NO_DEVICE);
+    }
+
+    #[test]
+    fn prefs_normalize_clamps_and_repairs() {
+        let mut p = PrefsState {
+            autosave_minutes: 0,
+            buffer_seconds: 99.0,
+            sample_rate: 12_345,
+            record_bit_depth: 12,
+            loop_min_seconds: 30.0,
+            loop_max_seconds: 0.5,
+            tempo_min_bpm: 250.0,
+            tempo_max_bpm: 50.0,
+            grid: "bogus".to_string(),
+            default_track_kind: "bogus".to_string(),
+            midi_input_channel: 99,
+            preview_loop_repeats: 0,
+            ..PrefsState::default()
+        };
+        p.normalize();
+        assert_eq!(p.autosave_minutes, 1);
+        assert_eq!(p.buffer_seconds, 2.0);
+        assert_eq!(p.sample_rate, 44_100);
+        assert_eq!(p.record_bit_depth, 16);
+        assert_eq!((p.loop_min_seconds, p.loop_max_seconds), (0.5, 30.0));
+        assert_eq!((p.tempo_min_bpm, p.tempo_max_bpm), (50.0, 250.0));
+        assert_eq!(p.grid, "Ruler Marks");
+        assert_eq!(p.default_track_kind, "loop");
+        assert_eq!(p.midi_input_channel, 15);
+        assert_eq!(p.preview_loop_repeats, 1);
+    }
+
+    #[test]
+    fn prefs_effects_mapping() {
+        let fx = mutated_prefs().effects();
+        assert_eq!(fx.autosave_interval, None);
+        assert_eq!(fx.undo_limit, Some(42));
+        assert_eq!(fx.recent_limit, None);
+        assert_eq!(fx.temp_dir, PathBuf::from("/tmp/alkali-temp"));
+        assert!((fx.grid_beats - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(fx.playback_device.as_deref(), Some("USB Interface"));
+        assert_eq!(fx.record_device.as_deref(), Some("Mic In"));
+        assert_eq!(fx.latency_offset_ms, -12.5);
+        assert_eq!(fx.quick_fade_samples, None);
+        assert_eq!(fx.midi_input_channel, Some(3));
+        assert_eq!(
+            fx.plugin_paths,
+            vec![PathBuf::from("/plugins"), PathBuf::from("/more-plugins")]
+        );
+        assert_eq!(fx.disabled_instruments, vec!["Hidden Synth".to_string()]);
+        assert_eq!(
+            fx.editing_apps,
+            vec![
+                ("Editor".to_string(), "/usr/bin/editor".to_string()),
+                ("wave-edit".to_string(), "/opt/wave-edit".to_string()),
+            ]
+        );
+        assert_eq!(
+            fx.sync.generate_timecode_device.as_deref(),
+            Some("Sync Out")
+        );
+        assert!((fx.sync.generate_frame_rate - 29.97).abs() < 1e-4);
+        assert_eq!(fx.sync.trigger_device.as_deref(), Some("Sync In"));
+        assert_eq!(fx.preview_loop_repeats, 3);
+
+        let d = PrefsState::default().effects();
+        assert_eq!(
+            d.autosave_interval,
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert_eq!(d.undo_limit, None);
+        assert_eq!(d.recent_limit, Some(6));
+        assert_eq!(d.playback_device, None);
+        assert_eq!(d.latency_offset_ms, 0.0);
+        assert_eq!(d.quick_fade_samples, Some(441));
+        assert_eq!(d.midi_input_channel, None);
+        assert_eq!(d.sync.generate_timecode_device, None);
+    }
+
+    #[test]
+    fn prefs_behaviour_helpers() {
+        let p = mutated_prefs();
+        assert_eq!(p.classify_import(0.5), ImportKind::OneShot);
+        assert_eq!(p.classify_import(1.0), ImportKind::Loop);
+        assert_eq!(p.classify_import(20.0), ImportKind::Loop);
+        assert_eq!(p.classify_import(21.0), ImportKind::Beatmapped);
+        assert_eq!(p.classify_import(21.0).kind_str(), "beatmapped");
+        assert_eq!(p.clamp_tempo(10.0), 60.0);
+        assert_eq!(p.clamp_tempo(999.0), 180.0);
+        assert_eq!(p.grid_beats(3.0), 1.0 / 3.0);
+        let mut measures = p.clone();
+        measures.grid = "Measures".to_string();
+        assert_eq!(measures.grid_beats(3.0), 3.0);
+        assert_eq!(p.envelope_color("Pan"), Color32::from_rgb(1, 2, 3));
+        assert_eq!(p.envelope_color("Volume"), Color32::from_rgb(127, 127, 255));
+        assert!(!p.instrument_enabled("Hidden Synth"));
+        assert!(p.instrument_enabled("Other Synth"));
+        assert_eq!(p.streaming_ring_frames(), 24_000);
+        assert_eq!(device_option("(None)"), None);
+        assert_eq!(device_option("  "), None);
+        assert_eq!(device_option(" Mic ").as_deref(), Some("Mic"));
+    }
+
+    #[test]
+    fn prefs_preview_plans() {
+        let p = mutated_prefs(); // repeats 3, one-shot 9 s, mapped 8 measures
+        assert_eq!(
+            p.preview_plan("loop", 2.0, 120.0, 4.0),
+            PreviewPlan {
+                repeats: 3,
+                max_seconds: 6.0
+            }
+        );
+        assert_eq!(p.preview_plan("oneshot", 30.0, 120.0, 4.0).max_seconds, 9.0);
+        // 8 measures of 4 beats at 120 BPM = 16 s, capped by media.
+        assert_eq!(
+            p.preview_plan("beatmapped", 60.0, 120.0, 4.0).max_seconds,
+            16.0
+        );
+        assert_eq!(
+            p.preview_plan("beatmapped", 10.0, 120.0, 4.0).max_seconds,
+            10.0
+        );
+    }
+
+    #[test]
+    fn prefs_save_load_file_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "alkali-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("nested/preferences.json");
+        // Missing file = defaults.
+        assert_eq!(
+            PrefsState::load_from_path(&path).unwrap(),
+            PrefsState::default()
+        );
+        let p = mutated_prefs();
+        p.save_to_path(&path).unwrap();
+        let back = PrefsState::load_from_path(&path).unwrap();
+        let mut expected = p;
+        expected.tab = PrefsTab::General;
+        assert_eq!(back, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_template_and_position() {
+        assert_eq!(
+            expand_take_template("{project} - {track} Take {n}", "Vox", "Song", 3),
+            "Song - Vox Take 3"
+        );
+        assert_eq!(
+            expand_take_template("{unknown} {n}", "t", "p", 1),
+            "{unknown} 1"
+        );
+        assert_eq!(parse_position_beats("1.1.000", 4.0).unwrap(), 0.0);
+        assert_eq!(parse_position_beats("5.1.000", 4.0).unwrap(), 16.0);
+        assert_eq!(parse_position_beats("2.3.500", 4.0).unwrap(), 6.5);
+        assert_eq!(parse_position_beats("12.5", 4.0).unwrap(), 12.5);
+        assert!(parse_position_beats("0.1.000", 4.0).is_err());
+        assert!(parse_position_beats("1.1.1000", 4.0).is_err());
+        assert!(parse_position_beats("nonsense", 4.0).is_err());
+        assert_eq!(format_position_beats(16.0, 4.0), "5.1.000");
+        assert_eq!(format_position_beats(6.5, 4.0), "2.3.500");
+    }
+
+    #[test]
+    fn record_plan_mapping_and_validation() {
+        let state = RecordState {
+            take_template: "{track} Take {n}".to_string(),
+            track_name: "Vox".to_string(),
+            take_number: 2,
+            folder: "/takes".to_string(),
+            position: "5.1.000".to_string(),
+            count_in_bars: 2,
+            punch_enabled: true,
+            punch_in_beat: 16.0,
+            punch_out_beat: 24.0,
+            device: "Mic In".to_string(),
+            input_channel: "left".to_string(),
+            ..RecordState::default()
+        };
+        let plan = state.plan(4.0, "Song").unwrap();
+        assert_eq!(plan.file_name, "Vox Take 2");
+        assert_eq!(plan.output_path, PathBuf::from("/takes/Vox Take 2"));
+        assert_eq!(plan.start_beat, 16.0);
+        assert_eq!(plan.count_in_beats, 8.0);
+        assert_eq!(plan.punch, Some((16.0, 24.0)));
+        assert_eq!(plan.device.as_deref(), Some("Mic In"));
+        assert_eq!(plan.input_channel, "left");
+
+        let mut bad = state.clone();
+        bad.punch_out_beat = 16.0;
+        assert!(bad.plan(4.0, "Song").is_err());
+        let mut bad = state.clone();
+        bad.take_template = "a/b {n}".to_string();
+        assert!(bad.plan(4.0, "Song").is_err());
+        let mut bad = state;
+        bad.position = "bogus".to_string();
+        assert!(bad.plan(4.0, "Song").is_err());
+
+        // Blank template falls back to the explicit file name, and
+        // "(None)" device means system default.
+        let plain = RecordState {
+            take_template: String::new(),
+            filename: "Take A".to_string(),
+            from_start: true,
+            ..RecordState::default()
+        };
+        let plan = plain.plan(4.0, "Song").unwrap();
+        assert_eq!(plan.file_name, "Take A");
+        assert_eq!(plan.start_beat, 0.0);
+        assert_eq!(plan.device, None);
+        assert_eq!(plan.count_in_beats, 0.0);
+        assert_eq!(plan.punch, None);
+    }
 }

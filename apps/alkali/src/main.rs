@@ -173,10 +173,14 @@ pub(crate) fn paint_into(
     );
 }
 
-fn fade_gain(t: f32, curve: &str) -> f32 {
+pub(crate) fn fade_gain(t: f32, curve: &str) -> f32 {
     let t = t.clamp(0.0, 1.0);
     match curve {
-        "sharp" => t * t,
+        "linear" => t,
+        // Fast fade rises quickly then settles; slow fade creeps in.
+        "fast" => 1.0 - (1.0 - t) * (1.0 - t),
+        "slow" => t * t,
+        "sharp" => t * t * t,
         "hold" => {
             if t >= 1.0 {
                 1.0
@@ -189,6 +193,7 @@ fn fade_gain(t: f32, curve: &str) -> f32 {
 }
 
 /// Paint one event with source offset and fade times (beats).
+/// Edges without an explicit fade get the legacy 0.05-beat quick fade.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_event_into(
     mix: &mut [f32],
@@ -202,6 +207,38 @@ pub(crate) fn paint_event_into(
     gain: f32,
     bpm: f64,
 ) {
+    let quick = (SR as f64 * 60.0 / bpm * 0.05) as usize;
+    paint_event_into_qf(
+        mix,
+        track,
+        from_beat,
+        to_beat,
+        source_start_beat,
+        fade_in_beats,
+        fade_out_beats,
+        fade_curve,
+        gain,
+        bpm,
+        quick,
+    );
+}
+
+/// As [`paint_event_into`], with the quick-fade edge length in frames
+/// (Preferences > Audio > Quick fade; 0 = no quick fade at all).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_event_into_qf(
+    mix: &mut [f32],
+    track: &Wav,
+    from_beat: f64,
+    to_beat: f64,
+    source_start_beat: f64,
+    fade_in_beats: f64,
+    fade_out_beats: f64,
+    fade_curve: &str,
+    gain: f32,
+    bpm: f64,
+    quick_fade_frames: usize,
+) {
     let frames_per_beat = SR as f64 * 60.0 / bpm;
     let start = (from_beat * frames_per_beat) as usize;
     let end = (to_beat * frames_per_beat) as usize;
@@ -213,12 +250,12 @@ pub(crate) fn paint_event_into(
     let fade_in = if fade_in_beats > 0.0 {
         (fade_in_beats * frames_per_beat) as usize
     } else {
-        (frames_per_beat * 0.05) as usize
+        quick_fade_frames
     };
     let fade_out = if fade_out_beats > 0.0 {
         (fade_out_beats * frames_per_beat) as usize
     } else {
-        (frames_per_beat * 0.05) as usize
+        quick_fade_frames
     };
     for f in start..end.min(mix.len() / 2) {
         let src = (offset + (f - start)) % track_frames;

@@ -1,19 +1,31 @@
 //! Clean-room GUI parity helpers: level meters, context-menu data,
-//! media-browser roots, a slice ("chopper") waveform view, and loop-bar
-//! hit testing.
+//! media-browser roots, a slice ("chopper") waveform view with zoom,
+//! scroll, draggable slice markers and audition/chop actions, a beat-map
+//! wizard (file select, downbeat, measure length, grid verify, finish),
+//! and loop-bar hit testing.
 //!
 //! Colours, menu labels/shortcuts, and the meter scale are taken from the
 //! functional reference report (layout/colour/menu observations only; no
-//! artwork or other assets).
+//! artwork or other assets). Reference captures: `14-chopper.png`
+//! (stereo waveform, beat ruler above, time ruler below, Insert button,
+//! transport row) and `15a`-`15e-beatmapper.png` (intro page, then
+//! downbeat / measure-length / inspect-measures steps and a finish page
+//! with three option checkboxes). Product names from the reference are
+//! not used in UI text; the wizard is labelled "Beat Map Wizard".
 //!
-//! All drawing uses `eframe::egui` (egui 0.34). The non-drawing helpers
-//! ([`meter_db`], [`db_fraction`], [`meter_color_at`], [`loop_bar_hit`],
-//! [`chopper_segment_at`], [`segment_bounds`], [`explorer_roots`]) are pure
-//! and unit-tested at the bottom of this file.
+//! All drawing uses `eframe::egui` (egui 0.34) and Phosphor icons
+//! (`egui_phosphor::regular`; the app must register the font, as it
+//! already does). The non-drawing helpers and state machines
+//! ([`meter_db`], [`loop_bar_hit`], [`ChopperState`], [`BeatMapWizard`],
+//! [`tap_tempo`], [`beat_grid_lines`]) are pure and unit-tested at the
+//! bottom of this file. The `show_*` functions mutate only the state
+//! passed in and report everything else as action enums for the caller
+//! (audition/preview playback, inserting events, writing metadata).
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use egui_phosphor::regular as ph;
 
 // ---------------------------------------------------------------------------
 // Colours (sampled values from the reference report)
@@ -377,6 +389,7 @@ pub const TRACK_CTX: &[(&str, &str)] = &[
     ("FX Automation Envelopes", ""),
     ("Color", ""),
     ("Set Default Track Properties...", ""),
+    ("Beat Map Wizard...", ""),
     ("Properties...", ""),
 ];
 
@@ -418,6 +431,7 @@ pub const EXPLORER_CTX: &[(&str, &str)] = &[
     ("Add Folder to My Favorites", ""),
     ("Delete", ""),
     ("Rename", ""),
+    ("Beat Map Wizard...", ""),
     ("Properties", ""),
 ];
 
@@ -753,6 +767,1763 @@ pub fn draw_chopper_in(
 }
 
 // ---------------------------------------------------------------------------
+// Chopper state, actions, and full view (reference 14)
+// ---------------------------------------------------------------------------
+
+/// Height of the waveform area in [`show_chopper`].
+pub const CHOPPER_WAVE_HEIGHT: f32 = 140.0;
+/// Maximum chopper zoom (1.0 shows the whole file).
+pub const CHOPPER_MAX_ZOOM: f32 = 64.0;
+/// Smallest gap kept between neighbouring slice markers, as a fraction.
+pub const CHOPPER_MIN_SLICE_GAP: f32 = 0.0005;
+/// Chopper waveform colour (steel blue, as in the reference capture).
+pub const CHOPPER_WAVE: egui::Color32 = egui::Color32::from_rgb(0x4A, 0x6F, 0xA5);
+/// Beat-mapped region fill (teal from the reference colour table).
+pub const BEATMAP_FILL: egui::Color32 = egui::Color32::from_rgb(0x33, 0x89, 0x7C);
+
+/// One segment produced by chopping at the slice markers: everything the
+/// caller needs to create a timeline event from it. Fractions and
+/// seconds describe the source file; the beat fields are filled by
+/// [`ChopperState::chop_events_for_event`] (or relative to beat 0 with
+/// the state's beat count by [`ChopperState::chop_events`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChopEvent {
+    /// Segment index, 0-based, in file order.
+    pub index: usize,
+    /// Segment start/end as fractions of the source file (`0.0..=1.0`).
+    pub start_frac: f32,
+    pub end_frac: f32,
+    /// Segment start/end in seconds into the source file.
+    pub start_secs: f32,
+    pub end_secs: f32,
+    /// Timeline start beat for the new event.
+    pub start_beat: f32,
+    /// Length of the new event in beats.
+    pub length_beats: f32,
+    /// Offset into the source, in beats (the event's `source_start`).
+    pub source_offset_beats: f32,
+}
+
+/// What [`show_chopper`] / [`ChopperState::handle_key`] ask the caller
+/// to do. Playback and timeline edits stay with the caller.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChopperAction {
+    /// Play the given segment once (clicking a slice, arrow keys, or
+    /// the transport play button).
+    Audition {
+        segment: usize,
+        start_frac: f32,
+        end_frac: f32,
+        start_secs: f32,
+        end_secs: f32,
+    },
+    /// Stop audition playback (transport stop button).
+    StopAudition,
+    /// Insert the selected segment as a new event at the cursor
+    /// (Insert button / Enter). Same payload shape as `Audition`.
+    InsertSlice {
+        segment: usize,
+        start_frac: f32,
+        end_frac: f32,
+        start_secs: f32,
+        end_secs: f32,
+    },
+    /// Replace/split the target event into these segments, in order
+    /// (scissors button). Beat fields are relative to beat 0; remap
+    /// with [`ChopperState::chop_events_for_event`] if the target
+    /// event does not start at 0.
+    ChopToEvents(Vec<ChopEvent>),
+    /// Slice markers changed (drag finished, marker added/removed or
+    /// nudged): a cue to mark the project dirty / push undo.
+    SlicesChanged,
+}
+
+/// Fraction of the file visible at `zoom` (`1.0` = whole file).
+pub fn chopper_visible_span(zoom: f32) -> f32 {
+    1.0 / zoom.clamp(1.0, CHOPPER_MAX_ZOOM)
+}
+
+/// Clamp a scroll offset (file fraction at the left edge) so the
+/// visible span stays inside the file.
+pub fn chopper_clamp_scroll(scroll: f32, zoom: f32) -> f32 {
+    let max = (1.0 - chopper_visible_span(zoom)).max(0.0);
+    if scroll.is_finite() {
+        scroll.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
+/// Format a beat position as `measure.beat.tick` (1000 ticks per beat),
+/// matching the position readouts elsewhere in the app.
+pub fn format_measure_beat(beat: f32, beats_per_bar: u32) -> String {
+    let per_bar = beats_per_bar.max(1) as f32;
+    let beat = if beat.is_finite() { beat.max(0.0) } else { 0.0 };
+    format!(
+        "{}.{}.{:03}",
+        (beat / per_bar) as u32 + 1,
+        (beat % per_bar) as u32 + 1,
+        (beat.fract() * 1000.0) as u32
+    )
+}
+
+/// Format seconds as `HH:MM:SS.mmm` for the chopper time ruler.
+pub fn format_time_hms(secs: f32) -> String {
+    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        (secs / 3600.0) as u32,
+        ((secs / 60.0) % 60.0) as u32,
+        (secs % 60.0) as u32,
+        ((secs.fract()) * 1000.0) as u32
+    )
+}
+
+/// State for the chopper view: zoom/scroll, slice markers, and the
+/// selected segment ("slice"). Markers are fractions of the source
+/// file; segment `i` is the region between marker `i - 1` and marker
+/// `i` (file start/end count as implicit markers), so there are always
+/// `slices.len() + 1` segments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChopperState {
+    /// Zoom factor; 1.0 shows the whole file.
+    pub zoom: f32,
+    /// File fraction at the left edge of the view.
+    pub scroll: f32,
+    /// Slice marker positions, fractions of the file, sorted.
+    pub slices: Vec<f32>,
+    /// Selected segment index, if any.
+    pub selected: Option<usize>,
+    /// Source duration in seconds (0 if unknown).
+    pub duration_secs: f32,
+    /// Source length in beats (0 if unknown; enables the beat ruler
+    /// and beat fields in chop events).
+    pub beats: f32,
+    /// Beats per bar for ruler labels/grid.
+    pub beats_per_bar: u32,
+    /// Marker being dragged, if any (set by [`show_chopper`]).
+    drag_slice: Option<usize>,
+}
+
+impl Default for ChopperState {
+    fn default() -> Self {
+        Self::new(0.0, 0.0)
+    }
+}
+
+impl ChopperState {
+    pub fn new(duration_secs: f32, beats: f32) -> Self {
+        Self {
+            zoom: 1.0,
+            scroll: 0.0,
+            slices: Vec::new(),
+            selected: Some(0),
+            duration_secs: duration_secs.max(0.0),
+            beats: beats.max(0.0),
+            beats_per_bar: 4,
+            drag_slice: None,
+        }
+    }
+
+    /// Point the state at a (new) source file, keeping markers.
+    pub fn set_source(&mut self, duration_secs: f32, beats: f32) {
+        self.duration_secs = duration_secs.max(0.0);
+        self.beats = beats.max(0.0);
+        self.clamp_view();
+    }
+
+    /// Number of segments implied by the markers.
+    pub fn segment_count(&self) -> usize {
+        normalized_slices(&self.slices).len() + 1
+    }
+
+    /// `(start, end)` fractions of segment `index`.
+    pub fn segment_bounds(&self, index: usize) -> Option<(f32, f32)> {
+        segment_bounds(&self.slices, index)
+    }
+
+    /// `(start, end)` fractions of the selected segment.
+    pub fn selected_bounds(&self) -> Option<(f32, f32)> {
+        self.selected.and_then(|i| self.segment_bounds(i))
+    }
+
+    /// Visible file-fraction range `(left, right)`.
+    pub fn visible_range(&self) -> (f32, f32) {
+        let left = chopper_clamp_scroll(self.scroll, self.zoom);
+        (left, left + chopper_visible_span(self.zoom))
+    }
+
+    fn clamp_view(&mut self) {
+        self.zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(1.0, CHOPPER_MAX_ZOOM)
+        } else {
+            1.0
+        };
+        self.scroll = chopper_clamp_scroll(self.scroll, self.zoom);
+        self.slices = normalized_slices(&self.slices);
+        if let Some(sel) = self.selected {
+            self.selected = Some(sel.min(self.segment_count() - 1));
+        }
+    }
+
+    /// X coordinate of file fraction `frac` inside `rect`.
+    pub fn frac_to_x(&self, frac: f32, rect: egui::Rect) -> f32 {
+        let (left, right) = self.visible_range();
+        rect.left() + (frac - left) / (right - left) * rect.width()
+    }
+
+    /// File fraction at x coordinate `x` inside `rect` (clamped).
+    pub fn x_to_frac(&self, x: f32, rect: egui::Rect) -> f32 {
+        if rect.width() <= 0.0 || !x.is_finite() {
+            return self.visible_range().0;
+        }
+        let (left, right) = self.visible_range();
+        (left + (x - rect.left()) / rect.width() * (right - left)).clamp(0.0, 1.0)
+    }
+
+    /// Zoom by `factor` (>1 zooms in), keeping `anchor_frac` at the
+    /// same screen position where possible.
+    pub fn zoom_by(&mut self, factor: f32, anchor_frac: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let (left, right) = self.visible_range();
+        let anchor = anchor_frac.clamp(left, right);
+        // Where the anchor sits across the view, 0..=1.
+        let across = if right > left {
+            (anchor - left) / (right - left)
+        } else {
+            0.5
+        };
+        self.zoom = (self.zoom * factor).clamp(1.0, CHOPPER_MAX_ZOOM);
+        self.scroll = anchor - across * chopper_visible_span(self.zoom);
+        self.clamp_view();
+    }
+
+    /// Scroll by a file-fraction delta (positive moves right).
+    pub fn scroll_by(&mut self, delta_frac: f32) {
+        if delta_frac.is_finite() {
+            self.scroll += delta_frac;
+            self.clamp_view();
+        }
+    }
+
+    /// Scroll the minimum amount so `frac` is visible.
+    pub fn ensure_visible(&mut self, frac: f32) {
+        let (left, right) = self.visible_range();
+        if frac < left {
+            self.scroll = frac;
+        } else if frac > right {
+            self.scroll = frac - chopper_visible_span(self.zoom);
+        }
+        self.clamp_view();
+    }
+
+    /// Select a segment (clamped) and scroll it into view.
+    pub fn select_segment(&mut self, index: usize) {
+        let index = index.min(self.segment_count() - 1);
+        self.selected = Some(index);
+        if let Some((start, end)) = self.segment_bounds(index) {
+            self.ensure_visible(start);
+            // If the segment is wider than the view, show its start.
+            if end - start <= chopper_visible_span(self.zoom) {
+                self.ensure_visible(end);
+            }
+        }
+    }
+
+    /// Add a marker at `frac`. Returns the marker index, or `None` if
+    /// it would land on an endpoint or within
+    /// [`CHOPPER_MIN_SLICE_GAP`] of an existing marker. The segment
+    /// starting at the new marker becomes selected.
+    pub fn add_slice(&mut self, frac: f32) -> Option<usize> {
+        if !frac.is_finite() || frac <= CHOPPER_MIN_SLICE_GAP || frac >= 1.0 - CHOPPER_MIN_SLICE_GAP
+        {
+            return None;
+        }
+        self.slices = normalized_slices(&self.slices);
+        if self
+            .slices
+            .iter()
+            .any(|s| (s - frac).abs() < CHOPPER_MIN_SLICE_GAP)
+        {
+            return None;
+        }
+        let index = self.slices.partition_point(|s| *s < frac);
+        self.slices.insert(index, frac);
+        self.selected = Some(index + 1);
+        Some(index)
+    }
+
+    /// Remove marker `index`. Returns true if one was removed; the
+    /// selection is clamped to the remaining segments.
+    pub fn remove_slice(&mut self, index: usize) -> bool {
+        self.slices = normalized_slices(&self.slices);
+        if index >= self.slices.len() {
+            return false;
+        }
+        self.slices.remove(index);
+        self.clamp_view();
+        true
+    }
+
+    /// Move marker `index` towards `frac`, clamped between its
+    /// neighbours (keeping [`CHOPPER_MIN_SLICE_GAP`]). Returns the
+    /// marker's actual new position.
+    pub fn move_slice(&mut self, index: usize, frac: f32) -> Option<f32> {
+        self.slices = normalized_slices(&self.slices);
+        let current = *self.slices.get(index)?;
+        if !frac.is_finite() {
+            return Some(current);
+        }
+        let lo = if index == 0 {
+            CHOPPER_MIN_SLICE_GAP
+        } else {
+            self.slices[index - 1] + CHOPPER_MIN_SLICE_GAP
+        };
+        let hi = if index + 1 >= self.slices.len() {
+            1.0 - CHOPPER_MIN_SLICE_GAP
+        } else {
+            self.slices[index + 1] - CHOPPER_MIN_SLICE_GAP
+        };
+        let moved = frac.clamp(lo.min(hi), hi.max(lo));
+        self.slices[index] = moved;
+        Some(moved)
+    }
+
+    /// Replace markers with `segments - 1` evenly spaced markers
+    /// (`segments` clamped to 1..=64).
+    pub fn set_equal_slices(&mut self, segments: usize) {
+        let segments = segments.clamp(1, 64);
+        self.slices = (1..segments).map(|i| i as f32 / segments as f32).collect();
+        self.selected = Some(0);
+        self.clamp_view();
+    }
+
+    /// Index of the marker within `tolerance_px` of x in `rect`.
+    pub fn slice_at_x(&self, x: f32, rect: egui::Rect, tolerance_px: f32) -> Option<usize> {
+        normalized_slices(&self.slices)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, frac)| {
+                let dx = (self.frac_to_x(*frac, rect) - x).abs();
+                (dx <= tolerance_px).then_some((i, dx))
+            })
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+    }
+
+    fn segment_action(&self, segment: usize, insert: bool) -> Option<ChopperAction> {
+        let (start_frac, end_frac) = self.segment_bounds(segment)?;
+        let payload = (
+            segment,
+            start_frac,
+            end_frac,
+            start_frac * self.duration_secs,
+            end_frac * self.duration_secs,
+        );
+        Some(if insert {
+            ChopperAction::InsertSlice {
+                segment: payload.0,
+                start_frac: payload.1,
+                end_frac: payload.2,
+                start_secs: payload.3,
+                end_secs: payload.4,
+            }
+        } else {
+            ChopperAction::Audition {
+                segment: payload.0,
+                start_frac: payload.1,
+                end_frac: payload.2,
+                start_secs: payload.3,
+                end_secs: payload.4,
+            }
+        })
+    }
+
+    /// Audition action for the selected segment, if any.
+    pub fn audition_selected(&self) -> Option<ChopperAction> {
+        self.selected.and_then(|i| self.segment_action(i, false))
+    }
+
+    /// Insert action for the selected segment, if any.
+    pub fn insert_selected(&self) -> Option<ChopperAction> {
+        self.selected.and_then(|i| self.segment_action(i, true))
+    }
+
+    /// All segments as chop events, beat fields relative to beat 0
+    /// using the state's beat count.
+    pub fn chop_events(&self) -> Vec<ChopEvent> {
+        self.chop_events_for_event(0.0, self.beats)
+    }
+
+    /// All segments as chop events for a timeline event starting at
+    /// `event_start_beat` with length `event_length_beats`: segment
+    /// events tile the target event, each with its source offset.
+    pub fn chop_events_for_event(
+        &self,
+        event_start_beat: f32,
+        event_length_beats: f32,
+    ) -> Vec<ChopEvent> {
+        let bounds = segment_boundaries(&self.slices);
+        bounds
+            .windows(2)
+            .enumerate()
+            .map(|(index, w)| ChopEvent {
+                index,
+                start_frac: w[0],
+                end_frac: w[1],
+                start_secs: w[0] * self.duration_secs,
+                end_secs: w[1] * self.duration_secs,
+                start_beat: event_start_beat + w[0] * event_length_beats,
+                length_beats: (w[1] - w[0]) * event_length_beats,
+                source_offset_beats: w[0] * event_length_beats,
+            })
+            .collect()
+    }
+
+    /// Keyboard control, for the caller to invoke when the chopper
+    /// has focus (the show function does not consume keys itself, so
+    /// global shortcuts keep working):
+    ///
+    /// - Left/Right: select previous/next segment and audition it.
+    ///   With Shift, nudge the selected segment's start marker
+    ///   instead (Ctrl makes the nudge fine).
+    /// - Up/Down: zoom in/out around the selected segment.
+    /// - Delete/Backspace: remove the marker at the start of the
+    ///   selected segment (its end marker for the first segment).
+    /// - Enter: insert the selected segment. Home/End: first/last.
+    pub fn handle_key(
+        &mut self,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> Option<ChopperAction> {
+        let selected = self.selected.unwrap_or(0);
+        match key {
+            egui::Key::ArrowLeft | egui::Key::ArrowRight => {
+                let dir = if key == egui::Key::ArrowRight {
+                    1.0
+                } else {
+                    -1.0
+                };
+                if modifiers.shift {
+                    // Nudge the marker that starts the selected
+                    // segment; the first segment nudges its end marker.
+                    let marker = if selected == 0 { 0 } else { selected - 1 };
+                    let step = if modifiers.ctrl { 0.0001 } else { 0.001 };
+                    let slices = normalized_slices(&self.slices);
+                    let current = *slices.get(marker)?;
+                    self.move_slice(marker, current + dir * step);
+                    Some(ChopperAction::SlicesChanged)
+                } else {
+                    let next = (selected as i32 + dir as i32)
+                        .clamp(0, self.segment_count() as i32 - 1)
+                        as usize;
+                    self.select_segment(next);
+                    self.audition_selected()
+                }
+            }
+            egui::Key::ArrowUp | egui::Key::ArrowDown => {
+                let anchor = self
+                    .selected_bounds()
+                    .map(|(s, e)| (s + e) / 2.0)
+                    .unwrap_or(0.5);
+                let factor = if key == egui::Key::ArrowUp { 1.25 } else { 0.8 };
+                self.zoom_by(factor, anchor);
+                None
+            }
+            egui::Key::Delete | egui::Key::Backspace => {
+                let marker = if selected == 0 { 0 } else { selected - 1 };
+                self.remove_slice(marker)
+                    .then_some(ChopperAction::SlicesChanged)
+            }
+            egui::Key::Enter => self.insert_selected(),
+            egui::Key::Home => {
+                self.select_segment(0);
+                self.audition_selected()
+            }
+            egui::Key::End => {
+                self.select_segment(self.segment_count() - 1);
+                self.audition_selected()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Paint peak bins (`0.0..=1.0` amplitudes) into `rect`, showing the
+/// file-fraction window `view_start..view_end`, symmetrically about
+/// the centre line. Shared by the chopper and beat-map views.
+fn paint_peaks(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    peaks: &[f32],
+    view_start: f32,
+    view_end: f32,
+    colour: egui::Color32,
+) {
+    let mid_y = rect.center().y;
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), mid_y),
+            egui::pos2(rect.right(), mid_y),
+        ],
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+    );
+    if peaks.is_empty() || rect.width() <= 0.0 || view_end <= view_start {
+        return;
+    }
+    let half = (rect.height() / 2.0 - 2.0).max(1.0);
+    let columns = rect.width().ceil().max(1.0) as usize;
+    for col in 0..columns {
+        let frac0 = view_start + (view_end - view_start) * col as f32 / columns as f32;
+        let frac1 = view_start + (view_end - view_start) * (col + 1) as f32 / columns as f32;
+        let bin0 = ((frac0.clamp(0.0, 1.0) * peaks.len() as f32) as usize).min(peaks.len() - 1);
+        let bin1 = ((frac1.clamp(0.0, 1.0) * peaks.len() as f32).ceil() as usize)
+            .max(bin0 + 1)
+            .min(peaks.len());
+        let peak = peaks[bin0..bin1]
+            .iter()
+            .fold(0.0f32, |acc, p| acc.max(p.abs()))
+            .clamp(0.0, 1.0);
+        if !peak.is_finite() || peak <= 0.0 {
+            continue;
+        }
+        let x = rect.left() + col as f32 + 0.5;
+        let extent = (peak * half).max(0.5);
+        painter.line_segment(
+            [egui::pos2(x, mid_y - extent), egui::pos2(x, mid_y + extent)],
+            egui::Stroke::new(1.0_f32, colour),
+        );
+    }
+}
+
+/// Full chopper view (reference 14): title + Insert/chop buttons, beat
+/// ruler, stereo (or mono) waveform with zoom/scroll, draggable slice
+/// markers, time ruler, scrollbar, and a transport row. Clicking a
+/// segment selects and auditions it; double-clicking adds a marker
+/// there; dragging a marker moves it; plain wheel zooms around the
+/// pointer, Shift+wheel scrolls. Keyboard is left to the caller via
+/// [`ChopperState::handle_key`]. Wrap in `ui.push_id` if more than
+/// one chopper is shown at once.
+pub fn show_chopper(
+    ui: &mut egui::Ui,
+    state: &mut ChopperState,
+    title: &str,
+    peaks: &[f32],
+    peaks_right: Option<&[f32]>,
+) -> Option<ChopperAction> {
+    state.clamp_view();
+    let mut action = None;
+
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("Chopper: {title}")).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button(format!("{} Insert", ph::PLUS))
+                .on_hover_text("Insert selected slice at cursor (Enter)")
+                .clicked()
+            {
+                action = state.insert_selected();
+            }
+            if ui
+                .button(format!("{} Chop", ph::SCISSORS))
+                .on_hover_text("Chop event into one event per slice")
+                .clicked()
+            {
+                action = Some(ChopperAction::ChopToEvents(state.chop_events()));
+            }
+            if ui
+                .button(ph::MAGNIFYING_GLASS_PLUS)
+                .on_hover_text("Zoom in")
+                .clicked()
+            {
+                let anchor = state
+                    .selected_bounds()
+                    .map(|(s, e)| (s + e) / 2.0)
+                    .unwrap_or(0.5);
+                state.zoom_by(1.5, anchor);
+            }
+            if ui
+                .button(ph::MAGNIFYING_GLASS_MINUS)
+                .on_hover_text("Zoom out")
+                .clicked()
+            {
+                let anchor = state
+                    .selected_bounds()
+                    .map(|(s, e)| (s + e) / 2.0)
+                    .unwrap_or(0.5);
+                state.zoom_by(1.0 / 1.5, anchor);
+            }
+        });
+    });
+
+    let width = ui.available_width().max(80.0);
+    let (beat_ruler, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
+    let (wave, wave_resp) = ui.allocate_exact_size(
+        egui::vec2(width, CHOPPER_WAVE_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
+    let (time_ruler, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
+    let (scrollbar, scroll_resp) =
+        ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::click_and_drag());
+
+    // Wheel: plain zooms (app-wide semantics), Shift scrolls.
+    if wave_resp.hovered() {
+        let (delta, shift) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift));
+        if delta != 0.0 {
+            if shift {
+                state.scroll_by(-delta / width * chopper_visible_span(state.zoom));
+            } else if let Some(pos) = wave_resp.hover_pos() {
+                let anchor = state.x_to_frac(pos.x, wave);
+                state.zoom_by((delta * 0.002).exp(), anchor);
+            }
+        }
+    }
+
+    // Marker dragging / segment click / double-click to add.
+    if wave_resp.drag_started() {
+        if let Some(pos) = wave_resp.interact_pointer_pos() {
+            state.drag_slice = state.slice_at_x(pos.x, wave, 5.0);
+            if let Some(marker) = state.drag_slice {
+                state.selected = Some(marker + 1);
+            }
+        }
+    }
+    if wave_resp.dragged() {
+        if let (Some(marker), Some(pos)) = (state.drag_slice, wave_resp.interact_pointer_pos()) {
+            let frac = state.x_to_frac(pos.x, wave);
+            state.move_slice(marker, frac);
+        }
+    }
+    if wave_resp.drag_stopped() && state.drag_slice.take().is_some() {
+        action = Some(ChopperAction::SlicesChanged);
+    }
+    if wave_resp.double_clicked() {
+        if let Some(pos) = wave_resp.interact_pointer_pos() {
+            let frac = state.x_to_frac(pos.x, wave);
+            if state.add_slice(frac).is_some() {
+                action = Some(ChopperAction::SlicesChanged);
+            }
+        }
+    } else if wave_resp.clicked() {
+        if let Some(pos) = wave_resp.interact_pointer_pos() {
+            let frac = state.x_to_frac(pos.x, wave);
+            let segment = chopper_segment_at(&state.slices, frac);
+            state.selected = Some(segment);
+            action = state.audition_selected();
+        }
+    }
+    let hover_cursor = if wave_resp
+        .hover_pos()
+        .is_some_and(|pos| state.slice_at_x(pos.x, wave, 5.0).is_some())
+    {
+        egui::CursorIcon::ResizeHorizontal
+    } else {
+        egui::CursorIcon::Crosshair
+    };
+    wave_resp.on_hover_cursor(hover_cursor);
+
+    // Scrollbar: thumb width is the visible span; drag or click to move.
+    if (scroll_resp.dragged() || scroll_resp.clicked()) && state.zoom > 1.0 {
+        if let Some(pos) = scroll_resp.interact_pointer_pos() {
+            let span = chopper_visible_span(state.zoom);
+            state.scroll = (pos.x - scrollbar.left()) / scrollbar.width() - span / 2.0;
+            state.clamp_view();
+        }
+    }
+
+    // ---- Painting -------------------------------------------------
+    let (view_left, view_right) = state.visible_range();
+    let painter = ui.painter_at(wave.union(beat_ruler).union(time_ruler));
+    painter.rect_filled(wave, 0.0, egui::Color32::WHITE);
+
+    // Selected segment tint.
+    if let Some((start, end)) = state.selected_bounds() {
+        let tint = egui::Rect::from_min_max(
+            egui::pos2(state.frac_to_x(start, wave).max(wave.left()), wave.top()),
+            egui::pos2(state.frac_to_x(end, wave).min(wave.right()), wave.bottom()),
+        );
+        if tint.width() > 0.0 {
+            painter.rect_filled(
+                tint,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    CHOPPER_SELECTION.r(),
+                    CHOPPER_SELECTION.g(),
+                    CHOPPER_SELECTION.b(),
+                    90,
+                ),
+            );
+        }
+    }
+
+    // Beat grid + ruler labels (only when the beat count is known).
+    if state.beats > 0.0 {
+        let px_per_beat = wave.width() / ((view_right - view_left) * state.beats);
+        let first_beat = (view_left * state.beats).floor() as i32;
+        let last_beat = (view_right * state.beats).ceil() as i32;
+        for beat in first_beat..=last_beat {
+            if beat < 0 || beat as f32 > state.beats {
+                continue;
+            }
+            let x = state.frac_to_x(beat as f32 / state.beats, wave);
+            if x < wave.left() || x > wave.right() {
+                continue;
+            }
+            let is_bar = beat % state.beats_per_bar.max(1) as i32 == 0;
+            painter.line_segment(
+                [egui::pos2(x, wave.top()), egui::pos2(x, wave.bottom())],
+                egui::Stroke::new(
+                    1.0_f32,
+                    if is_bar {
+                        egui::Color32::from_gray(0xA0)
+                    } else {
+                        egui::Color32::from_gray(0xD8)
+                    },
+                ),
+            );
+            if px_per_beat >= 34.0 || (is_bar && px_per_beat >= 12.0) {
+                painter.text(
+                    egui::pos2(x + 2.0, beat_ruler.top()),
+                    egui::Align2::LEFT_TOP,
+                    format_measure_beat(beat as f32, state.beats_per_bar),
+                    egui::FontId::proportional(9.0),
+                    egui::Color32::BLACK,
+                );
+            }
+        }
+    }
+
+    // Waveform lane(s).
+    match peaks_right {
+        Some(right) => {
+            let lane_h = wave.height() / 2.0;
+            let top = egui::Rect::from_min_size(wave.min, egui::vec2(wave.width(), lane_h));
+            let bottom =
+                egui::Rect::from_min_size(egui::pos2(wave.left(), wave.top() + lane_h), top.size());
+            paint_peaks(&painter, top, peaks, view_left, view_right, CHOPPER_WAVE);
+            paint_peaks(&painter, bottom, right, view_left, view_right, CHOPPER_WAVE);
+            painter.line_segment(
+                [
+                    egui::pos2(wave.left(), wave.top() + lane_h),
+                    egui::pos2(wave.right(), wave.top() + lane_h),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+            );
+        }
+        None => paint_peaks(&painter, wave, peaks, view_left, view_right, CHOPPER_WAVE),
+    }
+
+    // Slice markers with flags.
+    for frac in normalized_slices(&state.slices) {
+        let x = state.frac_to_x(frac, wave);
+        if x < wave.left() - 8.0 || x > wave.right() + 8.0 {
+            continue;
+        }
+        painter.line_segment(
+            [egui::pos2(x, wave.top()), egui::pos2(x, wave.bottom())],
+            egui::Stroke::new(1.0_f32, SLICE_MARKER),
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(x, wave.top()),
+                egui::pos2(x + 7.0, wave.top()),
+                egui::pos2(x, wave.top() + 7.0),
+            ],
+            LOOP_HANDLE,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+        ));
+    }
+    painter.rect_stroke(
+        wave,
+        0.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xA0)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Time ruler labels, stepped to a readable interval.
+    if state.duration_secs > 0.0 {
+        let visible_secs = (view_right - view_left) * state.duration_secs;
+        let step = [0.05f32, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
+            .into_iter()
+            .find(|s| visible_secs / s <= 8.0)
+            .unwrap_or(60.0);
+        let mut t = (view_left * state.duration_secs / step).ceil() * step;
+        while t <= view_right * state.duration_secs {
+            let x = state.frac_to_x(t / state.duration_secs, wave);
+            painter.line_segment(
+                [
+                    egui::pos2(x, time_ruler.top()),
+                    egui::pos2(x, time_ruler.top() + 4.0),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+            );
+            painter.text(
+                egui::pos2(x + 2.0, time_ruler.top() + 3.0),
+                egui::Align2::LEFT_TOP,
+                format_time_hms(t),
+                egui::FontId::proportional(9.0),
+                egui::Color32::BLACK,
+            );
+            t += step;
+        }
+    }
+
+    // Scrollbar track + thumb.
+    let sb_painter = ui.painter_at(scrollbar);
+    sb_painter.rect_filled(scrollbar, 0.0, egui::Color32::from_gray(0xE8));
+    let span = chopper_visible_span(state.zoom);
+    let thumb = egui::Rect::from_min_size(
+        egui::pos2(
+            scrollbar.left() + view_left * scrollbar.width(),
+            scrollbar.top() + 1.0,
+        ),
+        egui::vec2(
+            (span * scrollbar.width()).max(16.0),
+            scrollbar.height() - 2.0,
+        ),
+    );
+    sb_painter.rect_filled(thumb, 2.0, egui::Color32::from_gray(0xB0));
+
+    // Transport row + position readout (reference bottom strip).
+    ui.horizontal(|ui| {
+        if ui
+            .button(ph::PLAY)
+            .on_hover_text("Audition selected slice")
+            .clicked()
+        {
+            action = state.audition_selected();
+        }
+        if ui.button(ph::STOP).on_hover_text("Stop").clicked() {
+            action = Some(ChopperAction::StopAudition);
+        }
+        if ui
+            .button(ph::SKIP_BACK)
+            .on_hover_text("First slice")
+            .clicked()
+        {
+            state.select_segment(0);
+            action = state.audition_selected();
+        }
+        ui.label(format!(
+            "{} slices, {} segments",
+            normalized_slices(&state.slices).len(),
+            state.segment_count()
+        ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let readout = match state.selected_bounds() {
+                Some((start, _)) if state.beats > 0.0 => {
+                    format_measure_beat(start * state.beats, state.beats_per_bar)
+                }
+                Some((start, _)) => format_time_hms(start * state.duration_secs),
+                None => "-".to_string(),
+            };
+            ui.monospace(readout);
+        });
+    });
+
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Beat-map wizard (reference 15a-15e)
+// ---------------------------------------------------------------------------
+
+/// Wizard pages, in order. The reference shows an intro page (15a),
+/// three numbered steps (15b downbeat, 15c measure length, 15d inspect
+/// measures) and a finish page (15e); file selection lives on the
+/// intro page here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeatMapStep {
+    /// Intro / file select: use the wizard? auto-start for long files?
+    FileSelect,
+    /// Step 1: place the first downbeat (drag, click, or tap).
+    Downbeat,
+    /// Step 2: verify the length of one measure / tempo.
+    MeasureLength,
+    /// Step 3: inspect each measure against the computed grid.
+    GridVerify,
+    /// Finish page: summary plus the three option checkboxes.
+    Finish,
+}
+
+impl BeatMapStep {
+    pub const ALL: [BeatMapStep; 5] = [
+        BeatMapStep::FileSelect,
+        BeatMapStep::Downbeat,
+        BeatMapStep::MeasureLength,
+        BeatMapStep::GridVerify,
+        BeatMapStep::Finish,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            BeatMapStep::FileSelect => "Beat Map Wizard",
+            BeatMapStep::Downbeat => "Step 1 - First downbeat",
+            BeatMapStep::MeasureLength => "Step 2 - Measure length",
+            BeatMapStep::GridVerify => "Step 3 - Inspect measures",
+            BeatMapStep::Finish => "Finished",
+        }
+    }
+}
+
+/// One computed grid line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeatGridLine {
+    /// Time in seconds into the file.
+    pub secs: f64,
+    /// 1-based measure number (measure 1 starts at the downbeat).
+    pub measure: usize,
+    /// 0-based beat within the measure.
+    pub beat_in_measure: u32,
+    /// True on measure starts.
+    pub is_downbeat: bool,
+}
+
+/// Result handed to the caller when the wizard finishes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BeatMapResult {
+    /// File name the map belongs to.
+    pub file_name: String,
+    /// Detected/verified tempo.
+    pub tempo_bpm: f64,
+    /// First downbeat, seconds into the file.
+    pub downbeat_offset_secs: f64,
+    /// Length of one measure in seconds.
+    pub measure_secs: f64,
+    pub beats_per_measure: u32,
+    /// Every beat time in seconds, from the first grid beat at or
+    /// after 0 (grid extended backwards from the downbeat) to the end
+    /// of the file. Matches the `Vec<f32>` beat-map shape tracks use.
+    pub beats: Vec<f32>,
+    /// Beats from the downbeat to the end of the file (fractional).
+    pub total_beats: f64,
+    /// Whole measures from the downbeat to the end of the file.
+    pub measures: usize,
+    /// Finish-page options. `write_loop_metadata` asks the caller to
+    /// save the beat-map information with the file (loop metadata).
+    pub change_project_tempo: bool,
+    pub preserve_pitch: bool,
+    pub write_loop_metadata: bool,
+}
+
+/// What [`show_beat_map_wizard`] asks the caller to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BeatMapAction {
+    /// Open a file picker; report the choice back with
+    /// [`BeatMapWizard::set_file`].
+    BrowseFile,
+    /// Play `start_secs..end_secs` of the file, with metronome clicks
+    /// on the grid if `metronome` is set.
+    Preview {
+        start_secs: f64,
+        end_secs: f64,
+        metronome: bool,
+    },
+    /// Stop preview playback.
+    StopPreview,
+    /// The user answered "No" on the intro page: add the file without
+    /// beat mapping.
+    Declined,
+    /// Wizard cancelled; discard it.
+    Cancelled,
+    /// Wizard finished with this result.
+    Finished(BeatMapResult),
+}
+
+/// Tempo from tap times (seconds, any monotonic clock): median
+/// interval, outliers outside 0.5x-1.5x of the median discarded, mean
+/// of the rest. `None` with fewer than two taps or no sane interval.
+pub fn tap_tempo(taps: &[f64]) -> Option<f64> {
+    let mut intervals: Vec<f64> = taps
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|d| d.is_finite() && *d > 0.05 && *d < 4.0)
+        .collect();
+    if intervals.is_empty() {
+        return None;
+    }
+    intervals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = intervals[intervals.len() / 2];
+    let kept: Vec<f64> = intervals
+        .into_iter()
+        .filter(|d| *d >= median * 0.5 && *d <= median * 1.5)
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mean = kept.iter().sum::<f64>() / kept.len() as f64;
+    (mean > 0.0).then_some(60.0 / mean)
+}
+
+/// Measure length in seconds for a tempo and meter.
+pub fn measure_secs_for_tempo(tempo_bpm: f64, beats_per_measure: u32) -> f64 {
+    if tempo_bpm > 0.0 && tempo_bpm.is_finite() {
+        beats_per_measure.max(1) as f64 * 60.0 / tempo_bpm
+    } else {
+        0.0
+    }
+}
+
+/// Tempo implied by a measure length and meter.
+pub fn tempo_for_measure_secs(measure_secs: f64, beats_per_measure: u32) -> f64 {
+    if measure_secs > 0.0 && measure_secs.is_finite() {
+        beats_per_measure.max(1) as f64 * 60.0 / measure_secs
+    } else {
+        0.0
+    }
+}
+
+/// Computed beat grid for a downbeat/measure/meter over a file.
+/// Lines before the downbeat are omitted; measure 1 starts there.
+pub fn beat_grid_lines(
+    downbeat_secs: f64,
+    measure_secs: f64,
+    beats_per_measure: u32,
+    duration_secs: f64,
+) -> Vec<BeatGridLine> {
+    let beats_per_measure = beats_per_measure.max(1);
+    if !(measure_secs > 0.0 && measure_secs.is_finite() && duration_secs > 0.0) {
+        return Vec::new();
+    }
+    let beat_secs = measure_secs / beats_per_measure as f64;
+    let mut lines = Vec::new();
+    let mut beat = 0usize;
+    loop {
+        let secs = downbeat_secs + beat as f64 * beat_secs;
+        if secs > duration_secs + 1e-9 {
+            break;
+        }
+        lines.push(BeatGridLine {
+            secs,
+            measure: beat / beats_per_measure as usize + 1,
+            beat_in_measure: (beat % beats_per_measure as usize) as u32,
+            is_downbeat: beat.is_multiple_of(beats_per_measure as usize),
+        });
+        beat += 1;
+        if beat > 1_000_000 {
+            break; // pathological measure length; never loop forever
+        }
+    }
+    lines
+}
+
+/// Beat-map wizard state machine. Pure transitions
+/// ([`advance`](BeatMapWizard::advance) / [`retreat`](BeatMapWizard::retreat)),
+/// tap-tempo and grid math, and a [`finish`](BeatMapWizard::finish)
+/// that produces a [`BeatMapResult`]; [`show_beat_map_wizard`] renders
+/// one page at a time and reports playback/file/finish as actions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BeatMapWizard {
+    pub step: BeatMapStep,
+    pub file_name: String,
+    pub duration_secs: f64,
+    /// Intro page: run the wizard on this file?
+    pub use_wizard: bool,
+    /// Intro page: automatically start for long files (persist this
+    /// preference in the caller).
+    pub auto_start_long_files: bool,
+    /// First downbeat, seconds into the file.
+    pub downbeat_secs: f64,
+    pub beats_per_measure: u32,
+    /// Length of one measure; kept in sync with `tempo_bpm`.
+    pub measure_secs: f64,
+    pub tempo_bpm: f64,
+    /// Metronome click during preview (steps 2-3 checkbox).
+    pub metronome: bool,
+    /// Measure being inspected on the grid-verify page, 1-based.
+    pub verify_measure: usize,
+    /// Finish-page options (see [`BeatMapResult`]).
+    pub change_project_tempo: bool,
+    pub preserve_pitch: bool,
+    pub save_with_file: bool,
+    /// Tap times for tap tempo (caller's clock; see `tap`).
+    pub taps: Vec<f64>,
+    /// Last validation error, shown by the UI.
+    pub error: Option<String>,
+    /// Measure-edge drag in progress (measure-length page).
+    drag_measure_edge: bool,
+}
+
+impl BeatMapWizard {
+    /// New wizard for a file, defaulting to 120 BPM in 4/4 with the
+    /// downbeat at 0. Seed a detector estimate with
+    /// [`with_estimate`](Self::with_estimate) when one is available.
+    pub fn new(file_name: impl Into<String>, duration_secs: f64) -> Self {
+        let mut wiz = Self {
+            step: BeatMapStep::FileSelect,
+            file_name: file_name.into(),
+            duration_secs: duration_secs.max(0.0),
+            use_wizard: true,
+            auto_start_long_files: true,
+            downbeat_secs: 0.0,
+            beats_per_measure: 4,
+            measure_secs: 0.0,
+            tempo_bpm: 120.0,
+            metronome: true,
+            verify_measure: 1,
+            change_project_tempo: true,
+            preserve_pitch: false,
+            save_with_file: true,
+            taps: Vec::new(),
+            error: None,
+            drag_measure_edge: false,
+        };
+        wiz.measure_secs = measure_secs_for_tempo(wiz.tempo_bpm, wiz.beats_per_measure);
+        wiz
+    }
+
+    /// New wizard seeded with a detected downbeat/tempo estimate.
+    pub fn with_estimate(
+        file_name: impl Into<String>,
+        duration_secs: f64,
+        downbeat_secs: f64,
+        tempo_bpm: f64,
+        beats_per_measure: u32,
+    ) -> Self {
+        let mut wiz = Self::new(file_name, duration_secs);
+        wiz.beats_per_measure = beats_per_measure.max(1);
+        wiz.set_downbeat(downbeat_secs);
+        wiz.set_tempo_bpm(tempo_bpm);
+        wiz
+    }
+
+    /// Report a newly picked file (answer to
+    /// [`BeatMapAction::BrowseFile`]); resets position/measure.
+    pub fn set_file(&mut self, file_name: impl Into<String>, duration_secs: f64) {
+        self.file_name = file_name.into();
+        self.duration_secs = duration_secs.max(0.0);
+        self.downbeat_secs = 0.0;
+        self.taps.clear();
+        self.verify_measure = 1;
+        self.error = None;
+        self.set_tempo_bpm(self.tempo_bpm);
+    }
+
+    pub fn set_downbeat(&mut self, secs: f64) {
+        self.downbeat_secs = if secs.is_finite() {
+            secs.clamp(0.0, self.duration_secs.max(0.0))
+        } else {
+            0.0
+        };
+    }
+
+    /// Set tempo, deriving the measure length.
+    pub fn set_tempo_bpm(&mut self, tempo_bpm: f64) {
+        if tempo_bpm.is_finite() && tempo_bpm > 0.0 {
+            self.tempo_bpm = tempo_bpm.clamp(20.0, 400.0);
+            self.measure_secs = measure_secs_for_tempo(self.tempo_bpm, self.beats_per_measure);
+        }
+    }
+
+    /// Set measure length, deriving the tempo.
+    pub fn set_measure_secs(&mut self, measure_secs: f64) {
+        if measure_secs.is_finite() && measure_secs > 0.0 {
+            self.measure_secs = measure_secs;
+            self.tempo_bpm =
+                tempo_for_measure_secs(measure_secs, self.beats_per_measure).clamp(20.0, 400.0);
+            // Re-derive so the pair stays exactly consistent after
+            // clamping the tempo.
+            self.measure_secs = measure_secs_for_tempo(self.tempo_bpm, self.beats_per_measure);
+        }
+    }
+
+    pub fn set_beats_per_measure(&mut self, beats_per_measure: u32) {
+        self.beats_per_measure = beats_per_measure.clamp(1, 16);
+        self.set_tempo_bpm(self.tempo_bpm);
+    }
+
+    /// Register a tap at time `now_secs` on any monotonic clock
+    /// (e.g. `ui.input(|i| i.time)`). A gap over 4 s starts a new
+    /// tap sequence. Updates the tempo once two taps exist and
+    /// returns it. Use [`tap_at_file_position`](Self::tap_at_file_position)
+    /// instead when tapping along to playback.
+    pub fn tap(&mut self, now_secs: f64) -> Option<f64> {
+        if !now_secs.is_finite() {
+            return None;
+        }
+        if let Some(&last) = self.taps.last() {
+            if now_secs - last > 4.0 || now_secs <= last {
+                self.taps.clear();
+            }
+        }
+        self.taps.push(now_secs);
+        if self.taps.len() > 16 {
+            self.taps.remove(0);
+        }
+        let tempo = tap_tempo(&self.taps)?;
+        self.set_tempo_bpm(tempo);
+        Some(self.tempo_bpm)
+    }
+
+    /// Tap along to playback: `file_secs` is the playhead position.
+    /// The first tap of a sequence also places the downbeat there.
+    /// Do not mix with [`tap`](Self::tap)'s clock in one sequence.
+    pub fn tap_at_file_position(&mut self, file_secs: f64) -> Option<f64> {
+        let fresh = match self.taps.last() {
+            Some(&last) => file_secs - last > 4.0 || file_secs <= last,
+            None => true,
+        };
+        if fresh {
+            self.set_downbeat(file_secs);
+        }
+        self.tap(file_secs)
+    }
+
+    /// Reset button (downbeat page): downbeat to 0, taps cleared.
+    pub fn reset_downbeat(&mut self) {
+        self.downbeat_secs = 0.0;
+        self.taps.clear();
+    }
+
+    /// Whole measures from the downbeat to the end of the file
+    /// (at least 1 when a duration is known).
+    pub fn measure_count(&self) -> usize {
+        if self.measure_secs <= 0.0 || self.duration_secs <= self.downbeat_secs {
+            return 1;
+        }
+        (((self.duration_secs - self.downbeat_secs) / self.measure_secs).ceil() as usize).max(1)
+    }
+
+    /// `(start, end)` seconds of 1-based measure `measure`, end
+    /// clamped to the file duration.
+    pub fn measure_range(&self, measure: usize) -> (f64, f64) {
+        let measure = measure.max(1);
+        let start = self.downbeat_secs + (measure - 1) as f64 * self.measure_secs;
+        let end = (start + self.measure_secs).min(self.duration_secs.max(start));
+        (start, end)
+    }
+
+    /// Computed grid lines for the current settings.
+    pub fn grid_lines(&self) -> Vec<BeatGridLine> {
+        beat_grid_lines(
+            self.downbeat_secs,
+            self.measure_secs,
+            self.beats_per_measure,
+            self.duration_secs,
+        )
+    }
+
+    /// Why the current page cannot advance, if it cannot.
+    pub fn validation_error(&self) -> Option<String> {
+        match self.step {
+            BeatMapStep::FileSelect | BeatMapStep::Downbeat => {
+                if self.duration_secs <= 0.0 {
+                    Some("Choose an audio file first.".to_string())
+                } else if self.downbeat_secs >= self.duration_secs {
+                    Some("The downbeat must be inside the file.".to_string())
+                } else {
+                    None
+                }
+            }
+            BeatMapStep::MeasureLength | BeatMapStep::GridVerify | BeatMapStep::Finish => {
+                if self.duration_secs <= 0.0 {
+                    Some("Choose an audio file first.".to_string())
+                } else if !(20.0..=400.0).contains(&self.tempo_bpm) || self.measure_secs <= 0.0 {
+                    Some("Tempo must be between 20 and 400 BPM.".to_string())
+                } else if self.downbeat_secs + self.measure_secs > self.duration_secs + 1e-9 {
+                    Some("One full measure must fit after the downbeat.".to_string())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn can_advance(&self) -> bool {
+        self.validation_error().is_none()
+    }
+
+    /// Move to the next page if valid; records `error` otherwise.
+    pub fn advance(&mut self) -> bool {
+        if let Some(error) = self.validation_error() {
+            self.error = Some(error);
+            return false;
+        }
+        self.error = None;
+        let next = (self.step.index() + 1).min(BeatMapStep::ALL.len() - 1);
+        self.step = BeatMapStep::ALL[next];
+        if self.step == BeatMapStep::GridVerify {
+            self.verify_measure = self.verify_measure.clamp(1, self.measure_count());
+        }
+        true
+    }
+
+    /// Move to the previous page (no-op on the first).
+    pub fn retreat(&mut self) -> bool {
+        let index = self.step.index();
+        if index == 0 {
+            return false;
+        }
+        self.step = BeatMapStep::ALL[index - 1];
+        self.error = None;
+        true
+    }
+
+    /// Produce the final result, or `None` if the settings are not
+    /// valid (see [`validation_error`](Self::validation_error)).
+    pub fn finish(&self) -> Option<BeatMapResult> {
+        if self.validation_error().is_some() {
+            return None;
+        }
+        let beat_secs = self.measure_secs / self.beats_per_measure.max(1) as f64;
+        // Extend the grid backwards from the downbeat to >= 0 so the
+        // beat list covers the whole file.
+        let back = (self.downbeat_secs / beat_secs).floor();
+        let first = self.downbeat_secs - back * beat_secs;
+        let mut beats = Vec::new();
+        let mut t = first;
+        while t <= self.duration_secs + 1e-9 && beats.len() <= 1_000_000 {
+            beats.push(t as f32);
+            t += beat_secs;
+        }
+        let total_beats = (self.duration_secs - self.downbeat_secs) / beat_secs;
+        Some(BeatMapResult {
+            file_name: self.file_name.clone(),
+            tempo_bpm: self.tempo_bpm,
+            downbeat_offset_secs: self.downbeat_secs,
+            measure_secs: self.measure_secs,
+            beats_per_measure: self.beats_per_measure,
+            beats,
+            total_beats,
+            measures: (total_beats / self.beats_per_measure.max(1) as f64).floor() as usize,
+            change_project_tempo: self.change_project_tempo,
+            preserve_pitch: self.preserve_pitch,
+            write_loop_metadata: self.save_with_file,
+        })
+    }
+}
+
+/// Waveform strip for the wizard pages: peaks over the file-fraction
+/// window `view`, with an optional teal region and grid markers drawn
+/// by the caller through `decorate`. Returns the interact response.
+fn beat_map_wave(
+    ui: &mut egui::Ui,
+    peaks: &[f32],
+    view: (f32, f32),
+    region: Option<(f32, f32)>,
+    id_salt: &str,
+) -> (egui::Rect, egui::Response) {
+    let width = ui.available_width().max(80.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 110.0), egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
+    let frac_x =
+        |frac: f32| rect.left() + (frac - view.0) / (view.1 - view.0).max(1e-6) * rect.width();
+    if let Some((start, end)) = region {
+        let region_rect = egui::Rect::from_min_max(
+            egui::pos2(frac_x(start).clamp(rect.left(), rect.right()), rect.top()),
+            egui::pos2(frac_x(end).clamp(rect.left(), rect.right()), rect.bottom()),
+        );
+        painter.rect_filled(region_rect, 0.0, BEATMAP_FILL);
+        // White waveform inside the region, teal outside (reference).
+        paint_peaks(&painter, rect, peaks, view.0, view.1, BEATMAP_FILL);
+        let clip = painter.with_clip_rect(region_rect);
+        paint_peaks(&clip, rect, peaks, view.0, view.1, egui::Color32::WHITE);
+    } else {
+        paint_peaks(&painter, rect, peaks, view.0, view.1, BEATMAP_FILL);
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xA0)),
+        egui::StrokeKind::Inside,
+    );
+    let _ = id_salt; // ids come from allocation order; see push_id note
+    (rect, response)
+}
+
+fn downbeat_flag(painter: &egui::Painter, x: f32, rect: egui::Rect, label: &str) {
+    painter.line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0x00, 0x00, 0x8B)),
+    );
+    let text_rect = painter.text(
+        egui::pos2(x + 3.0, rect.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::proportional(10.0),
+        egui::Color32::WHITE,
+    );
+    painter.rect_filled(
+        text_rect.expand(2.0),
+        0.0,
+        egui::Color32::from_rgb(0x00, 0x00, 0x8B),
+    );
+    painter.text(
+        egui::pos2(x + 3.0, rect.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::proportional(10.0),
+        egui::Color32::WHITE,
+    );
+}
+
+/// Render the current wizard page (reference 15a-15e) with Back /
+/// Next / Finish / Cancel footer. `peaks` are whole-file peak bins.
+/// Playback, file picking, and applying the result are reported as
+/// [`BeatMapAction`]s; the caller owns the window/dialog around this.
+/// Wrap in `ui.push_id` if more than one wizard is shown at once.
+pub fn show_beat_map_wizard(
+    ui: &mut egui::Ui,
+    wiz: &mut BeatMapWizard,
+    peaks: &[f32],
+) -> Option<BeatMapAction> {
+    let mut action = None;
+    ui.label(egui::RichText::new(wiz.step.title()).strong().size(15.0));
+    ui.add_space(4.0);
+
+    match wiz.step {
+        BeatMapStep::FileSelect => {
+            ui.label(
+                "This file has no tempo information, but it appears to be a \
+                 full-length song. Beat mapping this track will allow you to \
+                 synchronize it to other tracks in the project.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("File:");
+                ui.monospace(if wiz.file_name.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    wiz.file_name.clone()
+                });
+                if wiz.duration_secs > 0.0 {
+                    ui.label(format!("({:.1} s)", wiz.duration_secs));
+                }
+                if ui
+                    .button(format!("{} Browse...", ph::FOLDER_OPEN))
+                    .clicked()
+                {
+                    action = Some(BeatMapAction::BrowseFile);
+                }
+            });
+            ui.add_space(6.0);
+            ui.label("Would you like to use the Beat Map Wizard on this file?");
+            ui.radio_value(&mut wiz.use_wizard, true, "Yes");
+            ui.radio_value(&mut wiz.use_wizard, false, "No");
+            ui.add_space(12.0);
+            ui.checkbox(
+                &mut wiz.auto_start_long_files,
+                "Automatically start the Beat Map Wizard for long files",
+            );
+        }
+        BeatMapStep::Downbeat => {
+            ui.label(
+                "The wizard has determined the location of the first downbeat. \
+                 Verify and change it if necessary: click or drag on the \
+                 waveform, or tap along to set the tempo.",
+            );
+            let down_frac = if wiz.duration_secs > 0.0 {
+                (wiz.downbeat_secs / wiz.duration_secs) as f32
+            } else {
+                0.0
+            };
+            let (rect, resp) = beat_map_wave(ui, peaks, (0.0, 1.0), None, "downbeat");
+            if (resp.clicked() || resp.dragged()) && wiz.duration_secs > 0.0 {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    wiz.set_downbeat(frac as f64 * wiz.duration_secs);
+                }
+            }
+            let painter = ui.painter_at(rect);
+            downbeat_flag(
+                &painter,
+                rect.left() + down_frac * rect.width(),
+                rect,
+                "Downbeat",
+            );
+            ui.horizontal(|ui| {
+                if ui.button(ph::PLAY).on_hover_text("Preview").clicked() {
+                    action = Some(BeatMapAction::Preview {
+                        start_secs: wiz.downbeat_secs,
+                        end_secs: wiz.duration_secs,
+                        metronome: wiz.metronome,
+                    });
+                }
+                if ui.button(ph::STOP).on_hover_text("Stop").clicked() {
+                    action = Some(BeatMapAction::StopPreview);
+                }
+                if ui
+                    .button(format!("{} Tap", ph::METRONOME))
+                    .on_hover_text("Tap repeatedly to set the tempo")
+                    .clicked()
+                {
+                    let now = ui.input(|i| i.time);
+                    wiz.tap(now);
+                }
+                ui.label("Downbeat (s):");
+                let mut secs = wiz.downbeat_secs;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut secs)
+                            .range(0.0..=wiz.duration_secs.max(0.0))
+                            .speed(0.01),
+                    )
+                    .changed()
+                {
+                    wiz.set_downbeat(secs);
+                }
+                if wiz.taps.len() >= 2 {
+                    ui.label(format!("Tap tempo: {:.1} BPM", wiz.tempo_bpm));
+                }
+            });
+            if ui.button("Reset").clicked() {
+                wiz.reset_downbeat();
+            }
+        }
+        BeatMapStep::MeasureLength => {
+            ui.label(
+                "The wizard has estimated the length of one measure. Verify \
+                 and change it if necessary: drag the right edge of the \
+                 highlighted measure.",
+            );
+            let dur = wiz.duration_secs.max(1e-9);
+            let region = (
+                (wiz.downbeat_secs / dur) as f32,
+                ((wiz.downbeat_secs + wiz.measure_secs) / dur) as f32,
+            );
+            let (rect, resp) = beat_map_wave(ui, peaks, (0.0, 1.0), Some(region), "measure");
+            let edge_x = rect.left() + region.1 * rect.width();
+            if resp.drag_started() {
+                wiz.drag_measure_edge = resp
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| (pos.x - edge_x).abs() <= 8.0);
+            }
+            if resp.dragged() && wiz.drag_measure_edge {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                    wiz.set_measure_secs(frac * dur - wiz.downbeat_secs);
+                }
+            }
+            if resp.drag_stopped() {
+                wiz.drag_measure_edge = false;
+            }
+            // Beat subdivisions inside the measure.
+            let painter = ui.painter_at(rect);
+            for beat in 0..=wiz.beats_per_measure {
+                let frac = region.0
+                    + (region.1 - region.0) * beat as f32 / wiz.beats_per_measure.max(1) as f32;
+                let x = rect.left() + frac * rect.width();
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if beat == 0 || beat == wiz.beats_per_measure {
+                            egui::Color32::from_rgb(0x00, 0x00, 0x8B)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                        },
+                    ),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .button(ph::PLAY)
+                    .on_hover_text("Preview measure")
+                    .clicked()
+                {
+                    action = Some(BeatMapAction::Preview {
+                        start_secs: wiz.downbeat_secs,
+                        end_secs: wiz.downbeat_secs + wiz.measure_secs,
+                        metronome: wiz.metronome,
+                    });
+                }
+                if ui.button(ph::STOP).on_hover_text("Stop").clicked() {
+                    action = Some(BeatMapAction::StopPreview);
+                }
+                ui.label("Tempo (BPM):");
+                let mut bpm = wiz.tempo_bpm;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut bpm)
+                            .range(20.0..=400.0)
+                            .speed(0.1),
+                    )
+                    .changed()
+                {
+                    wiz.set_tempo_bpm(bpm);
+                }
+                ui.label("Beats per measure:");
+                let mut beats = wiz.beats_per_measure;
+                if ui
+                    .add(egui::DragValue::new(&mut beats).range(1..=16))
+                    .changed()
+                {
+                    wiz.set_beats_per_measure(beats);
+                }
+            });
+            ui.checkbox(&mut wiz.metronome, "Metronome");
+        }
+        BeatMapStep::GridVerify => {
+            ui.label("Inspect each measure to ensure accuracy.");
+            let count = wiz.measure_count();
+            wiz.verify_measure = wiz.verify_measure.clamp(1, count);
+            let (start, end) = wiz.measure_range(wiz.verify_measure);
+            let dur = wiz.duration_secs.max(1e-9);
+            let view = ((start / dur) as f32, (end / dur) as f32);
+            let (rect, _resp) = beat_map_wave(ui, peaks, view, Some(view), "verify");
+            let painter = ui.painter_at(rect);
+            for beat in 0..=wiz.beats_per_measure {
+                let x =
+                    rect.left() + rect.width() * beat as f32 / wiz.beats_per_measure.max(1) as f32;
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if beat == 0 || beat == wiz.beats_per_measure {
+                            egui::Color32::from_rgb(0x00, 0x00, 0x8B)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                        },
+                    ),
+                );
+                let (measure, beat_label) = if beat == wiz.beats_per_measure {
+                    (wiz.verify_measure + 1, 1)
+                } else {
+                    (wiz.verify_measure, beat + 1)
+                };
+                painter.text(
+                    egui::pos2(x + 2.0, rect.top() + 2.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{measure}.{beat_label}"),
+                    egui::FontId::proportional(10.0),
+                    egui::Color32::BLACK,
+                );
+            }
+            downbeat_flag(&painter, rect.left(), rect, "Downbeat");
+            ui.horizontal(|ui| {
+                if ui
+                    .button(ph::PLAY)
+                    .on_hover_text("Preview measure")
+                    .clicked()
+                {
+                    action = Some(BeatMapAction::Preview {
+                        start_secs: start,
+                        end_secs: end,
+                        metronome: wiz.metronome,
+                    });
+                }
+                if ui.button(ph::STOP).on_hover_text("Stop").clicked() {
+                    action = Some(BeatMapAction::StopPreview);
+                }
+                ui.label(format!("Tempo (BPM): {:.3}", wiz.tempo_bpm));
+                ui.label("Measure:");
+                let mut measure = wiz.verify_measure as f32;
+                if ui
+                    .add(egui::Slider::new(&mut measure, 1.0..=count.max(1) as f32).step_by(1.0))
+                    .changed()
+                {
+                    wiz.verify_measure = (measure.round() as usize).clamp(1, count);
+                }
+                if ui.button("<").clicked() {
+                    wiz.verify_measure = wiz.verify_measure.saturating_sub(1).max(1);
+                }
+                if ui.button(">").clicked() {
+                    wiz.verify_measure = (wiz.verify_measure + 1).min(count);
+                }
+                ui.monospace(format!("{} / {}", wiz.verify_measure, count));
+            });
+            ui.checkbox(&mut wiz.metronome, "Metronome");
+        }
+        BeatMapStep::Finish => {
+            ui.label(
+                "This file is now beat mapped and will play back in sync with \
+                 the rest of your project.",
+            );
+            ui.add_space(4.0);
+            if let Some(result) = wiz.finish() {
+                egui::Grid::new("beatmap-summary")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Tempo:");
+                        ui.monospace(format!("{:.3} BPM", result.tempo_bpm));
+                        ui.end_row();
+                        ui.label("First downbeat:");
+                        ui.monospace(format!("{:.3} s", result.downbeat_offset_secs));
+                        ui.end_row();
+                        ui.label("Measure:");
+                        ui.monospace(format!(
+                            "{:.3} s ({} beats)",
+                            result.measure_secs, result.beats_per_measure
+                        ));
+                        ui.end_row();
+                        ui.label("Length:");
+                        ui.monospace(format!(
+                            "{} measures, {:.1} beats",
+                            result.measures, result.total_beats
+                        ));
+                        ui.end_row();
+                    });
+            }
+            ui.add_space(6.0);
+            ui.label(
+                "The options below allow you to further customize how the file \
+                 is handled in the project:",
+            );
+            ui.checkbox(
+                &mut wiz.change_project_tempo,
+                "Change project tempo to match beat-mapped track",
+            );
+            ui.checkbox(
+                &mut wiz.preserve_pitch,
+                "Preserve pitch of the beat-mapped track when tempo changes",
+            );
+            ui.checkbox(
+                &mut wiz.save_with_file,
+                "Save beat-map information with file",
+            );
+        }
+    }
+
+    if let Some(error) = &wiz.error {
+        ui.colored_label(egui::Color32::from_rgb(0xB0, 0x00, 0x00), error);
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Cancel").clicked() {
+                action = Some(BeatMapAction::Cancelled);
+            }
+            match wiz.step {
+                BeatMapStep::Finish => {
+                    if ui.button("Finish").clicked() {
+                        match wiz.finish() {
+                            Some(result) => action = Some(BeatMapAction::Finished(result)),
+                            None => wiz.error = wiz.validation_error(),
+                        }
+                    }
+                }
+                BeatMapStep::FileSelect if !wiz.use_wizard => {
+                    if ui.button("Next >").clicked() {
+                        action = Some(BeatMapAction::Declined);
+                    }
+                }
+                _ => {
+                    if ui.button("Next >").clicked() {
+                        wiz.advance();
+                    }
+                }
+            }
+            let back = ui.add_enabled(wiz.step.index() > 0, egui::Button::new("< Back"));
+            if back.clicked() {
+                wiz.retreat();
+            }
+        });
+    });
+
+    action
+}
+
+// ---------------------------------------------------------------------------
 // Loop bar
 // ---------------------------------------------------------------------------
 
@@ -953,7 +2724,7 @@ mod tests {
     #[test]
     fn context_menus_match_reference() {
         // Spot-check labels, shortcuts, and lengths from the report.
-        assert_eq!(TRACK_CTX.len(), 13);
+        assert_eq!(TRACK_CTX.len(), 14);
         assert_eq!(TRACK_CTX[0], ("Rename", "F2"));
         assert!(TRACK_CTX.contains(&("Duplicate Track", "")));
         assert!(TRACK_CTX.contains(&("Properties...", "")));
@@ -968,7 +2739,7 @@ mod tests {
         assert!(RULER_CTX.contains(&("Zoom to Loop Region", "Ctrl+Up")));
         assert!(RULER_CTX.contains(&("Render to New Track...", "Ctrl+M")));
 
-        assert_eq!(EXPLORER_CTX.len(), 8);
+        assert_eq!(EXPLORER_CTX.len(), 9);
         assert_eq!(EXPLORER_CTX[0].0, "Add to Project");
         assert!(EXPLORER_CTX.contains(&("Add Folder to My Favorites", "")));
 
@@ -1105,5 +2876,275 @@ mod tests {
             loop_bar_hit(egui::pos2(102.0, 14.0), rect, 100.0, 104.0),
             LoopHit::StartHandle
         );
+    }
+
+    #[test]
+    fn chopper_zoom_scroll_and_coordinate_mapping() {
+        let mut state = ChopperState::new(8.0, 16.0);
+        assert_eq!(state.visible_range(), (0.0, 1.0));
+
+        // Zoom 4x around the centre: a quarter of the file visible,
+        // anchored fraction stays centred.
+        state.zoom_by(4.0, 0.5);
+        assert!(approx(state.zoom, 4.0, 1e-6));
+        let (left, right) = state.visible_range();
+        assert!(approx(left, 0.375, 1e-6) && approx(right, 0.625, 1e-6));
+
+        // Scroll clamps at both ends; zoom clamps to 1..=64.
+        state.scroll_by(10.0);
+        assert!(approx(state.visible_range().1, 1.0, 1e-6));
+        state.scroll_by(-10.0);
+        assert_eq!(state.visible_range().0, 0.0);
+        state.zoom_by(1000.0, 0.0);
+        assert_eq!(state.zoom, CHOPPER_MAX_ZOOM);
+        state.zoom_by(0.0001, 0.0);
+        assert_eq!(state.zoom, 1.0);
+        assert_eq!(state.scroll, 0.0);
+
+        // Coordinate mapping round-trips through the view.
+        state.zoom_by(2.0, 0.25); // anchor stays 1/4 across: view 0.125..0.625
+        let rect = egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(500.0, 50.0));
+        assert!(approx(state.frac_to_x(0.125, rect), 100.0, 1e-4));
+        assert!(approx(state.frac_to_x(0.625, rect), 500.0, 1e-4));
+        assert!(approx(state.x_to_frac(300.0, rect), 0.375, 1e-6));
+        assert!(approx(
+            state.x_to_frac(state.frac_to_x(0.3, rect), rect),
+            0.3,
+            1e-6
+        ));
+        // Off-view x clamps to the file ends.
+        assert_eq!(state.x_to_frac(-1000.0, rect), 0.0);
+        assert_eq!(state.x_to_frac(10000.0, rect), 1.0);
+
+        // ensure_visible scrolls the minimum amount.
+        state.ensure_visible(0.9);
+        let (left, right) = state.visible_range();
+        assert!(left <= 0.9 && approx(right, 0.9, 1e-6));
+    }
+
+    #[test]
+    fn chopper_slice_editing_and_chop_events() {
+        let mut state = ChopperState::new(8.0, 16.0);
+        state.set_equal_slices(4);
+        assert_eq!(state.slices, vec![0.25, 0.5, 0.75]);
+        assert_eq!(state.segment_count(), 4);
+        assert_eq!(state.selected_bounds(), Some((0.0, 0.25)));
+
+        // Adding on an endpoint / existing marker is rejected.
+        assert_eq!(state.add_slice(0.0), None);
+        assert_eq!(state.add_slice(0.5), None);
+        assert_eq!(state.add_slice(0.375), Some(1));
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(state.selected_bounds(), Some((0.375, 0.5)));
+
+        // Dragging clamps between neighbours.
+        let moved = state.move_slice(1, 0.9).unwrap();
+        assert!(moved < 0.5 && moved > 0.49);
+        let moved = state.move_slice(1, -1.0).unwrap();
+        assert!(moved > 0.25 && moved < 0.26);
+        state.move_slice(1, 0.375);
+
+        assert!(state.remove_slice(1));
+        assert!(!state.remove_slice(99));
+        assert_eq!(state.slices, vec![0.25, 0.5, 0.75]);
+
+        // Chop events tile a target event with source offsets.
+        let events = state.chop_events_for_event(8.0, 16.0);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].start_beat, 8.0);
+        assert_eq!(events[1].start_beat, 12.0);
+        assert_eq!(events[1].length_beats, 4.0);
+        assert_eq!(events[1].source_offset_beats, 4.0);
+        assert_eq!(events[3].end_frac, 1.0);
+        assert_eq!(events[2].start_secs, 4.0);
+        assert_eq!(events[2].end_secs, 6.0);
+        // Relative version starts at beat 0 with the state's beats.
+        assert_eq!(state.chop_events()[0].start_beat, 0.0);
+        assert_eq!(state.chop_events()[3].start_beat, 12.0);
+    }
+
+    #[test]
+    fn chopper_keyboard_actions() {
+        let mut state = ChopperState::new(8.0, 16.0);
+        state.set_equal_slices(4);
+        let none = egui::Modifiers::NONE;
+
+        // Right selects and auditions the next segment.
+        match state.handle_key(egui::Key::ArrowRight, none) {
+            Some(ChopperAction::Audition {
+                segment,
+                start_secs,
+                end_secs,
+                ..
+            }) => {
+                assert_eq!(segment, 1);
+                assert_eq!((start_secs, end_secs), (2.0, 4.0));
+            }
+            other => panic!("expected audition, got {other:?}"),
+        }
+        // Left at the first segment stays put.
+        state.handle_key(egui::Key::Home, none);
+        state.handle_key(egui::Key::ArrowLeft, none);
+        assert_eq!(state.selected, Some(0));
+        state.handle_key(egui::Key::End, none);
+        assert_eq!(state.selected, Some(3));
+
+        // Enter inserts the selected segment.
+        match state.handle_key(egui::Key::Enter, none) {
+            Some(ChopperAction::InsertSlice { segment, .. }) => assert_eq!(segment, 3),
+            other => panic!("expected insert, got {other:?}"),
+        }
+
+        // Shift+Right nudges the selected segment's start marker.
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.handle_key(egui::Key::ArrowRight, shift),
+            Some(ChopperAction::SlicesChanged)
+        );
+        assert!(approx(state.slices[2], 0.751, 1e-6));
+
+        // Delete removes that marker; selection clamps.
+        assert_eq!(
+            state.handle_key(egui::Key::Delete, none),
+            Some(ChopperAction::SlicesChanged)
+        );
+        assert_eq!(state.slices.len(), 2);
+        assert_eq!(state.selected, Some(2));
+
+        // Up/Down zoom without an action.
+        let zoom = state.zoom;
+        assert_eq!(state.handle_key(egui::Key::ArrowUp, none), None);
+        assert!(state.zoom > zoom);
+        assert_eq!(state.handle_key(egui::Key::ArrowDown, none), None);
+        assert!(approx(state.zoom, zoom, 1e-4));
+    }
+
+    #[test]
+    fn tap_tempo_math() {
+        assert_eq!(tap_tempo(&[]), None);
+        assert_eq!(tap_tempo(&[1.0]), None);
+        // Steady 120 BPM: 0.5 s intervals.
+        let bpm = tap_tempo(&[0.0, 0.5, 1.0, 1.5]).unwrap();
+        assert!((bpm - 120.0).abs() < 1e-9);
+        // Jitter averages out.
+        let bpm = tap_tempo(&[0.0, 0.48, 1.01, 1.49, 2.0]).unwrap();
+        assert!((bpm - 120.0).abs() < 2.0, "got {bpm}");
+        // A missed beat (double interval) is discarded as an outlier.
+        let bpm = tap_tempo(&[0.0, 0.5, 1.0, 2.0, 2.5, 3.0]).unwrap();
+        assert!((bpm - 120.0).abs() < 1e-9, "got {bpm}");
+        // 60 BPM and 180 BPM.
+        assert!((tap_tempo(&[0.0, 1.0, 2.0]).unwrap() - 60.0).abs() < 1e-9);
+        assert!((tap_tempo(&[0.0, 1.0 / 3.0, 2.0 / 3.0]).unwrap() - 180.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn beat_map_measure_tempo_and_grid() {
+        // 122.048 BPM in 4/4 (reference project) -> ~1.9665 s measure.
+        let measure = measure_secs_for_tempo(122.048, 4);
+        assert!((measure - 240.0 / 122.048).abs() < 1e-12);
+        assert!((tempo_for_measure_secs(measure, 4) - 122.048).abs() < 1e-9);
+        assert_eq!(measure_secs_for_tempo(0.0, 4), 0.0);
+        assert_eq!(tempo_for_measure_secs(-1.0, 4), 0.0);
+
+        // Grid: downbeat 0.5, measure 2 s, 4/4, 10 s file.
+        let lines = beat_grid_lines(0.5, 2.0, 4, 10.0);
+        assert_eq!(lines.len(), 20); // 0.5, 1.0, ..., 10.0
+        assert_eq!(
+            lines[0],
+            BeatGridLine {
+                secs: 0.5,
+                measure: 1,
+                beat_in_measure: 0,
+                is_downbeat: true
+            }
+        );
+        assert_eq!(lines[1].secs, 1.0);
+        assert_eq!(lines[1].beat_in_measure, 1);
+        assert!(!lines[1].is_downbeat);
+        assert_eq!(lines[4].measure, 2);
+        assert!(lines[4].is_downbeat);
+        assert_eq!(lines[19].secs, 10.0);
+        assert!(beat_grid_lines(0.0, 0.0, 4, 10.0).is_empty());
+        assert!(beat_grid_lines(0.0, 2.0, 4, 0.0).is_empty());
+    }
+
+    #[test]
+    fn beat_map_wizard_flow_and_finish() {
+        let mut wiz = BeatMapWizard::with_estimate("long.wav", 60.0, 0.5, 120.0, 4);
+        assert_eq!(wiz.step, BeatMapStep::FileSelect);
+        assert!(approx(wiz.measure_secs as f32, 2.0, 1e-6));
+        assert!(!wiz.retreat(), "no page before the first");
+
+        // Walk the pages.
+        assert!(wiz.advance());
+        assert_eq!(wiz.step, BeatMapStep::Downbeat);
+        // Tap along at 100 BPM (0.6 s apart) from file position 0.5:
+        // first tap re-places the downbeat, tempo follows.
+        wiz.tap_at_file_position(0.5);
+        wiz.tap_at_file_position(1.1);
+        let bpm = wiz.tap_at_file_position(1.7).unwrap();
+        assert!((bpm - 100.0).abs() < 1e-9);
+        assert_eq!(wiz.downbeat_secs, 0.5);
+        assert!((wiz.measure_secs - 2.4).abs() < 1e-9);
+        // A long gap restarts the tap sequence.
+        wiz.tap(100.0);
+        assert_eq!(wiz.taps, vec![100.0]);
+
+        assert!(wiz.advance());
+        assert_eq!(wiz.step, BeatMapStep::MeasureLength);
+        // Editing the measure derives the tempo and vice versa.
+        wiz.set_measure_secs(2.0);
+        assert!((wiz.tempo_bpm - 120.0).abs() < 1e-9);
+        wiz.set_beats_per_measure(3);
+        assert!((wiz.measure_secs - 1.5).abs() < 1e-9);
+        wiz.set_beats_per_measure(4);
+
+        assert!(wiz.advance());
+        assert_eq!(wiz.step, BeatMapStep::GridVerify);
+        assert_eq!(wiz.measure_count(), 30); // ceil(59.5 / 2)
+        assert_eq!(wiz.measure_range(1), (0.5, 2.5));
+        assert_eq!(wiz.measure_range(2), (2.5, 4.5));
+        assert_eq!(wiz.grid_lines().len(), 120); // 0.5..60.0 step 0.5
+
+        assert!(wiz.advance());
+        assert_eq!(wiz.step, BeatMapStep::Finish);
+        let result = wiz.finish().expect("valid wizard finishes");
+        assert_eq!(result.file_name, "long.wav");
+        assert!((result.tempo_bpm - 120.0).abs() < 1e-9);
+        assert_eq!(result.downbeat_offset_secs, 0.5);
+        assert_eq!(result.beats_per_measure, 4);
+        // Grid extended back to 0.0, then every 0.5 s to 60.0.
+        assert_eq!(result.beats.len(), 121);
+        assert_eq!(result.beats[0], 0.0);
+        assert_eq!(result.beats[1], 0.5);
+        assert_eq!(*result.beats.last().unwrap(), 60.0);
+        assert!((result.total_beats - 119.0).abs() < 1e-9);
+        assert_eq!(result.measures, 29);
+        assert!(result.change_project_tempo);
+        assert!(!result.preserve_pitch);
+        assert!(result.write_loop_metadata);
+
+        // Option flags pass through.
+        wiz.save_with_file = false;
+        wiz.preserve_pitch = true;
+        let result = wiz.finish().unwrap();
+        assert!(!result.write_loop_metadata);
+        assert!(result.preserve_pitch);
+
+        // Invalid states cannot advance or finish.
+        let mut bad = BeatMapWizard::new("", 0.0);
+        assert!(!bad.can_advance());
+        assert!(!bad.advance());
+        assert!(bad.error.is_some());
+        assert!(bad.finish().is_none());
+        bad.set_file("short.wav", 1.0);
+        bad.set_downbeat(0.5);
+        assert!(bad.advance()); // to Downbeat
+        assert!(bad.advance()); // to MeasureLength (2 s measure, 1 s file)
+        assert!(!bad.advance(), "measure does not fit after downbeat");
+        assert!(bad.finish().is_none());
     }
 }

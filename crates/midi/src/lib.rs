@@ -781,3 +781,202 @@ impl MidiInputListener {
         self.raw_rx.try_iter().flatten().collect()
     }
 }
+
+// ---------------------------------------------------------------------
+// MIDI output: clock / MTC generation and thru encoding
+// ---------------------------------------------------------------------
+
+/// Real-time transport bytes.
+pub const MIDI_CLOCK: u8 = 0xf8;
+pub const MIDI_START: u8 = 0xfa;
+pub const MIDI_CONTINUE: u8 = 0xfb;
+pub const MIDI_STOP: u8 = 0xfc;
+
+/// Encode a parsed input event back to wire bytes (MIDI thru).
+pub fn encode_midi_event(event: &MidiInputEvent) -> Vec<u8> {
+    use MidiInputEvent as E;
+    let ch = event.channel() & 0x0f;
+    match *event {
+        E::NoteOn {
+            pitch, velocity, ..
+        } => vec![0x90 | ch, pitch & 0x7f, velocity & 0x7f],
+        E::NoteOff {
+            pitch, velocity, ..
+        } => vec![0x80 | ch, pitch & 0x7f, velocity & 0x7f],
+        E::ControlChange {
+            controller, value, ..
+        } => vec![0xb0 | ch, controller & 0x7f, value & 0x7f],
+        E::ProgramChange { program, .. } => vec![0xc0 | ch, program & 0x7f],
+        E::PitchBend { value, .. } => {
+            let v = value.min(16_383);
+            vec![0xe0 | ch, (v & 0x7f) as u8, (v >> 7) as u8]
+        }
+        E::ChannelPressure { pressure, .. } => vec![0xd0 | ch, pressure & 0x7f],
+        E::PolyAftertouch {
+            pitch, pressure, ..
+        } => vec![0xa0 | ch, pitch & 0x7f, pressure & 0x7f],
+    }
+}
+
+/// MTC rate code for the hour byte: 24=0, 25=1, 29.97 drop=2, 30=3.
+pub fn mtc_rate_code(fps: f64) -> u8 {
+    if fps < 24.5 {
+        0
+    } else if fps < 27.0 {
+        1
+    } else if fps < 29.99 {
+        2
+    } else {
+        3
+    }
+}
+
+fn mtc_parts(seconds: f64, fps: f64) -> (u8, u8, u8, u8) {
+    let fps = if fps > 0.0 { fps } else { 25.0 };
+    let total_frames = (seconds.max(0.0) * fps).floor() as u64;
+    let frames_per_sec = fps.round().max(1.0) as u64;
+    let ff = (total_frames % frames_per_sec) as u8;
+    let total_secs = total_frames / frames_per_sec;
+    let ss = (total_secs % 60) as u8;
+    let mm = ((total_secs / 60) % 60) as u8;
+    let hh = ((total_secs / 3600) % 24) as u8;
+    (hh, mm, ss, ff)
+}
+
+/// One MTC quarter-frame message (`F1 nn`) for `piece` 0..=7 at the
+/// given time/rate. Pieces cycle low/high nibbles of frames, seconds,
+/// minutes, hours (with the rate code in the top hour piece).
+pub fn mtc_quarter_frame(seconds: f64, fps: f64, piece: u8) -> [u8; 2] {
+    let (hh, mm, ss, ff) = mtc_parts(seconds, fps);
+    let values = [
+        ff & 0x0f,
+        ff >> 4,
+        ss & 0x0f,
+        ss >> 4,
+        mm & 0x0f,
+        mm >> 4,
+        hh & 0x0f,
+        (hh >> 4) | (mtc_rate_code(fps) << 1),
+    ];
+    let piece = piece & 0x07;
+    [0xf1, (piece << 4) | values[piece as usize]]
+}
+
+/// MTC full-frame SysEx (locate/trigger): `F0 7F 7F 01 01 hr mn sc fr F7`
+/// with the rate code packed into the hour byte.
+pub fn mtc_full_frame(seconds: f64, fps: f64) -> [u8; 10] {
+    let (hh, mm, ss, ff) = mtc_parts(seconds, fps);
+    [
+        0xf0,
+        0x7f,
+        0x7f,
+        0x01,
+        0x01,
+        hh | (mtc_rate_code(fps) << 5),
+        mm,
+        ss,
+        ff,
+        0xf7,
+    ]
+}
+
+/// How many 24-ppqn clock ticks are due at `beat` (floor).
+pub fn clock_ticks_due(beat: f64) -> i64 {
+    (beat.max(0.0) * 24.0).floor() as i64
+}
+
+/// A held-open MIDI output connection (midir). Dropping it closes the
+/// port. Used for clock/MTC generation and thru routing to the
+/// user-selected output port.
+pub struct MidiOut {
+    port_name: String,
+    conn: midir::MidiOutputConnection,
+}
+
+impl MidiOut {
+    /// Open the first output port, or the first whose name contains
+    /// `name_contains` (case-insensitive) when given. An exact name
+    /// match wins over a substring match.
+    pub fn open(name_contains: Option<&str>) -> Result<Self, String> {
+        let out = midir::MidiOutput::new("alkali").map_err(|e| e.to_string())?;
+        let ports = out.ports();
+        let named: Vec<(String, &midir::MidiOutputPort)> = ports
+            .iter()
+            .map(|p| (out.port_name(p).unwrap_or_default(), p))
+            .collect();
+        let chosen = match name_contains {
+            None => named.first(),
+            Some(needle) => named.iter().find(|(name, _)| name == needle).or_else(|| {
+                named
+                    .iter()
+                    .find(|(name, _)| name.to_lowercase().contains(&needle.to_lowercase()))
+            }),
+        }
+        .ok_or("no matching MIDI output ports")?;
+        let port_name = chosen.0.clone();
+        let conn = out
+            .connect(chosen.1, "alkali-out")
+            .map_err(|e| e.to_string())?;
+        Ok(Self { port_name, conn })
+    }
+
+    pub fn port_name(&self) -> &str {
+        &self.port_name
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.conn.send(bytes).map_err(|e| e.to_string())
+    }
+
+    pub fn send_clock(&mut self) -> Result<(), String> {
+        self.send(&[MIDI_CLOCK])
+    }
+    pub fn send_start(&mut self) -> Result<(), String> {
+        self.send(&[MIDI_START])
+    }
+    pub fn send_continue(&mut self) -> Result<(), String> {
+        self.send(&[MIDI_CONTINUE])
+    }
+    pub fn send_stop(&mut self) -> Result<(), String> {
+        self.send(&[MIDI_STOP])
+    }
+}
+
+#[cfg(test)]
+mod out_tests {
+    use super::*;
+
+    #[test]
+    fn thru_encoding_round_trips() {
+        for bytes in [
+            vec![0x90, 60, 100],
+            vec![0x81, 60, 40],
+            vec![0xb2, 7, 99],
+            vec![0xc3, 12],
+            vec![0xe0, 0x00, 0x40],
+            vec![0xd1, 55],
+            vec![0xa4, 61, 33],
+        ] {
+            let event = parse_midi_message(&bytes).unwrap();
+            assert_eq!(encode_midi_event(&event), bytes);
+        }
+    }
+
+    #[test]
+    fn mtc_quarter_and_full_frame() {
+        // 1:02:03:04 at 25 fps = 3723.16 s.
+        let secs = 3723.0 + 4.0 / 25.0;
+        assert_eq!(mtc_quarter_frame(secs, 25.0, 0), [0xf1, 0x04]);
+        assert_eq!(mtc_quarter_frame(secs, 25.0, 2), [0xf1, 0x23]);
+        assert_eq!(mtc_quarter_frame(secs, 25.0, 7), [0xf1, 0x72]);
+        assert_eq!(
+            mtc_full_frame(secs, 25.0),
+            [0xf0, 0x7f, 0x7f, 0x01, 0x01, 0x21, 2, 3, 4, 0xf7]
+        );
+        assert_eq!(mtc_rate_code(24.0), 0);
+        assert_eq!(mtc_rate_code(29.97), 2);
+        assert_eq!(mtc_rate_code(30.0), 3);
+        assert_eq!(clock_ticks_due(1.0), 24);
+        assert_eq!(clock_ticks_due(0.5), 12);
+    }
+}

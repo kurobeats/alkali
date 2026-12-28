@@ -1311,10 +1311,22 @@ impl StreamingPlayer {
     /// As [`start_mixer`](Self::start_mixer) with explicit settings.
     pub fn start_mixer_with_settings(
         settings: &AudioSettings,
+        mixer: BlockMixer,
+        start_frame: usize,
+    ) -> Result<Self, String> {
+        Self::start_mixer_with_settings_ring(settings, 8192, mixer, start_frame)
+    }
+
+    /// As [`start_mixer_with_settings`](Self::start_mixer_with_settings)
+    /// with an explicit streaming-ring size in frames (the caller's
+    /// playback-buffering preference).
+    pub fn start_mixer_with_settings_ring(
+        settings: &AudioSettings,
+        ring_frames: usize,
         mut mixer: BlockMixer,
         start_frame: usize,
     ) -> Result<Self, String> {
-        Self::start_with_settings(settings, 8192, move |device_rate| {
+        Self::start_with_settings(settings, ring_frames, move |device_rate| {
             mixer.set_sample_rate(device_rate);
             mixer.reset_fx();
             let mut frame = start_frame;

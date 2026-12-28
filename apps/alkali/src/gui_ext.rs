@@ -6,6 +6,14 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+/// Full-parity windows (plug-in chooser, soft synth, surround panner,
+/// track properties, time-ruler formats, envelope clipboard, synthetic
+/// playback). Declared here so no `gui.rs` change is needed to build or
+/// test it; from `gui.rs` it is `gui_ext::gui_full_c::…`.
+#[path = "gui_full_c.rs"]
+#[allow(dead_code)] // window hooks are wired by the coordinator
+pub(crate) mod gui_full_c;
+
 pub(crate) fn is_explorer_media(path: &str) -> bool {
     let l = path.to_lowercase();
     is_video_path(path)
@@ -56,13 +64,22 @@ struct SettingsFile {
     recent: Vec<String>,
     #[serde(default)]
     device: DeviceSettings,
+    /// Full preferences (gui_dialogs::PrefsState). `None` in settings
+    /// files written before preferences were embedded; load() then
+    /// falls back to the standalone preferences file, then defaults.
+    #[serde(default)]
+    prefs: Option<super::gui_dialogs::PrefsState>,
 }
 
 pub struct ExtState {
     pub recent: Vec<String>,
+    /// Recent-project cap from preferences (0 = list disabled).
+    pub recent_limit: usize,
     pub device: DeviceSettings,
+    /// Persisted preferences; the dialog edits a copy and writes back
+    /// here on Apply (see AlkaliApp::apply_prefs_effects).
+    pub prefs: super::gui_dialogs::PrefsState,
     pub show_beatmapper: bool,
-    pub beat_step: usize,
     pub show_recording: bool,
     pub recovery_prompt: bool,
     recovery_checked: bool,
@@ -73,7 +90,6 @@ pub struct ExtState {
     pub sync_status: String,
     pub sync: SyncChase,
     pub preset_name: String,
-    beat_drag: Option<usize>,
     pub live_synth: std::sync::Arc<std::sync::Mutex<alkali_engine::LiveSynth>>,
     pub live_plugin: std::sync::Arc<std::sync::Mutex<Option<alkali_plugins::LivePluginInstrument>>>,
     /// Identity (path|id|state) of the loaded live plug-in, to reopen on change.
@@ -82,6 +98,9 @@ pub struct ExtState {
     pub audition_track: Option<usize>,
     pub audition: Option<alkali_engine::StreamingPlayer>,
     pub monitor_player: Option<alkali_engine::StreamingPlayer>,
+    /// State for the gui_full_c windows (chooser/synth/surround/track
+    /// properties/ruler format/envelope clipboard). Not persisted.
+    pub full_c: gui_full_c::FullCState,
 }
 
 impl ExtState {
@@ -90,11 +109,23 @@ impl ExtState {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // Preferences: embedded copy wins; otherwise the standalone
+        // preferences file (older installs / hand edits); else defaults.
+        let mut prefs = match file.prefs {
+            Some(prefs) => prefs,
+            None => super::gui_dialogs::PrefsState::load_from_path(
+                &super::gui_dialogs::PrefsState::default_prefs_path(),
+            )
+            .unwrap_or_default(),
+        };
+        prefs.normalize();
+        let recent_limit = prefs.effects().recent_limit.unwrap_or(0);
         Self {
             recent: file.recent,
+            recent_limit,
             device: file.device,
+            prefs,
             show_beatmapper: false,
-            beat_step: 0,
             show_recording: false,
             recovery_prompt: false,
             recovery_checked: false,
@@ -105,7 +136,6 @@ impl ExtState {
             sync_status: String::new(),
             sync: SyncChase::new(),
             preset_name: String::new(),
-            beat_drag: None,
             live_synth: std::sync::Arc::new(std::sync::Mutex::new(alkali_engine::LiveSynth::new(
                 SR,
             ))),
@@ -114,21 +144,30 @@ impl ExtState {
             audition_track: None,
             audition: None,
             monitor_player: None,
+            full_c: gui_full_c::FullCState::default(),
         }
     }
-    fn persist(&self) {
+    pub(crate) fn persist(&self) {
         let file = SettingsFile {
             recent: self.recent.clone(),
             device: self.device.clone(),
+            prefs: Some(self.prefs.clone()),
         };
         if let Ok(s) = serde_json::to_string_pretty(&file) {
-            let _ = std::fs::write(settings_path(), s);
+            let path = settings_path();
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, s);
         }
     }
     pub fn note_recent(&mut self, path: &str) {
+        if self.recent_limit == 0 {
+            return;
+        }
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_string());
-        self.recent.truncate(10);
+        self.recent.truncate(self.recent_limit);
         self.persist();
     }
 }
@@ -592,7 +631,15 @@ impl AlkaliApp {
 
     // ----- Tools menu / windows -----
     pub(crate) fn tools_menu_ext(&mut self, ui: &mut egui::Ui) {
-        ui.toggle_value(&mut self.ext.show_beatmapper, "Beatmapper editor");
+        if ui.button("Beat Map Wizard...").clicked() {
+            let ti = self.current_track;
+            self.open_beat_map_wizard_track(ti);
+            ui.close();
+        }
+        if ui.button("Plug-In Chooser...").clicked() {
+            self.show_plugin_chooser = true;
+            ui.close();
+        }
         ui.toggle_value(&mut self.ext.show_recording, "Recording");
         ui.toggle_value(&mut self.ext.sync_chase, "Chase MIDI clock/MTC input");
         if !self.ext.sync_status.is_empty() {
@@ -635,330 +682,18 @@ impl AlkaliApp {
             });
         }
         if self.ext.show_beatmapper {
-            egui::Window::new("Beatmapper Wizard")
-                .default_size([560.0, 420.0])
-                .show(ctx, |ui| self.beatmapper_ui(ui));
+            // Legacy flag: open the real wizard for the current track.
+            self.ext.show_beatmapper = false;
+            if self.beat_map_wizard.is_none() {
+                let ti = self.current_track;
+                self.open_beat_map_wizard_track(ti);
+            }
         }
         if self.ext.show_recording {
             egui::Window::new("Recording").show(ctx, |ui| self.recording_ui(ui));
         }
     }
 
-    fn beatmapper_ui(&mut self, ui: &mut egui::Ui) {
-        super::gui_dialogs::style_dialog_ui(ui);
-        ui.horizontal(|ui| {
-            for (i, label) in ["Start", "Step 1", "Step 2", "Step 3", "Finished"]
-                .iter()
-                .enumerate()
-            {
-                if ui
-                    .selectable_label(self.ext.beat_step == i, *label)
-                    .clicked()
-                {
-                    self.ext.beat_step = i;
-                }
-            }
-        });
-        ui.separator();
-        match self.ext.beat_step {
-            0 => {
-                ui.label("This file has no tempo information. The wizard will");
-                ui.label("determine its tempo so it plays in sync with the project.");
-                ui.checkbox(
-                    &mut self.explorer_auto_preview,
-                    "Automatically start the wizard for long files",
-                );
-            }
-            1 => {
-                ui.label("Step 1: verify the location of the first downbeat.");
-            }
-            2 => {
-                ui.label("Step 2: verify the length of one measure.");
-            }
-            3 => {
-                ui.label("Step 3: verify each measure against the grid.");
-            }
-            _ => {
-                ui.label("Finished! The file is now beat-mapped.");
-                ui.label("Choose tempo to match track (beat-mapped),");
-                ui.label("preserve pitch when tempo changes, and save");
-                ui.label("beat-mapping information with the file.");
-            }
-        }
-        let Some(track) = self.tracks.get(self.current_track) else {
-            ui.label("No track selected.");
-            return;
-        };
-        ui.label(format!("Track: {} ({})", track.name, track.source));
-        let Some(wav) = load_source(&track.source) else {
-            ui.label("Source is not loadable audio.");
-            return;
-        };
-        let duration = wav.duration_seconds().max(0.01);
-        // Waveform + draggable beat markers.
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width().max(320.0), 110.0),
-            egui::Sense::click_and_drag(),
-        );
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, egui::Color32::from_gray(28));
-        let ch = wav.channels.max(1) as usize;
-        let frames = wav.frames().max(1);
-        let cols = rect.width() as usize;
-        for x in 0..cols {
-            let start = x * frames / cols.max(1);
-            let end = ((x + 1) * frames / cols.max(1)).max(start + 1).min(frames);
-            let mut peak = 0.0f32;
-            for f in start..end {
-                for c in 0..ch {
-                    peak = peak.max(wav.samples[f * ch + c].abs());
-                }
-            }
-            let mid = rect.center().y;
-            let h = peak.clamp(0.0, 1.0) * rect.height() * 0.48;
-            painter.line_segment(
-                [
-                    egui::pos2(rect.left() + x as f32, mid - h),
-                    egui::pos2(rect.left() + x as f32, mid + h),
-                ],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 180, 230)),
-            );
-        }
-        let track = &mut self.tracks[self.current_track];
-        if track.beat_map.is_empty() {
-            if let Some((bpm, _sure, beats)) = beat_map(&wav) {
-                track.detected_bpm = Some(bpm);
-                track.beat_map = beats;
-            }
-        }
-        let x_of = |t: f32| rect.left() + (t as f64 / duration) as f32 * rect.width();
-        let t_of = |x: f32| (((x - rect.left()) / rect.width()) as f64 * duration) as f32;
-        for (i, &t) in track.beat_map.iter().enumerate() {
-            let x = x_of(t);
-            let col = if self.ext.beat_drag == Some(i) {
-                egui::Color32::YELLOW
-            } else {
-                egui::Color32::from_rgb(240, 120, 90)
-            };
-            painter.line_segment(
-                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                egui::Stroke::new(1.5_f32, col),
-            );
-        }
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let t = t_of(pos.x).clamp(0.0, duration as f32);
-            if resp.drag_started() {
-                self.ext.beat_drag = track
-                    .beat_map
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, &bt)| ((bt - t).abs() * 1000.0) as i32)
-                    .filter(|(_, &bt)| (bt - t).abs() < 0.15)
-                    .map(|(i, _)| i);
-            }
-            if resp.dragged() {
-                if let Some(i) = self.ext.beat_drag {
-                    if i < track.beat_map.len() {
-                        track.beat_map[i] = t;
-                    }
-                }
-            }
-            if resp.drag_stopped() {
-                track.beat_map.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                self.ext.beat_drag = None;
-                self.status = "Beat marker moved".into();
-            }
-            if resp.clicked() && self.ext.beat_drag.is_none() {
-                track.beat_map.push(t);
-                track.beat_map.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                self.status = format!("Beat marker added at {t:.3}s");
-            }
-            if resp.secondary_clicked() {
-                if let Some((i, _)) = track
-                    .beat_map
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, &bt)| ((bt - t).abs() * 1000.0) as i32)
-                {
-                    track.beat_map.remove(i);
-                    self.status = "Beat marker deleted".into();
-                }
-            }
-        }
-        ui.label("Drag markers to adjust, click to add, right-click to delete.");
-        ui.horizontal(|ui| {
-            let bpm = track.detected_bpm.unwrap_or(0.0);
-            ui.label(format!(
-                "Detected {bpm:.1} BPM, {} beats",
-                track.beat_map.len()
-            ));
-            if ui.button("Half").clicked() {
-                track.detected_bpm = Some((bpm / 2.0).max(20.0));
-            }
-            if ui.button("Double").clicked() {
-                track.detected_bpm = Some((bpm * 2.0).min(400.0));
-            }
-            if ui.button("Re-detect").clicked() {
-                if let Some((b, _s, beats)) = beat_map(&wav) {
-                    track.detected_bpm = Some(b);
-                    track.beat_map = beats;
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut track.loop_beats)
-                    .range(0.25..=128.0)
-                    .prefix("Loop beats "),
-            );
-            let mut root = track.root_note.map(|n| n as i32).unwrap_or(-1);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut root)
-                        .range(-1..=127)
-                        .prefix("Root note "),
-                )
-                .changed()
-            {
-                track.root_note = if root < 0 { None } else { Some(root as u8) };
-            }
-            if ui.button("Apply as beat-mapped").clicked() {
-                track.kind = "beatmapped".into();
-                self.status = "Track set to beat-mapped with edited markers".into();
-            }
-        });
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.ext.beat_step > 0, egui::Button::new("< Back"))
-                .clicked()
-            {
-                self.ext.beat_step -= 1;
-            }
-            if self.ext.beat_step < 4 {
-                if ui.button("Next >").clicked() {
-                    self.ext.beat_step += 1;
-                }
-            } else if ui.button("Finish").clicked() {
-                self.ext.show_beatmapper = false;
-                if let Some(track) = self.tracks.get_mut(self.current_track) {
-                    track.kind = "beatmapped".into();
-                }
-                self.status = "Beatmapper finished: track is beat-mapped".into();
-            }
-            if ui.button("Cancel").clicked() {
-                self.ext.show_beatmapper = false;
-            }
-        });
-    }
-
-    // ----- Surround XY + keyframes -----
-    pub(crate) fn surround_ui(&mut self, ui: &mut egui::Ui) {
-        let beat = self.cursor_beat;
-        let Some(track) = self.tracks.get_mut(self.current_track) else {
-            ui.label("No track selected.");
-            return;
-        };
-        ui.label(&track.name);
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(220.0, 220.0), egui::Sense::click_and_drag());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, egui::Color32::from_gray(30));
-        painter.line_segment(
-            [rect.center_top(), rect.center_bottom()],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(80)),
-        );
-        painter.line_segment(
-            [rect.left_center(), rect.right_center()],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(80)),
-        );
-        painter.text(
-            rect.center_top() + egui::vec2(0.0, 8.0),
-            egui::Align2::CENTER_TOP,
-            "Front",
-            egui::FontId::default(),
-            egui::Color32::GRAY,
-        );
-        painter.text(
-            rect.center_bottom() - egui::vec2(0.0, 8.0),
-            egui::Align2::CENTER_BOTTOM,
-            "Rear",
-            egui::FontId::default(),
-            egui::Color32::GRAY,
-        );
-        // Keyframe path.
-        let keys: Vec<(f32, f32, f32)> = {
-            let mut beats: Vec<f32> = track
-                .surround_env
-                .iter()
-                .chain(track.surround_y_env.iter())
-                .map(|p| p.0)
-                .collect();
-            beats.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            beats.dedup();
-            beats
-                .iter()
-                .map(|&b| {
-                    (
-                        b,
-                        env_at(&track.surround_env, b, track.surround_x),
-                        env_at(&track.surround_y_env, b, track.surround_y),
-                    )
-                })
-                .collect()
-        };
-        for w in keys.windows(2) {
-            let p = |x: f32, y: f32| {
-                egui::pos2(
-                    rect.left() + (x + 1.0) / 2.0 * rect.width(),
-                    rect.top() + (y + 1.0) / 2.0 * rect.height(),
-                )
-            };
-            painter.line_segment(
-                [p(w[0].1, w[0].2), p(w[1].1, w[1].2)],
-                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(240, 200, 90)),
-            );
-        }
-        let px = env_at(&track.surround_env, beat, track.surround_x);
-        let py = env_at(&track.surround_y_env, beat, track.surround_y);
-        let dot = egui::pos2(
-            rect.left() + (px + 1.0) / 2.0 * rect.width(),
-            rect.top() + (py + 1.0) / 2.0 * rect.height(),
-        );
-        painter.circle_filled(dot, 7.0, egui::Color32::from_rgb(120, 220, 140));
-        if resp.dragged() || resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                track.surround_x =
-                    (((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0).clamp(-1.0, 1.0);
-                track.surround_y =
-                    (((pos.y - rect.top()) / rect.height()) * 2.0 - 1.0).clamp(-1.0, 1.0);
-            }
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .button(format!("Add keyframe at beat {beat:.1}"))
-                .clicked()
-            {
-                set_env_point(&mut track.surround_env, beat, track.surround_x);
-                set_env_point(&mut track.surround_y_env, beat, track.surround_y);
-                set_env_point(&mut track.lfe_env, beat, track.lfe_gain);
-            }
-            if ui.button("Clear keyframes").clicked() {
-                track.surround_env.clear();
-                track.surround_y_env.clear();
-                track.lfe_env.clear();
-            }
-        });
-        ui.add(egui::Slider::new(&mut track.surround_x, -1.0..=1.0).text("Left / right"));
-        ui.add(egui::Slider::new(&mut track.surround_y, -1.0..=1.0).text("Front / rear"));
-        ui.add(egui::Slider::new(&mut track.lfe_gain, 0.0..=1.5).text("LFE send"));
-        ui.label(format!(
-            "{} XY keyframes, {} LFE keyframes (applied in 5.1 render)",
-            track.surround_env.len().max(track.surround_y_env.len()),
-            track.lfe_env.len()
-        ));
-    }
-
-    // ----- Plug-in state / presets -----
     pub(crate) fn plugin_state_ui(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         ui.label("Plug-in state / presets");
@@ -1110,6 +845,23 @@ impl AlkaliApp {
                 .text("Record latency offset (ms)"),
         );
         if ui.button("Save device settings").clicked() {
+            // Keep the embedded preferences in step, or they would
+            // override the device settings at next startup.
+            let none = super::gui_dialogs::NO_DEVICE.to_string();
+            self.ext.prefs.playback_device = if self.ext.device.output_device.is_empty() {
+                none.clone()
+            } else {
+                self.ext.device.output_device.clone()
+            };
+            self.ext.prefs.record_device = if self.ext.device.input_device.is_empty() {
+                none
+            } else {
+                self.ext.device.input_device.clone()
+            };
+            self.ext.prefs.sample_rate = self.ext.device.sample_rate;
+            self.ext.prefs.buffer_frames = self.ext.device.buffer_frames;
+            self.ext.prefs.latency_offset_ms = self.ext.device.latency_ms;
+            self.dialog_state.prefs = self.ext.prefs.clone();
             self.ext.persist();
             self.status = format!(
                 "Device settings saved ({} Hz, {}-frame buffer). Applied on next playback/record where the engine supports it.",
@@ -1179,7 +931,7 @@ impl AlkaliApp {
                 let settings = self.ext.device.to_engine();
                 match alkali_engine::StreamingPlayer::start_with_settings(
                     &settings,
-                    8192,
+                    self.ring_frames(),
                     move |_rate| {
                         let mut drainer = alkali_engine::RingDrainer::new(consumer);
                         move |out: &mut [f32]| drainer.drain_into(out, 2)
@@ -1272,31 +1024,35 @@ impl AlkaliApp {
         let synth = self.ext.live_synth.clone();
         let plugin = self.ext.live_plugin.clone();
         let settings = self.ext.device.to_engine();
-        match alkali_engine::StreamingPlayer::start_with_settings(&settings, 8192, move |rate| {
-            if let Ok(mut s) = synth.lock() {
-                s.set_sample_rate(rate);
-            }
-            let mut scratch: Vec<f32> = Vec::new();
-            move |out: &mut [f32]| {
-                for s in out.iter_mut() {
-                    *s = 0.0;
-                }
+        match alkali_engine::StreamingPlayer::start_with_settings(
+            &settings,
+            self.ring_frames(),
+            move |rate| {
                 if let Ok(mut s) = synth.lock() {
-                    s.process_block(out);
+                    s.set_sample_rate(rate);
                 }
-                if let Ok(mut slot) = plugin.lock() {
-                    if let Some(inst) = slot.as_mut() {
-                        scratch.clear();
-                        scratch.resize(out.len(), 0.0);
-                        if inst.process_block(&mut scratch).is_ok() {
-                            for (o, s) in out.iter_mut().zip(scratch.iter()) {
-                                *o += *s;
+                let mut scratch: Vec<f32> = Vec::new();
+                move |out: &mut [f32]| {
+                    for s in out.iter_mut() {
+                        *s = 0.0;
+                    }
+                    if let Ok(mut s) = synth.lock() {
+                        s.process_block(out);
+                    }
+                    if let Ok(mut slot) = plugin.lock() {
+                        if let Some(inst) = slot.as_mut() {
+                            scratch.clear();
+                            scratch.resize(out.len(), 0.0);
+                            if inst.process_block(&mut scratch).is_ok() {
+                                for (o, s) in out.iter_mut().zip(scratch.iter()) {
+                                    *o += *s;
+                                }
                             }
                         }
                     }
                 }
-            }
-        }) {
+            },
+        ) {
             Ok(p) => self.ext.audition = Some(p),
             Err(e) => self.status = format!("Audition unavailable: {e}"),
         }
@@ -1445,11 +1201,11 @@ impl AlkaliApp {
     }
 }
 
-fn set_env_point(env: &mut Vec<(f32, f32)>, beat: f32, value: f32) {
+fn set_env_point(env: &mut Vec<super::EnvPoint>, beat: f32, value: f32) {
     if let Some(p) = env.iter_mut().find(|p| (p.0 - beat).abs() < 0.01) {
         p.1 = value;
     } else {
-        env.push((beat, value));
+        env.push(super::EnvPoint::new(beat, value));
         env.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     }
 }
@@ -1652,6 +1408,7 @@ mod tests {
     #[test]
     fn recent_list_dedups_and_caps() {
         let mut ext = ExtState::load();
+        ext.recent_limit = 10;
         ext.recent.clear();
         for i in 0..12 {
             ext.note_recent(&format!("p{i}.json"));
