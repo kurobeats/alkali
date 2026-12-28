@@ -17,13 +17,8 @@ pub fn search_paths() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         paths.push(PathBuf::from(home).join(".clap"));
     }
-    if let Ok(extra) = std::env::var("CLAP_PATH") {
-        paths.extend(
-            extra
-                .split(':')
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-        );
+    if let Some(extra) = std::env::var_os("CLAP_PATH") {
+        paths.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
     }
     if std::env::var_os("ALKALI_CLAP_IGNORE_SYSTEM").is_none() {
         paths.push(PathBuf::from("/usr/lib/clap"));

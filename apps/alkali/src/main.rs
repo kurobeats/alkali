@@ -748,7 +748,7 @@ fn main() {
                     }
                 }
                 Err(e) => {
-                    eprintln!("{e}");
+                    eprintln!("failed to load plug-in {path}: {e}");
                     std::process::exit(1);
                 }
             }
