@@ -55,7 +55,7 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
         let mut running: Option<u8> = None;
         let mut active: Vec<(u8, u8, u32, u8)> = Vec::new(); // ch, pitch, start, vel
         while p < track.len() {
-            tick += read_vlq(track, &mut p)?;
+            tick = tick.checked_add(read_vlq(track, &mut p)?)?;
             let mut status = *track.get(p)?;
             if status & 0x80 != 0 {
                 p += 1;

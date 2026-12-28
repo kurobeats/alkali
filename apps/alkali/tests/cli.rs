@@ -123,6 +123,14 @@ fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
 }
 
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
+fn peak_db(samples: &[f32]) -> f32 {
+    20.0 * peak(samples).max(1e-12).log10()
+}
+
 fn assert_finite(samples: &[f32], label: &str) {
     assert!(
         samples.iter().all(|s| s.is_finite()),
@@ -248,12 +256,19 @@ fn demo_renders_expected_durations_and_is_deterministic() {
         "120 BPM duration {}",
         wav_120.duration_seconds()
     );
+    assert_eq!(wav_120.frames(), 705_600, "120 BPM golden frame count");
     assert_finite(&wav_120.samples, "demo 120");
     assert!(
         wav_120.samples.iter().all(|s| s.abs() <= 1.0),
         "120 samples bounded"
     );
-    assert!(rms(&wav_120.samples) > 0.01, "120 output silent");
+    let peak_db_120 = peak_db(&wav_120.samples);
+    assert!(
+        (-1.1..=-0.6).contains(&peak_db_120),
+        "120 peak_db {peak_db_120}"
+    );
+    let rms_120 = rms(&wav_120.samples);
+    assert!((0.17..=0.195).contains(&rms_120), "120 RMS {rms_120}");
 
     let wav_90 = read_wav(&bytes_90).expect("read 90 WAV");
     assert_eq!(wav_90.sample_rate, SR);
@@ -263,12 +278,19 @@ fn demo_renders_expected_durations_and_is_deterministic() {
         "90 BPM duration {}",
         wav_90.duration_seconds()
     );
+    assert_eq!(wav_90.frames(), 940_800, "90 BPM golden frame count");
     assert_finite(&wav_90.samples, "demo 90");
     assert!(
         wav_90.samples.iter().all(|s| s.abs() <= 1.0),
         "90 samples bounded"
     );
-    assert!(rms(&wav_90.samples) > 0.01, "90 output silent");
+    let peak_db_90 = peak_db(&wav_90.samples);
+    assert!(
+        (-1.1..=-0.6).contains(&peak_db_90),
+        "90 peak_db {peak_db_90}"
+    );
+    let rms_90 = rms(&wav_90.samples);
+    assert!((0.165..=0.185).contains(&rms_90), "90 RMS {rms_90}");
 }
 
 #[test]
@@ -546,30 +568,42 @@ fn render_legacy_renders_synthetic_single_track_project() {
     write_wav_file(&media_path, &stereo_wav(SR as usize / 2, 440.0, 0.5));
     let project = dir.join("project.acd");
     fs::write(&project, synthetic_legacy_project(120.0, "loop.wav", 1)).expect("write project");
-    let output = dir.join("rendered.wav");
+    let output_a = dir.join("rendered-a.wav");
+    let output_b = dir.join("rendered-b.wav");
 
-    let out = run_cli(&["render-legacy", path_str(&project), path_str(&output)]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    let s = stdout(&out);
-    assert!(s.contains("Rendered"), "{s}");
-    assert!(s.contains("120 BPM"), "{s}");
-    assert!(s.contains("1 beats"), "{s}");
-    assert!(s.contains("0.5s"), "{s}");
+    for output in [&output_a, &output_b] {
+        let out = run_cli(&["render-legacy", path_str(&project), path_str(output)]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        let s = stdout(&out);
+        assert!(s.contains("Rendered"), "{s}");
+        assert!(s.contains("120 BPM"), "{s}");
+        assert!(s.contains("1 beats"), "{s}");
+        assert!(s.contains("0.5s"), "{s}");
+    }
 
-    let rendered = read_wav(&fs::read(&output).expect("read rendered wav")).expect("valid WAV");
+    let bytes_a = fs::read(&output_a).expect("read rendered a");
+    let bytes_b = fs::read(&output_b).expect("read rendered b");
+    assert_eq!(
+        bytes_a, bytes_b,
+        "synthetic legacy render must be byte-identical across runs"
+    );
+    let rendered = read_wav(&bytes_a).expect("valid WAV");
     assert_eq!(rendered.sample_rate, SR);
     assert_eq!(rendered.channels, 2);
+    assert_eq!(rendered.frames(), 22_050, "synthetic legacy golden frames");
     assert!(
-        (rendered.duration_seconds() - 0.5).abs() < 0.05,
+        (rendered.duration_seconds() - 0.5).abs() < 1e-6,
         "duration {}",
         rendered.duration_seconds()
     );
     assert_finite(&rendered.samples, "rendered");
+    let peak_db = peak_db(&rendered.samples);
     assert!(
-        rms(&rendered.samples) > 0.05,
-        "rendered output silent: {}",
-        rms(&rendered.samples)
+        (-10.0..=-9.0).contains(&peak_db),
+        "synthetic legacy peak_db {peak_db}"
     );
+    let rms = rms(&rendered.samples);
+    assert!((0.22..=0.25).contains(&rms), "synthetic legacy RMS {rms}");
 }
 
 #[test]
@@ -676,4 +710,239 @@ fn render_legacy_missing_or_invalid_project_fails_cleanly() {
         "{}",
         stderr(&out)
     );
+}
+
+fn pseudo_random_bytes(seed: &mut u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*seed >> 33) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn malformed_input_bytes_fail_cleanly_across_cli_commands() {
+    let dir = TempDir::new("robust-bytes");
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut cases: Vec<(String, Vec<u8>)> = vec![
+        ("empty".to_string(), Vec::new()),
+        (
+            "riff-only".to_string(),
+            b"RIFF\x04\x00\x00\x00WAVE".to_vec(),
+        ),
+        (
+            "riff-huge-chunk".to_string(),
+            b"RIFF\xff\xff\xff\xffWAVEfmt \xff\xff\xff\xff\0\0\0\0".to_vec(),
+        ),
+        (
+            "mthd-truncated".to_string(),
+            b"MThd\x00\x00\x00\x06".to_vec(),
+        ),
+        (
+            "ascii-garbage".to_string(),
+            b"this is not an audio file\n".to_vec(),
+        ),
+        (
+            "nul-ff".to_string(),
+            vec![0u8, 0xff, 0x7f, 0x80, 0, 1, 2, 3],
+        ),
+    ];
+    for (i, len) in [1usize, 13, 256, 2048].into_iter().enumerate() {
+        cases.push((format!("random-{i}"), pseudo_random_bytes(&mut seed, len)));
+    }
+
+    for (label, bytes) in &cases {
+        let input = dir.join(&format!("{label}.bin"));
+        fs::write(&input, bytes).expect("write fuzz input");
+
+        for cmd in ["info", "beatmap"] {
+            let out = run_cli(&[cmd, path_str(&input)]);
+            assert!(!out.status.success(), "{label} {cmd} should fail");
+            let err = stderr(&out);
+            assert!(err.contains("could not read WAV"), "{label} {cmd}: {err}");
+            assert!(!err.contains("panicked"), "{label} {cmd}: {err}");
+        }
+
+        let convert_out = dir.join(&format!("{label}-convert.wav"));
+        let out = run_cli(&["convert", path_str(&input), path_str(&convert_out)]);
+        assert!(!out.status.success(), "{label} convert should fail");
+        let err = stderr(&out);
+        assert!(err.contains("could not read WAV"), "{label} convert: {err}");
+        assert!(!err.contains("panicked"), "{label} convert: {err}");
+        assert!(
+            !convert_out.exists(),
+            "{label} failed convert left output behind"
+        );
+
+        let out = run_cli(&["import-legacy", path_str(&input)]);
+        assert!(
+            out.status.success(),
+            "{label} import-legacy: {}",
+            stderr(&out)
+        );
+        assert!(stdout(&out).contains("bytes"), "{label}: {}", stdout(&out));
+        assert!(
+            !stderr(&out).contains("panicked"),
+            "{label}: {}",
+            stderr(&out)
+        );
+
+        let render_out = dir.join(&format!("{label}-render.wav"));
+        let out = run_cli(&["render-legacy", path_str(&input), path_str(&render_out)]);
+        assert!(!out.status.success(), "{label} render-legacy should fail");
+        let err = stderr(&out);
+        assert!(
+            err.contains("could not parse legacy project"),
+            "{label} render-legacy: {err}"
+        );
+        assert!(!err.contains("panicked"), "{label} render-legacy: {err}");
+        assert!(
+            !render_out.exists(),
+            "{label} failed render-legacy left output behind"
+        );
+    }
+
+    let missing = dir.join("missing.bin");
+    let out = run_cli(&["import-legacy", path_str(&missing)]);
+    assert!(!out.status.success(), "missing import-legacy should fail");
+    assert!(stderr(&out).contains("could not read"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
+}
+
+#[test]
+fn truncated_and_mutated_wav_fixtures_fail_cleanly() {
+    let dir = TempDir::new("robust-wav");
+    let base_path = dir.join("base.wav");
+    write_wav_file(&base_path, &stereo_wav(SR as usize / 10, 440.0, 0.5));
+    let base = fs::read(&base_path).expect("read base wav");
+    assert!(base.len() > 44);
+
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for cut in [0usize, 4, 12, 24, base.len() / 2, base.len() - 1] {
+        cases.push((format!("trunc-{cut}"), base[..cut].to_vec()));
+    }
+    let mut bad_magic = base.clone();
+    bad_magic[0] = b'X';
+    cases.push(("bad-magic".to_string(), bad_magic));
+    let mut zero_channels = base.clone();
+    zero_channels[22..24].copy_from_slice(&0u16.to_le_bytes());
+    cases.push(("zero-channels".to_string(), zero_channels));
+    let mut bad_format = base.clone();
+    bad_format[20..22].copy_from_slice(&2u16.to_le_bytes());
+    cases.push(("bad-format".to_string(), bad_format));
+    let mut bad_bits = base.clone();
+    bad_bits[34..36].copy_from_slice(&7u16.to_le_bytes());
+    cases.push(("bad-bits".to_string(), bad_bits));
+
+    for (label, bytes) in &cases {
+        let input = dir.join(&format!("{label}.wav"));
+        fs::write(&input, bytes).expect("write mutated wav");
+        for cmd in ["info", "beatmap"] {
+            let out = run_cli(&[cmd, path_str(&input)]);
+            assert!(!out.status.success(), "{label} {cmd} should fail");
+            let err = stderr(&out);
+            assert!(err.contains("could not read WAV"), "{label} {cmd}: {err}");
+            assert!(!err.contains("panicked"), "{label} {cmd}: {err}");
+        }
+        let convert_out = dir.join(&format!("{label}-out.wav"));
+        let out = run_cli(&["convert", path_str(&input), path_str(&convert_out)]);
+        assert!(!out.status.success(), "{label} convert should fail");
+        let err = stderr(&out);
+        assert!(err.contains("could not read WAV"), "{label} convert: {err}");
+        assert!(!err.contains("panicked"), "{label} convert: {err}");
+        assert!(
+            !convert_out.exists(),
+            "{label} failed convert left output behind"
+        );
+    }
+
+    // Mutating only PCM payload keeps the WAV valid and must still convert.
+    let mut mutated = base.clone();
+    mutated[100] ^= 0x01;
+    let input = dir.join("mutated-data.wav");
+    fs::write(&input, &mutated).expect("write payload-mutated wav");
+    let out = run_cli(&["info", path_str(&input)]);
+    assert!(
+        out.status.success(),
+        "mutated payload info: {}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("44100 Hz, 2 ch"), "{}", stdout(&out));
+    let out = run_cli(&["beatmap", path_str(&input)]);
+    let err = stderr(&out);
+    assert!(!err.contains("panicked"), "mutated payload beatmap: {err}");
+    if !out.status.success() {
+        assert!(err.contains("beat mapping found no tempo"), "{err}");
+    }
+    let convert_out = dir.join("mutated-data-out.wav");
+    let out = run_cli(&["convert", path_str(&input), path_str(&convert_out)]);
+    assert!(
+        out.status.success(),
+        "mutated payload convert: {}",
+        stderr(&out)
+    );
+    let converted =
+        read_wav(&fs::read(&convert_out).expect("read converted")).expect("converted WAV is valid");
+    assert_eq!((converted.sample_rate, converted.channels), (SR, 2));
+    assert_finite(&converted.samples, "converted mutated payload");
+}
+
+#[test]
+fn truncated_and_mutated_midi_fixtures_render_without_crashing() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hybrid/Hybrid Drums.mid");
+    let base = fs::read(&fixture).expect("read MIDI fixture");
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for cut in [0usize, 4, 8, 14, base.len() / 2, base.len() - 1] {
+        cases.push((format!("trunc-{cut}"), base[..cut].to_vec()));
+    }
+    for pos in [0usize, 10, 20, base.len() / 2, base.len() - 1] {
+        let mut midi = base.clone();
+        midi[pos] ^= 0x80;
+        cases.push((format!("flip-{pos}"), midi));
+    }
+
+    for (label, midi) in cases {
+        let dir = TempDir::new(&format!("robust-midi-{label}"));
+        fs::write(dir.join("Hybrid Drums.mid"), &midi).expect("write mutated midi");
+        let project = dir.join("project.acd");
+        fs::write(
+            &project,
+            synthetic_legacy_project(120.0, "Hybrid Drums.mid", 1),
+        )
+        .expect("write project");
+        let output = dir.join("out.wav");
+        let out = run_cli(&["render-legacy", path_str(&project), path_str(&output)]);
+        let err = stderr(&out);
+        assert!(!err.contains("panicked"), "{label}: {err}");
+        assert!(out.status.success(), "{label} failed: {err}");
+        let bytes = fs::read(&output).unwrap_or_else(|_| panic!("{label} left no output"));
+        let wav = read_wav(&bytes).unwrap_or_else(|e| panic!("{label} invalid WAV: {e}"));
+        assert_eq!((wav.sample_rate, wav.channels), (SR, 2), "{label}");
+        assert_eq!(wav.frames(), 22_050, "{label} frame count");
+        assert_finite(&wav.samples, &label);
+    }
+}
+
+#[test]
+fn truncated_legacy_project_fails_cleanly_without_output() {
+    let base = synthetic_legacy_project(120.0, "loop.wav", 1);
+    for cut in [0usize, 4, 16, 39, base.len() / 2, base.len() - 1] {
+        let dir = TempDir::new(&format!("robust-acd-{cut}"));
+        let project = dir.join("project.acd");
+        fs::write(&project, &base[..cut]).expect("write truncated project");
+        let output = dir.join("out.wav");
+        let out = run_cli(&["render-legacy", path_str(&project), path_str(&output)]);
+        assert!(!out.status.success(), "cut {cut} should fail");
+        let err = stderr(&out);
+        assert!(
+            err.contains("could not parse legacy project"),
+            "cut {cut}: {err}"
+        );
+        assert!(!err.contains("panicked"), "cut {cut}: {err}");
+        assert!(!output.exists(), "cut {cut} left render output behind");
+    }
 }

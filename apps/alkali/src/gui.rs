@@ -960,6 +960,136 @@ fn describe(wav: &Wav) -> String {
     }
 }
 
+/// Peak-normalisation gain to hit -0.3 dBFS.
+fn peak_normalise_gain(peak_dbfs: f32) -> f32 {
+    10f32.powf((-0.3 - peak_dbfs) / 20.0)
+}
+
+/// Apply peak normalisation in place; returns (original peak dBFS, gain).
+fn normalise_peak(samples: &mut [f32]) -> (f32, f32) {
+    let peak = alkali_audiofile::peak_dbfs(samples);
+    let gain = peak_normalise_gain(peak);
+    for s in samples {
+        *s *= gain;
+    }
+    (peak, gain)
+}
+
+/// LUFS-normalisation gain to hit -14 LUFS, capped at +12 dB.
+fn lufs_normalise_gain(lufs: f32) -> f32 {
+    10f32.powf((-14.0 - lufs) / 20.0).min(4.0)
+}
+
+/// Apply -14 LUFS normalisation with [-0.99, 0.99] clamping in place;
+/// returns (original LUFS, gain).
+fn normalise_lufs(samples: &mut [f32]) -> (f32, f32) {
+    let lufs = alkali_audiofile::loudness_lufs_approx(samples);
+    let gain = lufs_normalise_gain(lufs);
+    for s in samples {
+        *s = (*s * gain).clamp(-0.99, 0.99);
+    }
+    (lufs, gain)
+}
+
+fn safe_stem_filename(index: usize, name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("{index:02}-{safe}.wav")
+}
+
+fn frozen_track_filename(index: usize) -> String {
+    format!("alkali-frozen-{index}.wav")
+}
+
+fn freeze_track(track: &mut Track, path: String) {
+    track.source = path;
+    track.kind = "oneshot".into();
+    track.events = vec![(0.0, TOTAL_BEATS)];
+}
+
+fn tracks_to_musicxml(tracks: &[Track], bpm: f64) -> String {
+    let score_tracks: Vec<alkali_midi::ScoreTrack> = tracks
+        .iter()
+        .map(|tr| {
+            (
+                tr.name.clone(),
+                tr.step_notes.iter().map(|(b, p)| (*b, 0.5, *p)).collect(),
+            )
+        })
+        .collect();
+    alkali_midi::notes_to_musicxml(&score_tracks, bpm)
+}
+
+fn audio_to_step_notes(samples: &[f32], sample_rate: u32, bpm: f64) -> Vec<(f32, u8)> {
+    alkali_midi::audio_to_notes(samples, sample_rate, bpm)
+        .into_iter()
+        .map(|(beat, _len, pitch)| (beat, pitch))
+        .collect()
+}
+
+fn publish_html(bpm: f64, key_shift: f64) -> String {
+    format!("<!doctype html><title>Alkali render</title><h1>Alkali render</h1><p>{:.0} BPM, key {:+.0}</p><audio controls src=\"alkali-publish.wav\"></audio>", bpm, key_shift)
+}
+
+fn pack_project_zip(
+    path: &std::path::Path,
+    snapshot: &str,
+    tracks: &[Track],
+) -> Result<usize, String> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file("project.json", opts)
+        .map_err(|e| e.to_string())?;
+    zip.write_all(snapshot.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut count = 1;
+    for track in tracks {
+        if std::path::Path::new(&track.source).exists() {
+            let name = std::path::Path::new(&track.source)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            zip.start_file(format!("media/{name}"), opts)
+                .map_err(|e| e.to_string())?;
+            let bytes = std::fs::read(&track.source).map_err(|e| e.to_string())?;
+            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+fn find_cd_tool(check: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ["wodim", "cdrecord", "cdrdao", "xorriso"]
+        .into_iter()
+        .find(|tool| check(tool))
+}
+
+fn beats_duration_seconds(beats: f64, bpm: f64) -> f32 {
+    (beats * 60.0 / bpm) as f32
+}
+
+fn select_loop_region(selection: &mut Option<(f32, f32)>, loop_region: (f32, f32)) -> String {
+    *selection = Some(loop_region);
+    format!(
+        "Time selection {:.0}-{:.0} beats",
+        loop_region.0, loop_region.1
+    )
+}
+
+fn midi_sync_status(kind: &str, result: Result<String, String>) -> String {
+    match result {
+        Ok(name) => format!("Sending {kind} to {name}"),
+        Err(e) => format!("{kind}: {e}"),
+    }
+}
+
 impl eframe::App for AlkaliApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
@@ -1286,10 +1416,9 @@ impl eframe::App for AlkaliApp {
                     let (_mix, stems) = self.render_mix_stems();
                     let _ = std::fs::create_dir_all("alkali-stems");
                     for (i, (_x, _y, stem)) in stems.iter().enumerate() {
-                        let name = self.tracks.get(i).map(|tr| tr.name.clone()).unwrap_or_default();
-                        let safe: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+                        let name = self.tracks.get(i).map(|tr| tr.name.as_str()).unwrap_or("");
                         let wav = Wav { sample_rate: SR, channels: 2, samples: stem.clone(), loop_meta: None };
-                        let _ = std::fs::write(format!("alkali-stems/{i:02}-{safe}.wav"), write_wav(&wav));
+                        let _ = std::fs::write(format!("alkali-stems/{}", safe_stem_filename(i, name)), write_wav(&wav));
                     }
                     self.status = format!("Wrote {} stems to alkali-stems/", stems.len());
                 }
@@ -1299,38 +1428,31 @@ impl eframe::App for AlkaliApp {
                     self.status = format!("Wrote alkali-render.mid ({} bytes)", bytes.len());
                 }
                 if ui.button("MusicXML").clicked() {
-                    let tracks: Vec<alkali_midi::ScoreTrack> = self.tracks.iter()
-                        .map(|tr| (tr.name.clone(),
-                            tr.step_notes.iter().map(|(b, p)| (*b, 0.5, *p)).collect()))
-                        .collect();
-                    let xml = alkali_midi::notes_to_musicxml(&tracks, self.bpm);
+                    let xml = tracks_to_musicxml(&self.tracks, self.bpm);
                     let _ = std::fs::write("alkali-score.musicxml", xml);
                     self.status = "Wrote alkali-score.musicxml".into();
                 }
                 if ui.button("Audio to MIDI").clicked() {
                     let mix = self.render_mix();
-                    let notes = alkali_midi::audio_to_notes(&mix, SR, self.bpm);
+                    let notes = audio_to_step_notes(&mix, SR, self.bpm);
+                    let count = notes.len();
                     self.push_undo();
                     if let Some(track) = self.tracks.get_mut(self.current_track) {
-                        track.step_notes = notes.iter().map(|(b, _l, p)| (*b, *p)).collect();
+                        track.step_notes = notes;
                         track.kind = "midi".into();
                     }
-                    self.status = format!("Detected {} notes into current track", notes.len());
+                    self.status = format!("Detected {count} notes into current track");
                 }
                 if ui.button("Normalise peak").clicked() {
                     let mut mix = self.render_mix();
-                    let peak = alkali_audiofile::peak_dbfs(&mix);
-                    let gain = 10f32.powf((-0.3 - peak) / 20.0);
-                    for s in &mut mix { *s *= gain; }
+                    let (peak, _gain) = normalise_peak(&mut mix);
                     let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
                     let _ = std::fs::write("alkali-render-normalised.wav", write_wav(&wav));
                     self.status = format!("Normalised to -0.3 dBFS (was {peak:.1})");
                 }
                 if ui.button("Normalise -14 LUFS").clicked() {
                     let mut mix = self.render_mix();
-                    let lufs = alkali_audiofile::loudness_lufs_approx(&mix);
-                    let gain = 10f32.powf((-14.0 - lufs) / 20.0).min(4.0);
-                    for s in &mut mix { *s = (*s * gain).clamp(-0.99, 0.99); }
+                    let (lufs, _gain) = normalise_lufs(&mut mix);
                     let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
                     let _ = std::fs::write("alkali-render-lufs.wav", write_wav(&wav));
                     self.status = format!("Normalised toward -14 LUFS (was ~{lufs:.1})");
@@ -1339,43 +1461,22 @@ impl eframe::App for AlkaliApp {
                     let (_mix, stems) = self.render_mix_stems();
                     if let Some((_x, _y, stem)) = stems.get(self.current_track) {
                         let wav = Wav { sample_rate: SR, channels: 2, samples: stem.clone(), loop_meta: None };
-                        let path = format!("alkali-frozen-{}.wav", self.current_track);
+                        let path = frozen_track_filename(self.current_track);
                         let _ = std::fs::write(&path, write_wav(&wav));
                         self.push_undo();
-                        let track = &mut self.tracks[self.current_track];
-                        track.source = path.clone();
-                        track.kind = "oneshot".into();
-                        track.events = vec![(0.0, TOTAL_BEATS)];
+                        freeze_track(&mut self.tracks[self.current_track], path.clone());
                         self.status = format!("Frozen to {path}");
                     }
                 }
                 if ui.button("Select loop region").clicked() {
-                    self.time_selection = Some(self.loop_region);
-                    self.status = format!("Time selection {:.0}-{:.0} beats", self.loop_region.0, self.loop_region.1);
+                    self.status = select_loop_region(&mut self.time_selection, self.loop_region);
                 }
                 if ui.button("Pack project zip").clicked() {
-                    use std::io::Write;
-                    let result = (|| -> Result<usize, String> {
-                        let file = std::fs::File::create("alkali-project.zip").map_err(|e| e.to_string())?;
-                        let mut zip = zip::ZipWriter::new(file);
-                        let opts = zip::write::SimpleFileOptions::default()
-                            .compression_method(zip::CompressionMethod::Deflated);
-                        zip.start_file("project.json", opts).map_err(|e| e.to_string())?;
-                        zip.write_all(self.snapshot().as_bytes()).map_err(|e| e.to_string())?;
-                        let mut count = 1;
-                        for track in &self.tracks {
-                            if std::path::Path::new(&track.source).exists() {
-                                let name = std::path::Path::new(&track.source).file_name()
-                                    .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                zip.start_file(format!("media/{name}"), opts).map_err(|e| e.to_string())?;
-                                let bytes = std::fs::read(&track.source).map_err(|e| e.to_string())?;
-                                zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                                count += 1;
-                            }
-                        }
-                        zip.finish().map_err(|e| e.to_string())?;
-                        Ok(count)
-                    })();
+                    let result = pack_project_zip(
+                        std::path::Path::new("alkali-project.zip"),
+                        &self.snapshot(),
+                        &self.tracks,
+                    );
                     self.status = match result {
                         Ok(n) => format!("Packed alkali-project.zip ({n} files)"),
                         Err(e) => format!("Pack failed: {e}"),
@@ -1385,21 +1486,22 @@ impl eframe::App for AlkaliApp {
                     let mix = self.render_mix();
                     let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
                     let _ = std::fs::write("alkali-publish.wav", write_wav(&wav));
-                    let html = format!("<!doctype html><title>Alkali render</title><h1>Alkali render</h1><p>{:.0} BPM, key {:+.0}</p><audio controls src=\"alkali-publish.wav\"></audio>", self.bpm, self.key_shift);
+                    let html = publish_html(self.bpm, self.key_shift);
                     let _ = std::fs::write("alkali-publish.html", html);
                     self.status = "Wrote alkali-publish.html + .wav".into();
                 }
                 if ui.button("Burn CD").clicked() {
-                    let found = ["wodim", "cdrecord", "cdrdao", "xorriso"].iter()
-                        .find(|tool| std::process::Command::new("which").arg(tool).output()
-                            .map(|o| o.status.success()).unwrap_or(false));
+                    let found = find_cd_tool(|tool| {
+                        std::process::Command::new("which").arg(tool).output()
+                            .map(|o| o.status.success()).unwrap_or(false)
+                    });
                     self.status = match found {
                         Some(tool) => format!("CD tool found: {tool}. Render disc image first, then: {tool} -v dev=/dev/sr0 alkali-disc.bin"),
                         None => "No CD burning tool found (install wodim/cdrdao/xorriso)".into(),
                     };
                 }
                 if ui.button("Record 8 beats").clicked() {
-                    let seconds = (8.0 * 60.0 / self.bpm) as f32;
+                    let seconds = beats_duration_seconds(8.0, self.bpm);
                     match alkali_engine::record(seconds, SR) {
                         Ok(samples) => {
                             let wav = Wav { sample_rate: SR, channels: 2, samples, loop_meta: None };
@@ -1410,16 +1512,10 @@ impl eframe::App for AlkaliApp {
                     }
                 }
                 if ui.button("MIDI clock").clicked() {
-                    match alkali_midi::send_clock(self.bpm, 64) {
-                        Ok(name) => self.status = format!("Sending MIDI clock to {name}"),
-                        Err(e) => self.status = format!("MIDI clock: {e}"),
-                    }
+                    self.status = midi_sync_status("MIDI clock", alkali_midi::send_clock(self.bpm, 64));
                 }
                 if ui.button("MTC out").clicked() {
-                    match alkali_midi::send_mtc(64) {
-                        Ok(name) => self.status = format!("Sending MTC to {name}"),
-                        Err(e) => self.status = format!("MTC: {e}"),
-                    }
+                    self.status = midi_sync_status("MTC", alkali_midi::send_mtc(64));
                 }
                 if ui.button("Save").clicked() {
                     self.save();
@@ -2422,6 +2518,7 @@ mod tests {
     use super::*;
     use alkali_audiofile::LoopChunk;
     use alkali_core::{LoopMeta, TrackType};
+    use std::io::Read;
 
     fn test_track(source: &str) -> Track {
         serde_json::from_value(serde_json::json!({
@@ -2435,14 +2532,18 @@ mod tests {
         .unwrap()
     }
 
-    fn temp_wav_path(name: &str) -> std::path::PathBuf {
+    fn temp_path(name: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "alkali-gui-test-{}-{}-{name}.wav",
+            "alkali-gui-test-{}-{}-{name}",
             std::process::id(),
             n
         ))
+    }
+
+    fn temp_wav_path(name: &str) -> std::path::PathBuf {
+        temp_path(&format!("{name}.wav"))
     }
 
     fn assert_close(got: f32, want: f32) {
@@ -2789,5 +2890,217 @@ mod tests {
         assert_eq!(snap_grid(-10.0, 0.5), 0.0);
         assert_eq!(snap_grid(1000.0, 2.0), TOTAL_BEATS);
         assert!(snap_grid(1.0, 0.0).is_finite());
+    }
+    #[test]
+    fn normalise_peak_hits_target_and_attenuates_loud_signal() {
+        let mut quiet = vec![0.25f32; 16];
+        let (was, gain) = normalise_peak(&mut quiet);
+        assert!((was - alkali_audiofile::peak_dbfs(&[0.25f32; 16])).abs() < 1e-4);
+        assert!(gain > 1.0);
+        assert!((alkali_audiofile::peak_dbfs(&quiet) - (-0.3)).abs() < 0.01);
+        assert!(quiet.iter().all(|s| s.is_finite() && s.abs() < 1.0));
+
+        let mut loud = vec![1.0f32, -1.0];
+        let (_was, gain) = normalise_peak(&mut loud);
+        assert!(gain < 1.0);
+        assert!((alkali_audiofile::peak_dbfs(&loud) - (-0.3)).abs() < 0.01);
+    }
+
+    #[test]
+    fn normalise_lufs_hits_target_caps_gain_and_clamps_samples() {
+        let mut steady = vec![0.1f32; 1024];
+        let (was, gain) = normalise_lufs(&mut steady);
+        assert!((was - alkali_audiofile::loudness_lufs_approx(&[0.1f32; 1024])).abs() < 1e-4);
+        assert!(gain > 1.0);
+        assert!(gain < 4.0);
+        assert!((alkali_audiofile::loudness_lufs_approx(&steady) - (-14.0)).abs() < 0.01);
+        assert!(steady.iter().all(|s| s.abs() <= 0.99));
+
+        let mut quiet = vec![0.0f32; 1024];
+        quiet[0] = 0.5;
+        quiet[1] = -0.5;
+        let (_was, capped) = normalise_lufs(&mut quiet);
+        assert_close(capped, 4.0);
+        assert_close(quiet[0], 0.99);
+        assert_close(quiet[1], -0.99);
+        assert!(quiet.iter().all(|s| s.abs() <= 0.99));
+    }
+
+    #[test]
+    fn safe_stem_filename_sanitises_unsafe_characters() {
+        assert_eq!(safe_stem_filename(0, "Chords (Am)"), "00-Chords--Am-.wav");
+        assert_eq!(safe_stem_filename(3, "Lead/Vox:*?"), "03-Lead-Vox---.wav");
+        assert_eq!(safe_stem_filename(12, "Bass"), "12-Bass.wav");
+        assert_eq!(safe_stem_filename(0, ""), "00-.wav");
+        for name in ["Chords (Am)", "Lead/Vox:*?", "..\\..\\evil"] {
+            let out = safe_stem_filename(7, name);
+            assert!(out.ends_with(".wav"));
+            assert!(!out.contains('/') && !out.contains('\\') && !out.contains(".."));
+            assert!(out
+                .trim_end_matches(".wav")
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-'));
+        }
+    }
+
+    #[test]
+    fn frozen_track_naming_and_state_update() {
+        assert_eq!(frozen_track_filename(0), "alkali-frozen-0.wav");
+        assert_eq!(frozen_track_filename(12), "alkali-frozen-12.wav");
+
+        let mut track = test_track("chords");
+        track.events = vec![(0.0, 8.0)];
+        freeze_track(&mut track, frozen_track_filename(2));
+        assert_eq!(track.source, "alkali-frozen-2.wav");
+        assert_eq!(track.kind, "oneshot");
+        assert_eq!(track.events, vec![(0.0, TOTAL_BEATS)]);
+    }
+
+    #[test]
+    fn tracks_to_musicxml_writes_parts_tempo_and_notes() {
+        let mut lead = test_track("chords");
+        lead.name = "Lead & Synth".into();
+        lead.step_notes = vec![(0.0, 60), (1.0, 67)];
+        let xml = tracks_to_musicxml(&[lead], 120.0);
+        assert!(xml.contains("<score-partwise version=\"3.1\">"));
+        assert!(xml.contains("<part-name>Lead &amp; Synth</part-name>"));
+        assert!(xml.contains("<sound tempo=\"120\"/>"));
+        assert!(xml.contains("<step>C</step>"));
+        assert!(xml.contains("<step>G</step>"));
+        assert!(xml.contains("<octave>4</octave>"));
+    }
+
+    #[test]
+    fn audio_to_step_notes_detects_a440_and_ignores_silence() {
+        let sr = 44_100u32;
+        let samples: Vec<f32> = (0..sr as usize / 2)
+            .flat_map(|i| {
+                let s = (i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        let notes = audio_to_step_notes(&samples, sr, 120.0);
+        assert!(!notes.is_empty());
+        assert!(notes.iter().any(|(_, pitch)| *pitch == 69), "{notes:?}");
+        assert!(notes
+            .iter()
+            .all(|(beat, pitch)| beat.is_finite() && *beat >= 0.0 && *pitch <= 127));
+        assert!(audio_to_step_notes(&[], sr, 120.0).is_empty());
+        assert!(audio_to_step_notes(&vec![0.0f32; 4096], sr, 120.0).is_empty());
+    }
+
+    #[test]
+    fn publish_html_contains_bpm_key_and_audio_filename() {
+        let html = publish_html(128.0, -3.0);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("128 BPM"));
+        assert!(html.contains("key -3"));
+        assert!(html.contains("<audio controls src=\"alkali-publish.wav\"></audio>"));
+        let sharp = publish_html(120.4, 2.0);
+        assert!(sharp.contains("120 BPM"));
+        assert!(sharp.contains("key +2"));
+    }
+
+    #[test]
+    fn pack_project_zip_writes_project_json_and_referenced_media() {
+        let dir = temp_path("zip-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let drums = dir.join("drums.wav");
+        let vox = dir.join("vox.wav");
+        std::fs::write(&drums, b"drums-bytes").unwrap();
+        std::fs::write(&vox, b"vox-bytes").unwrap();
+        let zip_path = temp_path("project.zip");
+        let snapshot = r#"{"bpm":120.0,"key_shift":0.0,"tracks":[]}"#;
+        let missing = dir.join("missing.wav");
+        let tracks = vec![
+            test_track(drums.to_str().unwrap()),
+            test_track("chords"),
+            test_track(vox.to_str().unwrap()),
+            test_track(missing.to_str().unwrap()),
+        ];
+
+        let count = pack_project_zip(&zip_path, snapshot, &tracks).expect("pack zip");
+        assert_eq!(count, 3);
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        names.sort();
+        assert_eq!(names, ["media/drums.wav", "media/vox.wav", "project.json"]);
+
+        let mut project = String::new();
+        archive
+            .by_name("project.json")
+            .unwrap()
+            .read_to_string(&mut project)
+            .unwrap();
+        assert_eq!(project, snapshot);
+
+        let mut media = Vec::new();
+        archive
+            .by_name("media/drums.wav")
+            .unwrap()
+            .read_to_end(&mut media)
+            .unwrap();
+        assert_eq!(media, b"drums-bytes");
+        drop(archive);
+
+        let _ = std::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_cd_tool_checks_in_priority_order_without_host_tools() {
+        assert_eq!(find_cd_tool(|_| false), None);
+        assert_eq!(find_cd_tool(|_| true), Some("wodim"));
+        assert_eq!(
+            find_cd_tool(|tool| tool == "cdrecord" || tool == "xorriso"),
+            Some("cdrecord")
+        );
+        assert_eq!(
+            find_cd_tool(|tool| tool == "cdrdao" || tool == "xorriso"),
+            Some("cdrdao")
+        );
+        assert_eq!(find_cd_tool(|tool| tool == "xorriso"), Some("xorriso"));
+    }
+
+    #[test]
+    fn beats_duration_seconds_matches_tempo() {
+        assert_close(beats_duration_seconds(8.0, 120.0), 4.0);
+        assert_close(beats_duration_seconds(8.0, 60.0), 8.0);
+        assert_close(beats_duration_seconds(8.0, 240.0), 2.0);
+        assert_close(beats_duration_seconds(4.0, 120.0), 2.0);
+    }
+
+    #[test]
+    fn select_loop_region_sets_selection_and_formats_status() {
+        let mut selection = None;
+        let status = select_loop_region(&mut selection, (0.0, 32.0));
+        assert_eq!(selection, Some((0.0, 32.0)));
+        assert_eq!(status, "Time selection 0-32 beats");
+
+        let status = select_loop_region(&mut selection, (1.4, 8.6));
+        assert_eq!(selection, Some((1.4, 8.6)));
+        assert_eq!(status, "Time selection 1-9 beats");
+    }
+
+    #[test]
+    fn midi_sync_status_formats_success_and_errors() {
+        assert_eq!(
+            midi_sync_status("MIDI clock", Ok("Port A".into())),
+            "Sending MIDI clock to Port A"
+        );
+        assert_eq!(
+            midi_sync_status("MIDI clock", Err("no port".into())),
+            "MIDI clock: no port"
+        );
+        assert_eq!(
+            midi_sync_status("MTC", Ok("Port B".into())),
+            "Sending MTC to Port B"
+        );
+        assert_eq!(
+            midi_sync_status("MTC", Err("no port".into())),
+            "MTC: no port"
+        );
     }
 }

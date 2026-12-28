@@ -101,6 +101,26 @@ is organised as small crates — `core`, `audiofile`, `stretch`, `engine`,
 `midi`, `plugins`, `project` — under `crates/`, with the desktop app in
 `apps/alkali`.
 
+## Testing
+
+Run the local quality gates (format check, clippy with warnings denied, and
+workspace tests):
+
+```
+./scripts/verify.sh
+```
+
+Or run them individually:
+
+```
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+See [docs/testing.md](docs/testing.md) for the test layout, coverage commands,
+fixtures, parser tests, CI matrix, and the manual acceptance checklist.
+
 ## Licence
 
 GPL-3.0. See [LICENSE](LICENSE).

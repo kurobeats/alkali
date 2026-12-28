@@ -115,6 +115,84 @@ fn call_tool(session: &mut McpSession, id: u64, name: &str, arguments: Value) ->
         .to_string()
 }
 
+fn assert_single_jsonrpc_response(resp: &Value, ctx: &str) {
+    let obj = resp
+        .as_object()
+        .unwrap_or_else(|| panic!("{ctx}: response is not an object: {resp}"));
+    assert_eq!(
+        obj.get("jsonrpc").and_then(Value::as_str),
+        Some("2.0"),
+        "{ctx}: {resp}"
+    );
+    assert!(obj.contains_key("id"), "{ctx}: missing id: {resp}");
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    assert!(
+        has_result ^ has_error,
+        "{ctx}: response must have exactly one of result/error: {resp}"
+    );
+    if let Some(err) = obj.get("error") {
+        let err = err
+            .as_object()
+            .unwrap_or_else(|| panic!("{ctx}: error is not an object: {resp}"));
+        assert!(
+            err.get("code").and_then(Value::as_i64).is_some(),
+            "{ctx}: error code not integer: {resp}"
+        );
+        assert!(
+            err.get("message").and_then(Value::as_str).is_some(),
+            "{ctx}: error message not string: {resp}"
+        );
+    }
+}
+
+fn assert_jsonrpc_response_shape(resp: &Value, ctx: &str) {
+    if let Some(items) = resp.as_array() {
+        assert!(!items.is_empty(), "{ctx}: empty batch response");
+        for item in items {
+            assert_single_jsonrpc_response(item, ctx);
+        }
+    } else {
+        assert_single_jsonrpc_response(resp, ctx);
+    }
+}
+
+fn recv_until_id(session: &mut McpSession, sentinel: u64) -> Vec<Value> {
+    let mut seen = Vec::new();
+    loop {
+        let resp = session.recv();
+        assert_jsonrpc_response_shape(&resp, "synchronized response");
+        let is_sentinel = resp
+            .as_object()
+            .is_some_and(|obj| obj.get("id").and_then(Value::as_u64) == Some(sentinel));
+        if is_sentinel {
+            assert_eq!(
+                resp["result"],
+                json!({}),
+                "sentinel ping must return empty result"
+            );
+            return seen;
+        }
+        seen.push(resp);
+        assert!(
+            seen.len() <= 8,
+            "server emitted too many responses before sentinel: {seen:?}"
+        );
+    }
+}
+
+fn probe_line(session: &mut McpSession, sentinel: &mut u64, line: &str) -> Vec<Value> {
+    session.send_line(line);
+    *sentinel += 1;
+    session.send(&json!({"jsonrpc": "2.0", "id": *sentinel, "method": "ping"}));
+    let responses = recv_until_id(session, *sentinel);
+    assert!(
+        responses.len() <= 1,
+        "single input line produced multiple responses: {responses:?}"
+    );
+    responses
+}
+
 #[test]
 fn initialize_reports_protocol_capabilities_and_server_info() {
     let mut session = McpSession::spawn();
@@ -839,5 +917,222 @@ fn list_midi_ports_returns_structured_lists() {
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("MIDI inputs:"), "{text}");
     assert!(text.contains("MIDI outputs:"), "{text}");
+    session.close();
+}
+
+#[test]
+fn malformed_and_hostile_inputs_keep_mcp_server_responsive() {
+    let mut session = McpSession::spawn();
+    let mut sentinel = 10_000u64;
+
+    // Blank lines are ignored.
+    for line in ["", "   ", "\t"] {
+        let responses = probe_line(&mut session, &mut sentinel, line);
+        assert!(responses.is_empty(), "blank line responded: {responses:?}");
+    }
+
+    // Random ASCII garbage: every response (if any) must be valid JSON-RPC.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    for i in 0..20usize {
+        let len = (i * 7) % 48 + 1;
+        let line: String = (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let c = 0x20 + ((seed >> 33) % 0x5f) as u8;
+                c as char
+            })
+            .collect();
+        let responses = probe_line(&mut session, &mut sentinel, &line);
+        assert!(
+            responses.len() <= 1,
+            "random line produced extra responses: {responses:?}"
+        );
+    }
+
+    // Malformed and mutated JSON lines.
+    let base = r#"{"jsonrpc":"2.0","id":42,"method":"ping","params":{},"extra":"value"}"#;
+    let mutations = vec![
+        base[..base.len() / 2].to_string(),
+        base.replace("\"jsonrpc\"", "\"jsonrpc :"),
+        base.replace("ping", "pi\"ng"),
+        base.replace("\"2.0\"", "2.0"),
+        base.replace("\"method\":\"ping\"", "\"method\":123"),
+        base.replace("\"id\":42", "\"id\":null"),
+        r#"{"jsonrpc":"2.0","id":42,"method":"ping""#.to_string(),
+        r#"{"jsonrpc":"2.0","id":42,"method":"ping",}"#.to_string(),
+        r#"[{"jsonrpc":"2.0","id":42,"method":"ping""#.to_string(),
+        "null".to_string(),
+        "true".to_string(),
+        "123".to_string(),
+        "\"just a string\"".to_string(),
+        "{}".to_string(),
+        "[]".to_string(),
+    ];
+    for line in mutations {
+        let responses = probe_line(&mut session, &mut sentinel, &line);
+        assert!(responses.len() <= 1, "mutation produced extra responses");
+    }
+
+    // Huge but bounded lines (~64 KiB): valid request and malformed garbage.
+    let huge_valid = json!({
+        "jsonrpc": "2.0",
+        "id": 1001,
+        "method": "ping",
+        "pad": "a".repeat(64 * 1024),
+        "extra": {"nested": [1, 2, 3]}
+    })
+    .to_string();
+    let responses = probe_line(&mut session, &mut sentinel, &huge_valid);
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses[0]["id"], 1001);
+    assert_eq!(responses[0]["result"], json!({}));
+
+    let huge_bad = format!("{{{}{}", "a".repeat(64 * 1024), "");
+    let responses = probe_line(&mut session, &mut sentinel, &huge_bad);
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses[0]["error"]["code"], -32700);
+    assert!(responses[0]["id"].is_null());
+
+    // Deeply nested JSON: valid under serde's limit, parse error above it.
+    let nested_pad = format!("{}{}", "[".repeat(100), "]".repeat(100));
+    let nested_valid =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":1002,\"method\":\"ping\",\"pad\":{nested_pad}}}");
+    let responses = probe_line(&mut session, &mut sentinel, &nested_valid);
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses[0]["id"], 1002);
+    assert_eq!(responses[0]["result"], json!({}));
+
+    let nested_bad = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let responses = probe_line(&mut session, &mut sentinel, &nested_bad);
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses[0]["error"]["code"], -32700);
+    assert!(responses[0]["id"].is_null());
+
+    // Wrong types for id: server must still answer with valid shape.
+    for bad_id in [json!({"bad": 1}), json!([1, 2]), json!(true), json!("id")] {
+        let line = json!({"jsonrpc": "2.0", "id": bad_id, "method": "ping"}).to_string();
+        let responses = probe_line(&mut session, &mut sentinel, &line);
+        assert_eq!(responses.len(), 1, "bad id {bad_id}: {responses:?}");
+        let resp = &responses[0];
+        assert!(
+            resp["result"] == json!({}) || resp["error"]["code"] == -32600,
+            "bad id {bad_id}: {resp}"
+        );
+    }
+
+    // Wrong types for params on ping: server stays responsive.
+    for params in [
+        json!("wrong"),
+        json!(42),
+        json!([]),
+        json!({"unexpected": true}),
+    ] {
+        let line =
+            json!({"jsonrpc": "2.0", "id": 1100, "method": "ping", "params": params}).to_string();
+        let responses = probe_line(&mut session, &mut sentinel, &line);
+        assert_eq!(responses.len(), 1, "bad params {params}: {responses:?}");
+        assert!(
+            responses[0]["result"] == json!({}) || responses[0]["error"]["code"] == -32602,
+            "{responses:?}"
+        );
+    }
+
+    // Wrong types for tools/call params and arguments -> -32602.
+    for params in [json!("not-object"), json!([]), json!(null)] {
+        let line = json!({"jsonrpc": "2.0", "id": 1200, "method": "tools/call", "params": params})
+            .to_string();
+        let responses = probe_line(&mut session, &mut sentinel, &line);
+        assert_eq!(responses.len(), 1, "{responses:?}");
+        assert_eq!(responses[0]["error"]["code"], -32602, "{responses:?}");
+    }
+    for arguments in [json!("path"), json!(42), json!([]), json!(true)] {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 1201,
+            "method": "tools/call",
+            "params": {"name": "info", "arguments": arguments}
+        })
+        .to_string();
+        let responses = probe_line(&mut session, &mut sentinel, &line);
+        assert_eq!(responses.len(), 1, "{responses:?}");
+        assert_eq!(responses[0]["error"]["code"], -32602, "{responses:?}");
+    }
+
+    // Missing / invalid jsonrpc or method -> -32600.
+    for line in [
+        json!({"id": 2001, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 2002}),
+        json!({"jsonrpc": "2.0"}),
+        json!({"jsonrpc": 2, "id": 2003, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 2004, "method": 42}),
+    ] {
+        let responses = probe_line(&mut session, &mut sentinel, &line.to_string());
+        assert_eq!(responses.len(), 1, "{line}: {responses:?}");
+        assert_eq!(
+            responses[0]["error"]["code"], -32600,
+            "{line}: {responses:?}"
+        );
+    }
+
+    // Extra unknown fields are tolerated for a valid request.
+    let responses = probe_line(
+        &mut session,
+        &mut sentinel,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2100,
+            "method": "ping",
+            "unknown": {"a": [1, 2, 3]},
+            "another": null
+        })
+        .to_string(),
+    );
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses[0]["result"], json!({}));
+
+    // Batch with invalid, valid and notification entries.
+    let batch = json!([
+        {"jsonrpc": "2.0", "id": 3001, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "ping"},
+        {"jsonrpc": "1.0", "id": 3002, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 3003, "method": "nope"},
+        "not-an-object",
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    ]);
+    let responses = probe_line(&mut session, &mut sentinel, &batch.to_string());
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    let batch_resp = responses[0].as_array().expect("batch response array");
+    assert_eq!(batch_resp.len(), 4, "{batch_resp:?}");
+    assert_eq!(batch_resp[0]["id"], 3001);
+    assert_eq!(batch_resp[0]["result"], json!({}));
+    assert_eq!(batch_resp[1]["id"], 3002);
+    assert_eq!(batch_resp[1]["error"]["code"], -32600);
+    assert_eq!(batch_resp[2]["id"], 3003);
+    assert_eq!(batch_resp[2]["error"]["code"], -32601);
+    assert!(batch_resp[3]["id"].is_null());
+    assert_eq!(batch_resp[3]["error"]["code"], -32600);
+
+    // Notification-only batch produces no response at all.
+    let notifications = json!([
+        {"jsonrpc": "2.0", "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    ]);
+    let responses = probe_line(&mut session, &mut sentinel, &notifications.to_string());
+    assert!(responses.is_empty(), "{responses:?}");
+
+    // Server still handles normal requests after all hostile input.
+    session.send(&json!({"jsonrpc": "2.0", "id": 9001, "method": "ping"}));
+    let resp = session.recv();
+    assert_eq!(resp["id"], 9001);
+    assert_eq!(resp["result"], json!({}));
+
+    session.send(&json!({"jsonrpc": "2.0", "id": 9002, "method": "tools/list"}));
+    let resp = session.recv();
+    assert_eq!(resp["id"], 9002);
+    let tools = resp["result"]["tools"].as_array().expect("tools array");
+    assert!(tools.iter().any(|t| t["name"] == "info"), "{tools:?}");
+    assert_eq!(tools.len(), 9, "{tools:?}");
     session.close();
 }

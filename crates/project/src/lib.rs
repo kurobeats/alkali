@@ -198,7 +198,8 @@ fn parse_tree(data: &[u8]) -> Option<Node> {
             *budget -= 1;
             let g = guid_at(data, offset)?;
             let size = u64_at(data, offset + 16)? as usize;
-            if size < 24 || offset + size > end {
+            let node_end = offset.checked_add(size)?;
+            if size < 24 || node_end > end {
                 return None;
             }
             let mut form = None;
@@ -208,7 +209,7 @@ fn parse_tree(data: &[u8]) -> Option<Node> {
                     return None;
                 }
                 form = Some(guid_at(data, offset + 24)?);
-                kids = children(data, offset + 40, offset + size, depth + 1, budget)?;
+                kids = children(data, offset + 40, node_end, depth + 1, budget)?;
             }
             nodes.push(Node {
                 guid: g,
@@ -219,7 +220,7 @@ fn parse_tree(data: &[u8]) -> Option<Node> {
                 form,
                 children: kids,
             });
-            offset += (size + 7) & !7;
+            offset = offset.checked_add((size + 7) & !7)?;
             if offset > end {
                 return None;
             }
