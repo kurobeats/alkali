@@ -756,7 +756,7 @@ fn main() {
         Some("scan-plugins") => {
             let scan = scan_plugins_isolated();
             if scan.discovered == 0 {
-                println!("no CLAP plug-ins found in {:?}", scan.searched);
+                println!("no CLAP plug-ins found in {}", scan.searched.join(", "));
             }
             for line in &scan.plugins {
                 println!("{line}");
