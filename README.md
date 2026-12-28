@@ -10,7 +10,7 @@ macOS.
 - Paint, erase and select tools with beat snapping, drag-painting and
   right-click erase; event slip/offset, source-preserving split/join and
   smooth/sharp/hold fade curves
-- Loop, one-shot, beat-mapped, MIDI, bus and video tracks, unlimited count
+- Loop, one-shot, beat-mapped, MIDI and bus tracks, unlimited count
 - Real-time tempo and key: rooted loops pitch-shift to the project key,
   drums stretch only; tempo and key envelopes warp and transpose the render
 - Beat mapping for unlooped audio, with half/double and fine BPM adjustment
@@ -64,14 +64,14 @@ macOS.
 - Legacy project import: tempo, meter, tracks, events and media recovered
   from old project files, including MIDI tracks and their soundfonts
 - Render to 16/24-bit WAV, FLAC, MP3, Ogg Opus, AIFF, BWF, RF64, 5.1 WAV, stems,
-  MIDI, MusicXML, video mux, disc image, and a publishable HTML page
+  MIDI, MusicXML, disc image, and a publishable HTML page
 - Peak and loudness reporting, peak and LUFS normalise renders, TPDF dither
 - Loop metadata is read and written in WAV files, so loops carry their
   root note, beats, meter and tempo with them
 - Analysis/restoration: spectrogram/spectrum, spectral attenuation, noise
   profile/reduction, click removal, clipping/silence/onset detection,
   generators, gated LUFS + true peak
-- Video track thumbnails, CD markers/cue sheets and cd-paranoia ripping
+- CD markers/cue sheets and cd-paranoia ripping
 
 ## Interface
 

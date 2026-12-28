@@ -37,7 +37,6 @@ end with something playable.
 
 ## M5 — The 4.0 feature list, part 2
 - [x] 5.1 render: per-track stems placed by surround X/Y, constant-power L/R/Ls/Rs + centre + LFE
-- [x] Video render mux via ffmpeg (score against picture, render MP4)
 - [x] Disc image render (.cue/.bin Red Book); burning is OS territory
 - [x] Render formats: WAV + FLAC (flacenc) + MP3 320k (rusty_mp3), pure Rust + Ogg Opus (rusty-opus), ffprobe-verified
 - [x] Legacy project import: structural Wave64 GUID parser ported from ACID2REAPER (MIT, attributed), verified against the real Hybrid.acd fixture; GUI + CLI import
@@ -60,7 +59,6 @@ end with something playable.
 - [x] VST3 instrument hosting (sample-offset note scheduling) + real-time MIDI input listener with per-track channel routing and recording into step notes
 - [x] Piano-roll drag/velocity/resize editing, quantize/transpose/velocity ops
 - [x] Real BPM tempo markers (piecewise beat<->seconds, render warp)
-- [x] Video track (ffmpeg thumbnails; pure-Rust decode via storytold craft-media/video is the upgrade path)
 - [x] CD markers, cue-sheet export, cd-paranoia ripping
 - [x] All original keyboard shortcuts (~97 actions) via rebindable bindings table, Preferences editor, conflict detection
 - [x] Analysis/restoration (Audacity-style): spectrogram, spectrum, spectral attenuate, noise profile/reduction, click removal, clipping/silence/onset detection, generators, gated LUFS + true peak
@@ -69,6 +67,9 @@ end with something playable.
 - DirectX plug-ins, ReWire, WMA/RM/PCA codecs, Yamaha OPT (dead formats;
   note them in docs, don't build them)
 - Bundled commercial loop libraries
+- Video functionality: video scoring track, frame-accurate preview, video
+  mux/thumbnails (deferred — Alkali is an audio DAW; legacy ffmpeg helper
+  paths remain optional and untested)
 
 ## Gaps mined from LoopCraft (storytold/loopcraft, MIT/Apache)
 - [x] Undo/redo (Ctrl+Z/Y snapshots), autosave every 60s, markers (M), metronome click, reverse track
@@ -106,4 +107,4 @@ end with something playable.
 - [x] Time signatures 1..99 / 1..32, beatmapper editor, plugin state/presets, surround XY keyframes + LFE env
 - [x] release.yml aligned with CI (Linux+Windows)
 - [ ] Hardware acceptance: real audio/MIDI devices, real CLAP/VST3 plugins, Windows GUI
-- [ ] Video frame-accurate playback (ffmpeg thumbnails only); CD burning (detection only); VST2; native editor on Windows/macOS
+- [ ] CD burning (detection only); VST2; native editor on Windows/macOS

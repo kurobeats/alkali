@@ -313,11 +313,8 @@ commit and device/tool versions.
 
 ### Video
 
-- [ ] With `ffmpeg` installed and a test video path entered, **Render with
-      video** writes `alkali-render.mp4` with original video stream and AAC
-      audio; output duration is bounded by `-shortest`.
-- [ ] **Video thumb** extracts a thumbnail; missing/invalid video path or
-      missing `ffmpeg` shows a clear status error.
+Out of scope for the DAW focus. Do not spend manual acceptance time on video
+mux/thumbnails; legacy ffmpeg helper paths remain untested and optional.
 
 ### CD / disc image
 
@@ -375,8 +372,8 @@ After a `v*` tag creates the release artifacts:
 Record this in the release note or PR:
 
 - [ ] `./scripts/verify.sh` passes on a clean Linux checkout.
-- [ ] CI `test`, `test-matrix` (all three OSes) and `freebsd` are green; the
-      `coverage` job uploaded `coverage-report`.
+- [ ] CI `test`, `test-matrix` (Linux + Windows) and `coverage` are green;
+      the `coverage` job uploaded `coverage-report`.
 - [ ] Hybrid fixture tests pass (`legacy_contracts`, `soundfont`, CLI/MCP
       import) and the manual Hybrid render completes without missing media.
 - [ ] Manual acceptance items above checked or explicitly waived with reason.
@@ -398,8 +395,8 @@ Record this in the release note or PR:
 - Third-party CLAP/VST3 plug-ins and crash-isolation against a hostile plugin
   are not bundled; tests use missing/invalid paths and synthetic bundles.
 - `ffmpeg`/`ffprobe` and CD burning tools (`wodim`, `cdrecord`, `cdrdao`,
-  `xorriso`) are external and not installed in CI; video mux, thumbnails,
-  disc-image burning and the tool-detection button are manual checks.
+  `xorriso`) are external and not installed in CI; disc-image burning and the
+  tool-detection button are manual checks. Video functionality is out of scope.
 - FreeBSD CI runs inside a VM action and can be slow/flaky; the GUI and audio
   device paths are not exercised there.
-- No automated fuzzing harness or coverage threshold is enforced yet.
+- Deterministic parser fuzz suites exist; no coverage threshold is enforced yet.
