@@ -8,6 +8,8 @@
 //! [`LoopChunk::reserved`] so files round-trip until black-box captures
 //! from build 237 settle what they mean.
 
+pub mod analysis;
+
 use alkali_core::{LoopMeta, TrackType};
 
 #[derive(Debug, Clone, PartialEq)]

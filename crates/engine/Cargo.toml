@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 cpal = "0.18"
+
+rtrb = "0.3"

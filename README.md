@@ -43,14 +43,16 @@ macOS.
 - Built-in synth so MIDI tracks sound immediately, plus per-track DLS/SF2
   soundfont rendering for sampled instruments; SMF import preserves CC,
   pitch bend, program changes, aftertouch, SysEx and full tempo map
-- External MIDI ports, MIDI clock and MTC output
+- External MIDI ports, live MIDI input/recording with per-track routing,
+  MIDI clock and MTC output
 - Audio-to-MIDI pitch tracking, MusicXML score export, MIDI export
 
 ## Plug-ins
 
 - CLAP hosting with parameter automation, generic parameter editor and
   native plug-in GUI embedding, delay compensation
-- VST3 hosting
+- VST3 hosting including VST3 instrument rendering with sample-offset note
+  scheduling
 - Crash-isolated plug-in scanning, so a bad plug-in cannot take the
   session down
 
@@ -65,6 +67,10 @@ macOS.
 - Peak and loudness reporting, peak and LUFS normalise renders, TPDF dither
 - Loop metadata is read and written in WAV files, so loops carry their
   root note, beats, meter and tempo with them
+- Analysis/restoration: spectrogram/spectrum, spectral attenuation, noise
+  profile/reduction, click removal, clipping/silence/onset detection,
+  generators, gated LUFS + true peak
+- Video track thumbnails, CD markers/cue sheets and cd-paranoia ripping
 
 ## Interface
 

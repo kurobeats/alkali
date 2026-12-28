@@ -566,3 +566,197 @@ pub fn render_soundfont(
     }
     Some(out)
 }
+
+/// A real-time input event from a MIDI controller. Channels are 0-based
+/// (0..=15), matching the rest of this crate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidiInputEvent {
+    NoteOn {
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+    },
+    NoteOff {
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+    },
+    ControlChange {
+        channel: u8,
+        controller: u8,
+        value: u8,
+    },
+    ProgramChange {
+        channel: u8,
+        program: u8,
+    },
+    PitchBend {
+        channel: u8,
+        value: u16,
+    },
+    ChannelPressure {
+        channel: u8,
+        pressure: u8,
+    },
+    PolyAftertouch {
+        channel: u8,
+        pitch: u8,
+        pressure: u8,
+    },
+}
+
+impl MidiInputEvent {
+    pub fn channel(&self) -> u8 {
+        match *self {
+            MidiInputEvent::NoteOn { channel, .. }
+            | MidiInputEvent::NoteOff { channel, .. }
+            | MidiInputEvent::ControlChange { channel, .. }
+            | MidiInputEvent::ProgramChange { channel, .. }
+            | MidiInputEvent::PitchBend { channel, .. }
+            | MidiInputEvent::ChannelPressure { channel, .. }
+            | MidiInputEvent::PolyAftertouch { channel, .. } => channel,
+        }
+    }
+}
+
+/// Parse one raw MIDI message (as delivered by midir) into an input event.
+/// Note-on with velocity 0 becomes note-off. System messages (clock,
+/// SysEx, active sensing, …) and malformed/truncated messages return
+/// `None`. Pure; no hardware needed.
+pub fn parse_midi_message(bytes: &[u8]) -> Option<MidiInputEvent> {
+    let status = *bytes.first()?;
+    let channel = status & 0x0f;
+    let data = |i: usize| bytes.get(i).copied().filter(|b| b < &0x80);
+    Some(match status & 0xf0 {
+        0x80 => MidiInputEvent::NoteOff {
+            channel,
+            pitch: data(1)?,
+            velocity: data(2)?,
+        },
+        0x90 => {
+            let (pitch, velocity) = (data(1)?, data(2)?);
+            if velocity == 0 {
+                MidiInputEvent::NoteOff {
+                    channel,
+                    pitch,
+                    velocity: 0,
+                }
+            } else {
+                MidiInputEvent::NoteOn {
+                    channel,
+                    pitch,
+                    velocity,
+                }
+            }
+        }
+        0xa0 => MidiInputEvent::PolyAftertouch {
+            channel,
+            pitch: data(1)?,
+            pressure: data(2)?,
+        },
+        0xb0 => MidiInputEvent::ControlChange {
+            channel,
+            controller: data(1)?,
+            value: data(2)?,
+        },
+        0xc0 => MidiInputEvent::ProgramChange {
+            channel,
+            program: data(1)?,
+        },
+        0xd0 => MidiInputEvent::ChannelPressure {
+            channel,
+            pressure: data(1)?,
+        },
+        0xe0 => MidiInputEvent::PitchBend {
+            channel,
+            value: (data(1)? as u16) | ((data(2)? as u16) << 7),
+        },
+        _ => return None,
+    })
+}
+
+/// Route input events to tracks. `track_channels[i]` is the 0-based MIDI
+/// channel track `i` listens on, or `None` for omni (first such track is
+/// the armed fallback). An event goes to every track matching its channel;
+/// if none match, it goes to the first omni track if one exists, otherwise
+/// it is dropped. Returns `(track_index, event)` pairs in input order.
+pub fn route_events(
+    events: &[MidiInputEvent],
+    track_channels: &[Option<u8>],
+) -> Vec<(usize, MidiInputEvent)> {
+    let omni = track_channels.iter().position(|c| c.is_none());
+    let mut out = Vec::new();
+    for &event in events {
+        let mut matched = false;
+        for (i, &want) in track_channels.iter().enumerate() {
+            if want == Some(event.channel()) {
+                out.push((i, event));
+                matched = true;
+            }
+        }
+        if !matched {
+            if let Some(i) = omni {
+                out.push((i, event));
+            }
+        }
+    }
+    out
+}
+
+/// Live MIDI input from a controller (midir). Events parsed on midir's
+/// callback thread are queued over an mpsc channel; call
+/// [`MidiInputListener::poll_events`] from the UI/audio-prep thread.
+/// Dropping the listener closes the port.
+pub struct MidiInputListener {
+    port_name: String,
+    rx: std::sync::mpsc::Receiver<MidiInputEvent>,
+    // Kept alive for the connection; dropping it disconnects.
+    _conn: midir::MidiInputConnection<()>,
+}
+
+impl MidiInputListener {
+    /// Open the first input port, or the first whose name contains
+    /// `name_contains` (case-insensitive) when given.
+    pub fn open(name_contains: Option<&str>) -> Result<Self, String> {
+        let input = midir::MidiInput::new("alkali").map_err(|e| e.to_string())?;
+        let ports = input.ports();
+        let port = ports
+            .iter()
+            .find(|p| match name_contains {
+                None => true,
+                Some(needle) => input
+                    .port_name(p)
+                    .map(|n| n.to_lowercase().contains(&needle.to_lowercase()))
+                    .unwrap_or(false),
+            })
+            .ok_or("no matching MIDI input ports")?;
+        let port_name = input.port_name(port).unwrap_or_default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conn = input
+            .connect(
+                port,
+                "alkali-input",
+                move |_stamp, bytes, _| {
+                    if let Some(event) = parse_midi_message(bytes) {
+                        let _ = tx.send(event);
+                    }
+                },
+                (),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            port_name,
+            rx,
+            _conn: conn,
+        })
+    }
+
+    pub fn port_name(&self) -> &str {
+        &self.port_name
+    }
+
+    /// Drain all queued events without blocking.
+    pub fn poll_events(&self) -> Vec<MidiInputEvent> {
+        self.rx.try_iter().collect()
+    }
+}

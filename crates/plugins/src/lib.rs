@@ -351,6 +351,170 @@ pub fn process_vst3_stereo(
     Err("VST3 hosting is not supported on this platform".into())
 }
 
+/// One scheduled instrument note event: `(sample, is_note_on, pitch, velocity)`.
+pub type ScheduledNoteEvent = (usize, bool, u8, u8);
+
+/// Convert `(start_beat, length_beats, pitch, velocity)` notes to sample-timed
+/// note on/off events at `bpm`/`sample_rate`, clipped to `total_frames`.
+/// Pure and hardware-free so scheduling is unit-testable. Note-offs sort
+/// before note-ons at the same sample (clean retrigger of the same pitch).
+/// Zero-velocity notes and notes starting at/after the end are dropped;
+/// pitches/velocities are clamped to 127.
+pub fn schedule_note_events(
+    notes: &[(f64, f64, u8, u8)],
+    bpm: f64,
+    sample_rate: u32,
+    total_frames: usize,
+) -> Vec<ScheduledNoteEvent> {
+    if bpm <= 0.0 || !bpm.is_finite() || sample_rate == 0 || total_frames == 0 {
+        return Vec::new();
+    }
+    let frames_per_beat = 60.0 / bpm * sample_rate as f64;
+    let mut events = Vec::with_capacity(notes.len() * 2);
+    for &(start, length, pitch, velocity) in notes {
+        if velocity == 0 || !start.is_finite() || !length.is_finite() || length <= 0.0 {
+            continue;
+        }
+        let on = (start.max(0.0) * frames_per_beat).round() as usize;
+        if on >= total_frames {
+            continue;
+        }
+        let off = (((start.max(0.0) + length) * frames_per_beat).round() as usize)
+            .clamp(on + 1, total_frames);
+        events.push((on, true, pitch.min(127), velocity.min(127)));
+        events.push((off, false, pitch.min(127), 0));
+    }
+    // Off (false) before on (true) at equal samples.
+    events.sort_by_key(|&(sample, on, pitch, _)| (sample, on, pitch));
+    events
+}
+
+/// Whether a VST3 bundle's main class is an instrument (category contains
+/// "Instrument", or it accepts MIDI with no audio input bus). Returns
+/// `false` for unreadable/missing bundles.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub fn is_vst3_instrument(path: &std::path::Path) -> bool {
+    match vst3_host::get_detailed_plugin_info(path) {
+        Ok(info) => {
+            info.info.category.to_lowercase().contains("instrument")
+                || (info.info.has_midi_input && info.info.audio_inputs == 0)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Classes exported by a VST3 bundle as `(name, category)` pairs, e.g.
+/// `("Synth", "Audio Module Class")`. Empty for unreadable bundles.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub fn vst3_classes(path: &std::path::Path) -> Vec<(String, String)> {
+    match vst3_host::get_detailed_plugin_info(path) {
+        Ok(info) => info
+            .classes
+            .into_iter()
+            .map(|c| (c.name, c.category))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Render a VST3 instrument offline: schedule `notes`
+/// (`(start_beat, length_beats, pitch, velocity)`, channel 1) with
+/// sample-accurate offsets inside 512-frame blocks and return interleaved
+/// stereo f32 of `total_beats` at `bpm`. A release tail is not added;
+/// extend `total_beats` if the patch rings out.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub fn render_vst3_instrument(
+    path: &std::path::Path,
+    notes: &[(f64, f64, u8, u8)],
+    bpm: f64,
+    sample_rate: u32,
+    total_beats: f64,
+) -> Result<Vec<f32>, String> {
+    if bpm <= 0.0
+        || !bpm.is_finite()
+        || sample_rate == 0
+        || total_beats <= 0.0
+        || !total_beats.is_finite()
+    {
+        return Err("invalid bpm, sample rate or length".into());
+    }
+    let total_frames = (total_beats * 60.0 / bpm * sample_rate as f64).round() as usize;
+    let events = schedule_note_events(notes, bpm, sample_rate, total_frames);
+    let mut host = vst3_host::Vst3Host::builder()
+        .sample_rate(sample_rate as f64)
+        .block_size(512)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut plugin = host.load_plugin(path).map_err(|e| e.to_string())?;
+    let _ = plugin.set_tempo(bpm);
+    let _ = plugin.set_playing(true);
+    plugin.start_processing().map_err(|e| e.to_string())?;
+    let mut out = vec![0.0f32; total_frames * 2];
+    let mut next = 0usize;
+    let mut pos = 0usize;
+    while pos < total_frames {
+        let n = 512.min(total_frames - pos);
+        while next < events.len() && events[next].0 < pos + n {
+            let (sample, on, pitch, velocity) = events[next];
+            let offset = sample.saturating_sub(pos) as i32;
+            let event = if on {
+                vst3_host::MidiEvent::NoteOn {
+                    channel: vst3_host::MidiChannel::Ch1,
+                    note: pitch,
+                    velocity,
+                }
+            } else {
+                vst3_host::MidiEvent::NoteOff {
+                    channel: vst3_host::MidiChannel::Ch1,
+                    note: pitch,
+                    velocity: 0,
+                }
+            };
+            plugin
+                .send_midi_event_at(event, offset)
+                .map_err(|e| e.to_string())?;
+            next += 1;
+        }
+        // Instruments may have no audio input; still offer silent stereo in.
+        let mut buffers = vst3_host::AudioBuffers::new(2, 2, n, sample_rate as f64);
+        plugin
+            .process_audio(&mut buffers)
+            .map_err(|e| e.to_string())?;
+        for i in 0..n {
+            out[(pos + i) * 2] = buffers.outputs.first().map_or(0.0, |c| c[i]);
+            out[(pos + i) * 2 + 1] = buffers
+                .outputs
+                .get(1)
+                .or_else(|| buffers.outputs.first())
+                .map_or(0.0, |c| c[i]);
+        }
+        pos += n;
+    }
+    let _ = plugin.stop_processing();
+    Ok(out)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub fn is_vst3_instrument(_path: &std::path::Path) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub fn vst3_classes(_path: &std::path::Path) -> Vec<(String, String)> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub fn render_vst3_instrument(
+    _path: &std::path::Path,
+    _notes: &[(f64, f64, u8, u8)],
+    _bpm: f64,
+    _sample_rate: u32,
+    _total_beats: f64,
+) -> Result<Vec<f32>, String> {
+    Err("VST3 hosting is not supported on this platform".into())
+}
+
 /// Plug-in latency in samples (for delay compensation).
 pub fn plugin_latency(path: &PathBuf, plugin_id: &str) -> u32 {
     use clack_extensions::latency::PluginLatency;

@@ -56,9 +56,14 @@ end with something playable.
 - [x] 24-bit WAV export (`write_wav24` + Render WAV 24-bit button)
 - [x] Live tempo/key playback resumes at current beat (`play_buffer_from`) instead of restarting from zero
 - [x] Keyboard/workflow: Ctrl+N/C/X/V event clipboard, F cycles fade curve, dynamic project-length snapping, 1..16 numerators + 1/2/4/8/16/32 denominators
-- [ ] Real-time streaming engine with stateful FX/plugin instances (playback still pre-renders mix before cpal)
-- [ ] VST Instrument hosting + real-time MIDI input/per-track routing
-- [ ] Piano-roll drag/velocity editing, real BPM tempo markers, video track, CD markers/ripping
+- [x] Real-time streaming engine: rtrb ring to cpal callback, producer-thread block mixer, stateful fx/fx2/fx3 chains (block==whole verified); rendered-mix fallback when tempo-warp/sidechain/bus/conv/plugin processing active
+- [x] VST3 instrument hosting (sample-offset note scheduling) + real-time MIDI input listener with per-track channel routing and recording into step notes
+- [x] Piano-roll drag/velocity/resize editing, quantize/transpose/velocity ops
+- [x] Real BPM tempo markers (piecewise beat<->seconds, render warp)
+- [x] Video track (ffmpeg thumbnails; pure-Rust decode via storytold craft-media/video is the upgrade path)
+- [x] CD markers, cue-sheet export, cd-paranoia ripping
+- [x] All original keyboard shortcuts (~97 actions) via rebindable bindings table, Preferences editor, conflict detection
+- [x] Analysis/restoration (Audacity-style): spectrogram, spectrum, spectral attenuate, noise profile/reduction, click removal, clipping/silence/onset detection, generators, gated LUFS + true peak
 
 ## Explicitly out of scope
 - DirectX plug-ins, ReWire, WMA/RM/PCA codecs, Yamaha OPT (dead formats;

@@ -6,6 +6,11 @@ use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+pub mod streaming;
+pub use streaming::{
+    BlockMixer, ChainParams, FxChainState, MixTrack, RingDrainer, RingFiller, StreamingPlayer,
+};
+
 pub struct Player {
     stop: Arc<AtomicBool>,
     position_frames: Arc<AtomicUsize>,
@@ -241,63 +246,124 @@ pub mod fx {
         }
     }
 
-    /// Process interleaved stereo in place.
-    pub fn process(samples: &mut [f32], sample_rate: u32, p: &FxParams) {
-        if p.cutoff_hz >= 17_999.0 && p.delay_mix <= 0.001 && p.reverb_mix <= 0.001 {
-            return;
-        }
-        let sr = sample_rate as f32;
-        let mut lp = [
-            Biquad::lowpass(p.cutoff_hz, sr),
-            Biquad::lowpass(p.cutoff_hz, sr),
-        ];
-        let delay_len = ((p.delay_seconds * sr) as usize).max(1);
-        let mut delay = [vec![0.0f32; delay_len], vec![0.0f32; delay_len]];
-        let mut delay_idx = 0usize;
-        // Schroeder: 4 combs + 2 allpasses per channel, classic tunings
-        // scaled from 44.1 kHz.
-        let scale = sr / 44_100.0;
-        let comb_lens = [1116usize, 1188, 1277, 1356];
-        let mut combs: Vec<Vec<Comb>> = (0..2)
-            .map(|ch| {
-                comb_lens
-                    .iter()
-                    .map(|&l| Comb::new(((l + ch * 23) as f32 * scale) as usize, 0.78))
-                    .collect()
-            })
-            .collect();
-        let mut allpasses: Vec<Vec<Allpass>> = (0..2)
-            .map(|ch| {
-                [556usize, 441]
-                    .iter()
-                    .map(|&l| Allpass::new(((l + ch * 17) as f32 * scale) as usize))
-                    .collect()
-            })
-            .collect();
+    /// Stateful version: filter/delay/reverb state persists across blocks,
+    /// so block-wise processing matches whole-buffer processing.
+    pub struct FxState {
+        params: FxParams,
+        sample_rate: u32,
+        lp: [Biquad; 2],
+        delay: [Vec<f32>; 2],
+        delay_idx: usize,
+        combs: Vec<Vec<Comb>>,
+        allpasses: Vec<Vec<Allpass>>,
+    }
 
-        for frame in samples.chunks_mut(2) {
-            if frame.len() < 2 {
-                continue;
+    impl FxState {
+        pub fn new(sample_rate: u32, params: FxParams) -> Self {
+            let sr = sample_rate as f32;
+            let delay_len = ((params.delay_seconds * sr) as usize).max(1);
+            let scale = sr / 44_100.0;
+            let comb_lens = [1116usize, 1188, 1277, 1356];
+            Self {
+                params,
+                sample_rate,
+                lp: [
+                    Biquad::lowpass(params.cutoff_hz, sr),
+                    Biquad::lowpass(params.cutoff_hz, sr),
+                ],
+                delay: [vec![0.0; delay_len], vec![0.0; delay_len]],
+                delay_idx: 0,
+                combs: (0..2)
+                    .map(|ch| {
+                        comb_lens
+                            .iter()
+                            .map(|&l| Comb::new(((l + ch * 23) as f32 * scale) as usize, 0.78))
+                            .collect()
+                    })
+                    .collect(),
+                allpasses: (0..2)
+                    .map(|ch| {
+                        [556usize, 441]
+                            .iter()
+                            .map(|&l| Allpass::new(((l + ch * 17) as f32 * scale) as usize))
+                            .collect()
+                    })
+                    .collect(),
             }
-            for ch in 0..2 {
-                let dry = lp[ch].process(frame[ch]);
-                let delayed = delay[ch][delay_idx];
-                delay[ch][delay_idx] = dry + delayed * p.delay_feedback.clamp(0.0, 0.9);
-                let mut wet = dry + delayed * p.delay_mix;
-                if p.reverb_mix > 0.001 {
-                    let mut rev = 0.0;
-                    for comb in &mut combs[ch] {
-                        rev += comb.process(dry * 0.25);
-                    }
-                    for ap in &mut allpasses[ch] {
-                        rev = ap.process(rev);
-                    }
-                    wet += rev * p.reverb_mix;
-                }
-                frame[ch] = wet;
-            }
-            delay_idx = (delay_idx + 1) % delay_len;
         }
+
+        pub fn params(&self) -> FxParams {
+            self.params
+        }
+
+        /// Update params; a changed delay length reallocates (and clears)
+        /// the delay lines, other state is preserved.
+        pub fn set_params(&mut self, params: FxParams) {
+            let delay_len = ((params.delay_seconds * self.sample_rate as f32) as usize).max(1);
+            if delay_len != self.delay[0].len() {
+                self.delay = [vec![0.0; delay_len], vec![0.0; delay_len]];
+                self.delay_idx = 0;
+            }
+            if (params.cutoff_hz - self.params.cutoff_hz).abs() > f32::EPSILON {
+                let sr = self.sample_rate as f32;
+                for lp in self.lp.iter_mut() {
+                    let (x1, x2, y1, y2) = (lp.x1, lp.x2, lp.y1, lp.y2);
+                    *lp = Biquad::lowpass(params.cutoff_hz, sr);
+                    lp.x1 = x1;
+                    lp.x2 = x2;
+                    lp.y1 = y1;
+                    lp.y2 = y2;
+                }
+            }
+            self.params = params;
+        }
+
+        pub fn reset(&mut self) {
+            *self = Self::new(self.sample_rate, self.params);
+        }
+
+        fn bypassed(&self) -> bool {
+            self.params.cutoff_hz >= 17_999.0
+                && self.params.delay_mix <= 0.001
+                && self.params.reverb_mix <= 0.001
+        }
+
+        pub fn process(&mut self, samples: &mut [f32]) {
+            if self.bypassed() {
+                return;
+            }
+            let p = self.params;
+            let delay_len = self.delay[0].len();
+            for frame in samples.chunks_mut(2) {
+                if frame.len() < 2 {
+                    continue;
+                }
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    let dry = self.lp[ch].process(*sample);
+                    let delayed = self.delay[ch][self.delay_idx];
+                    self.delay[ch][self.delay_idx] =
+                        dry + delayed * p.delay_feedback.clamp(0.0, 0.9);
+                    let mut wet = dry + delayed * p.delay_mix;
+                    if p.reverb_mix > 0.001 {
+                        let mut rev = 0.0;
+                        for comb in &mut self.combs[ch] {
+                            rev += comb.process(dry * 0.25);
+                        }
+                        for ap in &mut self.allpasses[ch] {
+                            rev = ap.process(rev);
+                        }
+                        wet += rev * p.reverb_mix;
+                    }
+                    *sample = wet;
+                }
+                self.delay_idx = (self.delay_idx + 1) % delay_len;
+            }
+        }
+    }
+
+    /// Process interleaved stereo in place (stateless convenience).
+    pub fn process(samples: &mut [f32], sample_rate: u32, p: &FxParams) {
+        FxState::new(sample_rate, *p).process(samples);
     }
 
     #[cfg(test)]
@@ -453,60 +519,124 @@ pub mod fx2 {
         }
     }
 
+    /// Stateful chorus/flange/drive/EQ; LFO phase persists across blocks.
+    pub struct Fx2State {
+        params: Fx2Params,
+        sample_rate: u32,
+        eq: Vec<[Biquad; 3]>,
+        delay: [Vec<f32>; 2],
+        idx: usize,
+        frame: u64,
+    }
+
+    impl Fx2State {
+        pub fn new(sample_rate: u32, params: Fx2Params) -> Self {
+            let sr = sample_rate as f32;
+            let max_delay = ((sr * 0.03) as usize).max(1);
+            Self {
+                params,
+                sample_rate,
+                eq: (0..2)
+                    .map(|_| {
+                        [
+                            Biquad::shelf(200.0, params.eq_low_db, sr, false),
+                            Biquad::peaking(1000.0, params.eq_mid_db, sr),
+                            Biquad::shelf(6000.0, params.eq_high_db, sr, true),
+                        ]
+                    })
+                    .collect(),
+                delay: [vec![0.0; max_delay], vec![0.0; max_delay]],
+                idx: 0,
+                frame: 0,
+            }
+        }
+        pub fn params(&self) -> Fx2Params {
+            self.params
+        }
+        pub fn set_params(&mut self, params: Fx2Params) {
+            if params.eq_low_db != self.params.eq_low_db
+                || params.eq_mid_db != self.params.eq_mid_db
+                || params.eq_high_db != self.params.eq_high_db
+            {
+                let sr = self.sample_rate as f32;
+                for bands in self.eq.iter_mut() {
+                    let fresh = [
+                        Biquad::shelf(200.0, params.eq_low_db, sr, false),
+                        Biquad::peaking(1000.0, params.eq_mid_db, sr),
+                        Biquad::shelf(6000.0, params.eq_high_db, sr, true),
+                    ];
+                    for (band, mut f) in bands.iter_mut().zip(fresh) {
+                        f.x1 = band.x1;
+                        f.x2 = band.x2;
+                        f.y1 = band.y1;
+                        f.y2 = band.y2;
+                        *band = f;
+                    }
+                }
+            }
+            self.params = params;
+        }
+        pub fn reset(&mut self) {
+            *self = Self::new(self.sample_rate, self.params);
+        }
+        fn bypassed(&self) -> bool {
+            let p = &self.params;
+            p.chorus_mix <= 0.001
+                && p.flange_mix <= 0.001
+                && p.drive <= 0.001
+                && p.eq_low_db.abs() < 0.01
+                && p.eq_mid_db.abs() < 0.01
+                && p.eq_high_db.abs() < 0.01
+        }
+        pub fn process(&mut self, samples: &mut [f32]) {
+            let frames = (samples.len() / 2) as u64;
+            if self.bypassed() {
+                self.frame += frames;
+                return;
+            }
+            let p = self.params;
+            let sr = self.sample_rate as f32;
+            let max_delay = self.delay[0].len();
+            for frame in samples.chunks_mut(2) {
+                if frame.len() < 2 {
+                    continue;
+                }
+                let t = self.frame as f32 / sr;
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    let mut x = *sample;
+                    for band in &mut self.eq[ch] {
+                        x = band.process(x);
+                    }
+                    if p.drive > 0.001 {
+                        x = (x * (1.0 + p.drive * 9.0)).tanh() / (1.0 + p.drive * 2.0);
+                    }
+                    self.delay[ch][self.idx] = x;
+                    let mut wet = x;
+                    if p.chorus_mix > 0.001 {
+                        let d = sr
+                            * (0.015
+                                + 0.007 * (2.0 * std::f32::consts::PI * 0.8 * t + ch as f32).sin());
+                        let back =
+                            (self.idx + max_delay - (d as usize).min(max_delay - 1)) % max_delay;
+                        wet += self.delay[ch][back] * p.chorus_mix;
+                    }
+                    if p.flange_mix > 0.001 {
+                        let d =
+                            sr * (0.003 + 0.002 * (2.0 * std::f32::consts::PI * 0.25 * t).sin());
+                        let back =
+                            (self.idx + max_delay - (d as usize).min(max_delay - 1)) % max_delay;
+                        wet += self.delay[ch][back] * p.flange_mix;
+                    }
+                    *sample = wet;
+                }
+                self.idx = (self.idx + 1) % max_delay;
+                self.frame += 1;
+            }
+        }
+    }
+
     pub fn process(samples: &mut [f32], sample_rate: u32, p: &Fx2Params) {
-        if p.chorus_mix <= 0.001
-            && p.flange_mix <= 0.001
-            && p.drive <= 0.001
-            && p.eq_low_db.abs() < 0.01
-            && p.eq_mid_db.abs() < 0.01
-            && p.eq_high_db.abs() < 0.01
-        {
-            return;
-        }
-        let sr = sample_rate as f32;
-        let mut eq: Vec<[Biquad; 3]> = (0..2)
-            .map(|_| {
-                [
-                    Biquad::shelf(200.0, p.eq_low_db, sr, false),
-                    Biquad::peaking(1000.0, p.eq_mid_db, sr),
-                    Biquad::shelf(6000.0, p.eq_high_db, sr, true),
-                ]
-            })
-            .collect();
-        let max_delay = (sr * 0.03) as usize;
-        let mut delay = [vec![0.0f32; max_delay], vec![0.0f32; max_delay]];
-        let mut idx = 0usize;
-        for (f, frame) in samples.chunks_mut(2).enumerate() {
-            if frame.len() < 2 {
-                continue;
-            }
-            let t = f as f32 / sr;
-            for ch in 0..2 {
-                let mut x = frame[ch];
-                for band in &mut eq[ch] {
-                    x = band.process(x);
-                }
-                if p.drive > 0.001 {
-                    x = (x * (1.0 + p.drive * 9.0)).tanh() / (1.0 + p.drive * 2.0);
-                }
-                delay[ch][idx] = x;
-                let mut wet = x;
-                if p.chorus_mix > 0.001 {
-                    let d = sr
-                        * (0.015
-                            + 0.007 * (2.0 * std::f32::consts::PI * 0.8 * t + ch as f32).sin());
-                    let back = (idx + max_delay - d as usize) % max_delay;
-                    wet += delay[ch][back] * p.chorus_mix;
-                }
-                if p.flange_mix > 0.001 {
-                    let d = sr * (0.003 + 0.002 * (2.0 * std::f32::consts::PI * 0.25 * t).sin());
-                    let back = (idx + max_delay - d as usize) % max_delay;
-                    wet += delay[ch][back] * p.flange_mix;
-                }
-                frame[ch] = wet;
-            }
-            idx = (idx + 1) % max_delay;
-        }
+        Fx2State::new(sample_rate, *p).process(samples);
     }
 
     #[cfg(test)]
@@ -560,56 +690,87 @@ pub mod fx3 {
         pub invert: bool,
         pub dc_remove: bool,
     }
-    pub fn process(samples: &mut [f32], sample_rate: u32, p: &Fx3Params) {
-        let sr = sample_rate as f32;
-        let mut ap = [[0.0f32; 2]; 4]; // allpass states per stage [x1,y1] mono-ish per ch packed
-        let mut ap_state = [[[0.0f32; 2]; 4]; 2];
-        let mut dc = [0.0f32; 2];
-        for (f, frame) in samples.chunks_mut(2).enumerate() {
-            if frame.len() < 2 {
-                continue;
+    /// Stateful phaser/ring/auto-pan/DC; LFO phase persists across blocks.
+    pub struct Fx3State {
+        params: Fx3Params,
+        sample_rate: u32,
+        ap_state: [[[f32; 2]; 4]; 2],
+        dc: [f32; 2],
+        frame: u64,
+    }
+
+    impl Fx3State {
+        pub fn new(sample_rate: u32, params: Fx3Params) -> Self {
+            Self {
+                params,
+                sample_rate,
+                ap_state: [[[0.0; 2]; 4]; 2],
+                dc: [0.0; 2],
+                frame: 0,
             }
-            let t = f as f32 / sr;
-            for ch in 0..2 {
-                let mut x = frame[ch];
-                if p.dc_remove {
-                    dc[ch] += 0.001 * (x - dc[ch]);
-                    x -= dc[ch];
-                }
-                if p.invert {
-                    x = -x;
-                }
-                if p.phaser_mix > 0.001 {
-                    let coeff = (2.0
-                        * std::f32::consts::PI
-                        * (400.0 + 300.0 * (2.0 * std::f32::consts::PI * 0.5 * t).sin())
-                        / sr)
-                        .tan();
-                    let a = (coeff - 1.0) / (coeff + 1.0);
-                    let mut y = x;
-                    for stage in &mut ap_state[ch] {
-                        let out = a * y + stage[0] - a * stage[1];
-                        stage[0] = y;
-                        stage[1] = out;
-                        y = out;
-                    }
-                    x = x * (1.0 - p.phaser_mix) + y * p.phaser_mix;
-                }
-                if p.ring_mix > 0.001 {
-                    let carrier = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                    x = x * (1.0 - p.ring_mix) + x * carrier * p.ring_mix;
-                }
-                frame[ch] = x;
-            }
-            if p.autopan_depth > 0.001 {
-                let pan = (2.0 * std::f32::consts::PI * 0.25 * t).sin() * p.autopan_depth;
-                let l = ((1.0 - pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
-                let r = ((1.0 + pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
-                frame[0] *= l.min(1.4);
-                frame[1] *= r.min(1.4);
-            }
-            let _ = &mut ap;
         }
+        pub fn params(&self) -> Fx3Params {
+            self.params
+        }
+        pub fn set_params(&mut self, params: Fx3Params) {
+            self.params = params;
+        }
+        pub fn reset(&mut self) {
+            *self = Self::new(self.sample_rate, self.params);
+        }
+        pub fn process(&mut self, samples: &mut [f32]) {
+            let p = self.params;
+            let sr = self.sample_rate as f32;
+            for frame in samples.chunks_mut(2) {
+                if frame.len() < 2 {
+                    continue;
+                }
+                let t = self.frame as f32 / sr;
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    let mut x = *sample;
+                    if p.dc_remove {
+                        self.dc[ch] += 0.001 * (x - self.dc[ch]);
+                        x -= self.dc[ch];
+                    }
+                    if p.invert {
+                        x = -x;
+                    }
+                    if p.phaser_mix > 0.001 {
+                        let coeff = (2.0
+                            * std::f32::consts::PI
+                            * (400.0 + 300.0 * (2.0 * std::f32::consts::PI * 0.5 * t).sin())
+                            / sr)
+                            .tan();
+                        let a = (coeff - 1.0) / (coeff + 1.0);
+                        let mut y = x;
+                        for stage in &mut self.ap_state[ch] {
+                            let out = a * y + stage[0] - a * stage[1];
+                            stage[0] = y;
+                            stage[1] = out;
+                            y = out;
+                        }
+                        x = x * (1.0 - p.phaser_mix) + y * p.phaser_mix;
+                    }
+                    if p.ring_mix > 0.001 {
+                        let carrier = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+                        x = x * (1.0 - p.ring_mix) + x * carrier * p.ring_mix;
+                    }
+                    *sample = x;
+                }
+                if p.autopan_depth > 0.001 {
+                    let pan = (2.0 * std::f32::consts::PI * 0.25 * t).sin() * p.autopan_depth;
+                    let l = ((1.0 - pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
+                    let r = ((1.0 + pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
+                    frame[0] *= l.min(1.4);
+                    frame[1] *= r.min(1.4);
+                }
+                self.frame += 1;
+            }
+        }
+    }
+
+    pub fn process(samples: &mut [f32], sample_rate: u32, p: &Fx3Params) {
+        Fx3State::new(sample_rate, *p).process(samples);
     }
     #[cfg(test)]
     mod tests {
