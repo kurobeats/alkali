@@ -3,6 +3,7 @@
 //! loops are conformed to project tempo/key on render.
 
 use eframe::egui;
+use egui_phosphor::regular as ph;
 use serde::{Deserialize, Serialize};
 
 use crate::{bass, chords, conform, drums, paint_event_into, SR};
@@ -1185,6 +1186,18 @@ struct Project {
     time_markers: Vec<f32>,
     #[serde(default)]
     command_markers: Vec<f32>,
+    #[serde(default = "default_gain")]
+    master_volume: f32,
+    #[serde(default)]
+    master_muted: bool,
+    #[serde(default)]
+    master_solo: bool,
+    #[serde(default = "default_volume")]
+    preview_volume: f32,
+    #[serde(default)]
+    preview_muted: bool,
+    #[serde(default)]
+    preview_solo: bool,
 }
 
 fn default_end_beat() -> f32 {
@@ -1311,6 +1324,10 @@ pub struct AlkaliApp {
     preview_volume: f32,
     preview_muted: bool,
     preview_solo: bool,
+    /// Current player is Explorer preview (vs project playback).
+    player_is_preview: bool,
+    master_peak: (f32, f32),
+    preview_peak: (f32, f32),
     last_grid_w: f32,
     noise_profile: Option<Vec<f32>>,
     spec_lo: f32,
@@ -1603,6 +1620,9 @@ impl Default for AlkaliApp {
             preview_volume: 0.5,
             preview_muted: false,
             preview_solo: false,
+            player_is_preview: false,
+            master_peak: (0.0, 0.0),
+            preview_peak: (0.0, 0.0),
             last_grid_w: 1600.0,
             ext: gui_ext::ExtState::load(),
         }
@@ -2483,6 +2503,7 @@ impl AlkaliApp {
         match start {
             Ok(p) => {
                 self.player = Some(p);
+                self.player_is_preview = false;
                 let note = plugin_note.map(|e| format!("; {e}")).unwrap_or_default();
                 self.status = format!(
                     "Playing, streaming (live edits swap in{note}; Space/Esc stops, Q toggles loop)"
@@ -3454,6 +3475,12 @@ impl AlkaliApp {
             key_bindings: self.key_bindings.clone(),
             time_markers: self.time_markers.clone(),
             command_markers: self.command_markers.clone(),
+            master_volume: self.master_volume,
+            master_muted: self.master_muted,
+            master_solo: self.master_solo,
+            preview_volume: self.preview_volume,
+            preview_muted: self.preview_muted,
+            preview_solo: self.preview_solo,
         }
     }
     fn snapshot(&self) -> String {
@@ -3493,6 +3520,12 @@ impl AlkaliApp {
         self.key_bindings = p.key_bindings;
         self.time_markers = p.time_markers;
         self.command_markers = p.command_markers;
+        self.master_volume = p.master_volume;
+        self.master_muted = p.master_muted;
+        self.master_solo = p.master_solo;
+        self.preview_volume = p.preview_volume;
+        self.preview_muted = p.preview_muted;
+        self.preview_solo = p.preview_solo;
     }
     fn push_undo(&mut self) {
         self.undo_stack.push(self.snapshot());
@@ -3973,6 +4006,46 @@ fn db_label(volume: f32) -> String {
         format!("{:.1}", 20.0 * volume.log10())
     }
 }
+/// Header fader taper: position 0..=1 <-> -60..=+12 dB (0 = -Inf).
+/// -6 dB (the default) sits at ~0.66 of travel, as in the reference.
+fn fader_pos_to_volume(pos: f32) -> f32 {
+    if pos <= 0.001 {
+        0.0
+    } else {
+        let db = -60.0 + 72.0 * pos.clamp(0.0, 1.0).powf(0.7);
+        10f32.powf(db / 20.0)
+    }
+}
+fn volume_to_fader_pos(volume: f32) -> f32 {
+    if volume <= 0.001 {
+        0.0
+    } else {
+        let db = (20.0 * volume.log10()).clamp(-60.0, 12.0);
+        ((db + 60.0) / 72.0).powf(1.0 / 0.7)
+    }
+}
+/// Effective Preview/Master gains. Solo on either strip mutes the
+/// other; mute always silences its own strip.
+fn strip_gains(
+    preview_vol: f32,
+    preview_muted: bool,
+    preview_solo: bool,
+    master_vol: f32,
+    master_muted: bool,
+    master_solo: bool,
+) -> (f32, f32) {
+    let preview = if preview_muted || master_solo {
+        0.0
+    } else {
+        preview_vol
+    };
+    let master = if master_muted || preview_solo {
+        0.0
+    } else {
+        master_vol
+    };
+    (preview, master)
+}
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
     let mut btn = egui::Button::new(label);
     if !shortcut.is_empty() {
@@ -3992,7 +4065,8 @@ fn tool_btn(
     enabled: bool,
     width: f32,
 ) -> bool {
-    let btn = egui::Button::selectable(selected, glyph).min_size(egui::vec2(width, 22.0));
+    let btn = egui::Button::selectable(selected, egui::RichText::new(glyph).size(15.0))
+        .min_size(egui::vec2(width, 22.0));
     ui.add_enabled(enabled, btn)
         .on_hover_text(tooltip)
         .clicked()
@@ -4515,22 +4589,29 @@ impl AlkaliApp {
     fn toolbar_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if tool_btn(ui, "Ne", "New (Ctrl+N)", false, true, 22.0) {
+            if tool_btn(ui, ph::FILE_PLUS, "New (Ctrl+N)", false, true, 22.0) {
                 self.act(ctx, "file.new");
             }
-            if tool_btn(ui, "Op", "Open\u{2026} (Ctrl+O)", false, true, 22.0) {
+            if tool_btn(
+                ui,
+                ph::FOLDER_OPEN,
+                "Open\u{2026} (Ctrl+O)",
+                false,
+                true,
+                22.0,
+            ) {
                 self.act(ctx, "file.open");
             }
-            if tool_btn(ui, "Sa", "Save (Ctrl+S)", false, true, 22.0) {
+            if tool_btn(ui, ph::FLOPPY_DISK, "Save (Ctrl+S)", false, true, 22.0) {
                 self.save();
             }
-            if tool_btn(ui, "\u{2197}", "Publish\u{2026}", false, true, 22.0) {
+            if tool_btn(ui, ph::EXPORT, "Publish\u{2026}", false, true, 22.0) {
                 self.status = "Publish: use File > Publish...".into();
             }
             ui.separator();
             if tool_btn(
                 ui,
-                "\u{2702}",
+                ph::SCISSORS,
                 "Cut (Ctrl+X)",
                 false,
                 self.selected.is_some(),
@@ -4540,7 +4621,7 @@ impl AlkaliApp {
             }
             if tool_btn(
                 ui,
-                "Co",
+                ph::COPY,
                 "Copy (Ctrl+C)",
                 false,
                 self.selected.is_some(),
@@ -4550,7 +4631,7 @@ impl AlkaliApp {
             }
             if tool_btn(
                 ui,
-                "Pa",
+                ph::CLIPBOARD_TEXT,
                 "Paste (Ctrl+V)",
                 false,
                 self.event_clipboard.is_some(),
@@ -4561,7 +4642,7 @@ impl AlkaliApp {
             ui.separator();
             if tool_btn(
                 ui,
-                "\u{21a9}",
+                ph::ARROW_COUNTER_CLOCKWISE,
                 "Undo (Ctrl+Z)",
                 false,
                 !self.undo_stack.is_empty(),
@@ -4571,7 +4652,7 @@ impl AlkaliApp {
             }
             if tool_btn(
                 ui,
-                "\u{21aa}",
+                ph::ARROW_CLOCKWISE,
                 "Redo (Ctrl+Shift+Z)",
                 false,
                 !self.redo_stack.is_empty(),
@@ -4582,7 +4663,7 @@ impl AlkaliApp {
             ui.separator();
             if tool_btn(
                 ui,
-                "Sn",
+                ph::MAGNET,
                 "Enable Snapping (F8, Hold Shift to Override)",
                 self.snap_enabled,
                 true,
@@ -4592,7 +4673,7 @@ impl AlkaliApp {
             }
             if tool_btn(
                 ui,
-                "Lk",
+                ph::LOCK_SIMPLE,
                 "Lock Envelopes to Events",
                 self.lock_envelopes,
                 true,
@@ -4602,12 +4683,12 @@ impl AlkaliApp {
             }
             ui.separator();
             for (tool, glyph, tip) in [
-                (Tool::Draw, "Dr", "Draw Tool (Ctrl+D)"),
-                (Tool::Select, "Se", "Selection Tool"),
-                (Tool::Paint, "Pt", "Paint Tool"),
-                (Tool::Erase, "Er", "Erase Tool"),
-                (Tool::Envelope, "En", "Envelope Tool"),
-                (Tool::TimeSelection, "Ti", "Time Selection Tool"),
+                (Tool::Draw, ph::PENCIL_SIMPLE, "Draw Tool (Ctrl+D)"),
+                (Tool::Select, ph::CURSOR, "Selection Tool"),
+                (Tool::Paint, ph::PAINT_BRUSH, "Paint Tool"),
+                (Tool::Erase, ph::ERASER, "Erase Tool"),
+                (Tool::Envelope, ph::CHART_LINE, "Envelope Tool"),
+                (Tool::TimeSelection, ph::SELECTION, "Time Selection Tool"),
             ] {
                 if tool_btn(ui, glyph, tip, self.tool == tool, true, 22.0) {
                     self.set_tool(tool);
@@ -4616,7 +4697,7 @@ impl AlkaliApp {
             ui.separator();
             if tool_btn(
                 ui,
-                "\u{25ce} Get Media",
+                &format!("{} Get Media", ph::GLOBE),
                 "Get Media from the Web\u{2026}",
                 false,
                 false,
@@ -4624,9 +4705,23 @@ impl AlkaliApp {
             ) {
                 self.status = "Get Media is not available offline".into();
             }
-            tool_btn(ui, "News", "ACID News", false, false, 56.0);
+            tool_btn(
+                ui,
+                &format!("{} News", ph::NEWSPAPER),
+                "News",
+                false,
+                false,
+                56.0,
+            );
             ui.separator();
-            if tool_btn(ui, "?", "What's This Help (Shift+F1)", false, true, 22.0) {
+            if tool_btn(
+                ui,
+                ph::QUESTION,
+                "What's This Help (Shift+F1)",
+                false,
+                true,
+                22.0,
+            ) {
                 self.status = "What's This: hover any toolbar button for its tooltip".into();
             }
         });
@@ -4729,25 +4824,46 @@ impl AlkaliApp {
                     }
                 }
                 resp.on_hover_text("Horizontal scroll");
-                if tool_btn(ui, "+", "Zoom in time", false, true, 18.0) {
+                if tool_btn(
+                    ui,
+                    ph::MAGNIFYING_GLASS_PLUS,
+                    "Zoom in time",
+                    false,
+                    true,
+                    18.0,
+                ) {
                     self.act(ctx, "view.zoom_in");
                 }
-                if tool_btn(ui, "\u{2212}", "Zoom out time", false, true, 18.0) {
+                if tool_btn(
+                    ui,
+                    ph::MAGNIFYING_GLASS_MINUS,
+                    "Zoom out time",
+                    false,
+                    true,
+                    18.0,
+                ) {
                     self.act(ctx, "view.zoom_out");
                 }
-                if tool_btn(ui, "Q", "Zoom to Normal (F9)", false, true, 18.0) {
+                if tool_btn(
+                    ui,
+                    ph::MAGNIFYING_GLASS,
+                    "Zoom to Normal (F9)",
+                    false,
+                    true,
+                    18.0,
+                ) {
                     self.zoom = 1.0;
                     self.view_start = 0.0;
                 }
             });
             right.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if tool_btn(ui, "\u{25ce}", "Record", false, true, 26.0) {
+                if tool_btn(ui, ph::RECORD, "Record", false, true, 26.0) {
                     self.act(ctx, "transport.record");
                 }
                 if tool_btn(
                     ui,
-                    "\u{27f3}",
+                    ph::REPEAT,
                     "Loop Playback (Q)",
                     self.loop_enabled,
                     true,
@@ -4757,7 +4873,7 @@ impl AlkaliApp {
                 }
                 if tool_btn(
                     ui,
-                    "|\u{25b6}",
+                    ph::REWIND,
                     "Play from Start (Shift+Space)",
                     false,
                     true,
@@ -4767,7 +4883,7 @@ impl AlkaliApp {
                 }
                 if tool_btn(
                     ui,
-                    "\u{25b6}",
+                    ph::PLAY,
                     "Play (Space)",
                     self.player.is_some(),
                     true,
@@ -4777,7 +4893,7 @@ impl AlkaliApp {
                 }
                 if tool_btn(
                     ui,
-                    "||",
+                    ph::PAUSE,
                     "Pause (Enter)",
                     self.paused_beat.is_some(),
                     true,
@@ -4785,13 +4901,20 @@ impl AlkaliApp {
                 ) {
                     self.act(ctx, "transport.pause");
                 }
-                if tool_btn(ui, "\u{25a0}", "Stop (Esc)", false, true, 26.0) {
+                if tool_btn(ui, ph::STOP, "Stop (Esc)", false, true, 26.0) {
                     self.act(ctx, "transport.stop");
                 }
-                if tool_btn(ui, "\u{23ee}", "Go to Start (W)", false, true, 26.0) {
+                if tool_btn(ui, ph::SKIP_BACK, "Go to Start (W)", false, true, 26.0) {
                     self.act(ctx, "transport.go_start");
                 }
-                if tool_btn(ui, "\u{23ed}", "Go to End (Ctrl+End)", false, true, 26.0) {
+                if tool_btn(
+                    ui,
+                    ph::SKIP_FORWARD,
+                    "Go to End (Ctrl+End)",
+                    false,
+                    true,
+                    26.0,
+                ) {
                     self.act(ctx, "transport.go_end");
                 }
                 let pos = fmt_pos(self.playhead_beat(), self.time_sig_num, self.time_sig_den);
@@ -4812,6 +4935,38 @@ impl AlkaliApp {
                     });
             });
         });
+    }
+
+    /// Apply Preview/Master mute/solo/volume to the live player and
+    /// decay meter peaks (actual output signal; -Inf when stopped).
+    fn poll_output_meters(&mut self, ctx: &egui::Context) {
+        let (preview_gain, master_gain) = strip_gains(
+            self.preview_volume,
+            self.preview_muted,
+            self.preview_solo,
+            self.master_volume,
+            self.master_muted,
+            self.master_solo,
+        );
+        let decay = 0.82f32;
+        self.master_peak = (self.master_peak.0 * decay, self.master_peak.1 * decay);
+        self.preview_peak = (self.preview_peak.0 * decay, self.preview_peak.1 * decay);
+        if let Some(player) = &self.player {
+            player.set_gain(if self.player_is_preview {
+                preview_gain
+            } else {
+                master_gain
+            });
+            let (l, r) = player.take_peaks();
+            let slot = if self.player_is_preview {
+                &mut self.preview_peak
+            } else {
+                &mut self.master_peak
+            };
+            slot.0 = slot.0.max(l);
+            slot.1 = slot.1.max(r);
+            ctx.request_repaint();
+        }
     }
 
     fn status_bar_ui(&mut self, ui: &mut egui::Ui) {
@@ -4879,6 +5034,7 @@ impl AlkaliApp {
         muted: &mut bool,
         solo: &mut bool,
         light: bool,
+        level: (f32, f32),
     ) {
         let h = ui.available_height();
         ui.allocate_ui_with_layout(
@@ -4887,8 +5043,11 @@ impl AlkaliApp {
             |ui| {
                 ui.label(egui::RichText::new(name).strong());
                 ui.horizontal(|ui| {
-                    let m = egui::Button::selectable(*muted, "\u{00d8}")
-                        .min_size(egui::vec2(18.0, 16.0));
+                    let m = egui::Button::selectable(
+                        *muted,
+                        egui::RichText::new(ph::SPEAKER_X).size(13.0),
+                    )
+                    .min_size(egui::vec2(18.0, 16.0));
                     if ui.add(m).on_hover_text("Mute (Z)").clicked() {
                         *muted = !*muted;
                     }
@@ -4909,12 +5068,14 @@ impl AlkaliApp {
                     let bar =
                         egui::Rect::from_min_max(egui::pos2(*x, top), egui::pos2(x + 7.0, bottom));
                     painter.rect_filled(bar, 0.0, egui::Color32::from_rgb(0, 127, 42));
-                    let level = if *muted {
+                    // Live peak, dB-scaled: 0 dBFS top, -60 floor.
+                    let peak = if i == 0 { level.0 } else { level.1 };
+                    let frac = if peak <= 0.001 {
                         0.0
                     } else {
-                        (*volume).clamp(0.0, 1.0)
+                        ((20.0 * peak.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
                     };
-                    let lit_h = (bottom - top) * level * if i == 0 { 0.9 } else { 0.85 };
+                    let lit_h = (bottom - top) * frac;
                     if lit_h > 1.0 {
                         painter.rect_filled(
                             egui::Rect::from_min_max(
@@ -5001,7 +5162,7 @@ impl AlkaliApp {
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Mixer: 4").strong());
-                            if tool_btn(ui, "\u{00d7}", "Hide Mixer (Alt+3)", false, true, 18.0) {
+                            if tool_btn(ui, ph::X, "Hide Mixer (Alt+3)", false, true, 18.0) {
                                 self.show_mixer = false;
                             }
                         });
@@ -5017,6 +5178,7 @@ impl AlkaliApp {
                                 &mut self.preview_muted,
                                 &mut self.preview_solo,
                                 light,
+                                self.preview_peak,
                             );
                             Self::mixer_strip_ui(
                                 ui,
@@ -5025,6 +5187,7 @@ impl AlkaliApp {
                                 &mut self.master_muted,
                                 &mut self.master_solo,
                                 light,
+                                self.master_peak,
                             );
                         });
                     },
@@ -5040,7 +5203,7 @@ impl AlkaliApp {
         // Path combo row + preview buttons.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if tool_btn(ui, "\u{00d7}", "Hide Explorer (Alt+1)", false, true, 18.0) {
+            if tool_btn(ui, ph::X, "Hide Explorer (Alt+1)", false, true, 18.0) {
                 self.show_explorer = false;
             }
             let w = (avail.x - 360.0).max(200.0);
@@ -5050,19 +5213,19 @@ impl AlkaliApp {
                     .hint_text("Folder"),
             )
             .on_hover_text("Explorer folder");
-            if tool_btn(ui, "\u{2191}", "Up one folder", false, true, 22.0) {
+            if tool_btn(ui, ph::ARROW_UP, "Up one folder", false, true, 22.0) {
                 if let Some(parent) = std::path::Path::new(&self.explorer_dir).parent() {
                     self.explorer_dir = parent.to_string_lossy().into_owned();
                 }
             }
-            if tool_btn(ui, "\u{2026}", "Browse...", false, true, 22.0) {
+            if tool_btn(ui, ph::FOLDER_OPEN, "Browse...", false, true, 22.0) {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.explorer_dir = dir.to_string_lossy().into_owned();
                 }
             }
             if tool_btn(
                 ui,
-                "\u{25b6}",
+                ph::PLAY,
                 "Start Preview",
                 false,
                 self.explorer_selected.is_some(),
@@ -5070,10 +5233,10 @@ impl AlkaliApp {
             ) {
                 self.status = "Preview: use Preview in tempo/key below".into();
             }
-            if tool_btn(ui, "\u{25a0}", "Stop Preview", false, true, 22.0) {
+            if tool_btn(ui, ph::STOP, "Stop Preview", false, true, 22.0) {
                 self.player = None;
             }
-            tool_btn(ui, "\u{21bb}", "Auto Preview", false, false, 22.0);
+            tool_btn(ui, ph::ARROWS_CLOCKWISE, "Auto Preview", false, false, 22.0);
             if ui.button("Import audio...").clicked() {
                 self.import_audio_dialog();
             }
@@ -5312,7 +5475,7 @@ impl AlkaliApp {
                         ));
                         self.play_offset_beat = 0.0;
                         match alkali_engine::StreamingPlayer::start_mixer_with_settings(&self.ext.device.to_engine(), mixer, 0) {
-                            Ok(p) => { self.player = Some(p); self.status = "Previewing loop (Space stops)".into(); }
+                            Ok(p) => { self.player = Some(p); self.player_is_preview = true; self.status = "Previewing loop (Space stops)".into(); }
                             Err(e) => self.status = format!("Preview unavailable: {e}"),
                         }
                     }
@@ -5412,7 +5575,7 @@ impl AlkaliApp {
                     });
                 ui.add(egui::DragValue::new(&mut self.end_beat).range(1.0..=2048.0).suffix(" beats"));
                 ui.toggle_value(&mut self.loop_enabled, "Loop");
-                ui.toggle_value(&mut self.metronome, "Click");
+                ui.toggle_value(&mut self.metronome, format!("{} Click", ph::METRONOME));
                 ui.toggle_value(&mut self.show_timecode, "TC");
                 ui.toggle_value(&mut self.punch_enabled, "Punch");
                 if ui.toggle_value(&mut self.light_theme, "Light").changed() {
@@ -6007,6 +6170,7 @@ impl eframe::App for AlkaliApp {
         // Live edits (arrangement/FX/tempo/key/loop) swap in as a
         // debounced graph snapshot; no playback restart.
         self.poll_live_snapshot();
+        self.poll_output_meters(root_ui.ctx());
         if self.last_autosave.elapsed().as_secs() >= 60 {
             self.last_autosave = std::time::Instant::now();
             let _ = std::fs::write("alkali-autosave.json", self.snapshot());
@@ -7228,10 +7392,10 @@ impl eframe::App for AlkaliApp {
                     let kind_glyph = match track.kind.as_str() {
                         "oneshot" => "1",
                         "beatmapped" => "B",
-                        "midi" => "\u{266a}",
+                        "midi" => ph::PIANO_KEYS,
                         "bus" => "A",
                         "video" => "V",
-                        _ => "\u{27f3}",
+                        _ => ph::REPEAT,
                     };
                     painter.text(
                         chip.center() + egui::vec2(3.0, 2.0),
@@ -7324,8 +7488,8 @@ impl eframe::App for AlkaliApp {
                         painter.text(
                             fx_rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            "\u{229e}",
-                            egui::FontId::proportional(10.0),
+                            ph::FADERS,
+                            egui::FontId::proportional(12.0),
                             ink,
                         );
                         if ui
@@ -7342,11 +7506,11 @@ impl eframe::App for AlkaliApp {
                         egui::vec2(20.0, 15.0),
                     );
                     let bus_label = if track.kind == "midi" {
-                        format!("\u{266a}{}", track.midi_channel.max(0) + 1)
+                        format!("{}{}", ph::PIANO_KEYS, track.midi_channel.max(0) + 1)
                     } else if track.bus_target >= 0 {
-                        format!("\u{25ce}{}", track.bus_target + 1)
+                        format!("{}{}", ph::SPEAKER_HIGH, track.bus_target + 1)
                     } else {
-                        "\u{25ce}\u{25be}".into()
+                        format!("{}\u{25be}", ph::SPEAKER_HIGH)
                     };
                     painter.text(
                         bus_rect.center(),
@@ -7384,7 +7548,7 @@ impl eframe::App for AlkaliApp {
                     painter.text(
                         mute_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "\u{00d8}",
+                        ph::SPEAKER_X,
                         egui::FontId::proportional(12.0),
                         if track.muted {
                             egui::Color32::from_rgb(255, 255, 0)
@@ -7512,18 +7676,17 @@ impl eframe::App for AlkaliApp {
                                     .on_hover_text("Multipurpose fader (bus send)");
                             }
                             _ => {
-                                // Tapered fader: position^2 * 1.5, so -6 dB
-                                // (volume 0.5) sits right of centre; the
-                                // bottom of travel is -Inf, top is +12 dB
-                                // (volume ~4 is clamped by the 1.5 range
-                                // used elsewhere, so cap at 1.5).
-                                let mut pos = (track.volume / 1.5).sqrt().clamp(0.0, 1.0);
-                                if slider_ui
+                                // Tapered fader: -Inf..+12 dB, default
+                                // -6.0 dB (MIDI tracks 0). Double-click
+                                // resets to 0.0 dB as in the reference.
+                                let mut pos = volume_to_fader_pos(track.volume);
+                                let resp = slider_ui
                                     .add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false))
-                                    .on_hover_text("Multipurpose fader")
-                                    .changed()
-                                {
-                                    track.volume = 1.5 * pos * pos;
+                                    .on_hover_text("Multipurpose fader");
+                                if resp.double_clicked() {
+                                    track.volume = 1.0;
+                                } else if resp.changed() {
+                                    track.volume = fader_pos_to_volume(pos);
                                 }
                             }
                         }
@@ -7845,7 +8008,7 @@ impl eframe::App for AlkaliApp {
                 painter.text(
                     m_mute.center(),
                     egui::Align2::CENTER_CENTER,
-                    "\u{00d8}",
+                    ph::SPEAKER_X,
                     egui::FontId::proportional(12.0),
                     if self.master_muted {
                         egui::Color32::from_rgb(255, 255, 0)
@@ -8088,7 +8251,12 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         "Alkali",
         options,
-        Box::new(|_cc| Ok(Box::new(AlkaliApp::default()))),
+        Box::new(|cc| {
+            let mut fonts = egui::FontDefinitions::default();
+            egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+            cc.egui_ctx.set_fonts(fonts);
+            Ok(Box::new(AlkaliApp::default()))
+        }),
     )
 }
 
@@ -8255,6 +8423,32 @@ mod tests {
             samples,
             loop_meta: None,
         }
+    }
+
+    #[test]
+    fn fader_taper_range_and_default() {
+        assert_eq!(fader_pos_to_volume(0.0), 0.0);
+        assert!((20.0 * fader_pos_to_volume(1.0).log10() - 12.0).abs() < 0.01);
+        let pos = volume_to_fader_pos(10f32.powf(-6.0 / 20.0));
+        assert!((0.6..0.72).contains(&pos), "-6 dB pos {pos}");
+        for db in [-40.0f32, -20.0, -6.0, 0.0, 12.0] {
+            let vol = 10f32.powf(db / 20.0);
+            let back = fader_pos_to_volume(volume_to_fader_pos(vol));
+            assert!((20.0 * (back / vol).log10()).abs() < 0.05, "db {db}");
+        }
+    }
+
+    #[test]
+    fn strip_gain_mute_solo_semantics() {
+        assert_eq!(
+            strip_gains(0.5, false, false, 1.0, false, false),
+            (0.5, 1.0)
+        );
+        assert_eq!(strip_gains(0.5, true, false, 1.0, false, false), (0.0, 1.0));
+        assert_eq!(strip_gains(0.5, false, false, 1.0, true, false), (0.5, 0.0));
+        // Preview solo mutes master; master solo mutes preview.
+        assert_eq!(strip_gains(0.5, false, true, 1.0, false, false), (0.5, 0.0));
+        assert_eq!(strip_gains(0.5, false, false, 1.0, false, true), (0.0, 1.0));
     }
 
     #[test]

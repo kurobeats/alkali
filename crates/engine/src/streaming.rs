@@ -2,7 +2,7 @@
 //! [`BlockMixer`] (or any closure) into a wait-free SPSC ring (`rtrb`);
 //! the cpal callback only drains the ring — no allocation, no locks.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -1141,6 +1141,11 @@ pub struct RingDrainer {
     consumer: rtrb::Consumer<f32>,
     pub underrun_frames: Arc<AtomicUsize>,
     pub position_frames: Arc<AtomicUsize>,
+    /// Output gain (f32 bits), settable live from the GUI thread.
+    pub gain: Arc<AtomicU32>,
+    /// Peak |sample| since last read (f32 bits), per channel.
+    pub peak_l: Arc<AtomicU32>,
+    pub peak_r: Arc<AtomicU32>,
 }
 
 impl RingDrainer {
@@ -1149,12 +1154,18 @@ impl RingDrainer {
             consumer,
             underrun_frames: Arc::new(AtomicUsize::new(0)),
             position_frames: Arc::new(AtomicUsize::new(0)),
+            gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            peak_l: Arc::new(AtomicU32::new(0)),
+            peak_r: Arc::new(AtomicU32::new(0)),
         }
     }
 
     /// Fill interleaved output with `channels` per frame from stereo ring.
     pub fn drain_into(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
+        let gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
         let mut underruns = 0usize;
         let mut frames = 0usize;
         for chunk in out.chunks_mut(channels) {
@@ -1162,6 +1173,9 @@ impl RingDrainer {
             let r = self.consumer.pop().ok();
             match (l, r) {
                 (Some(l), Some(r)) => {
+                    let (l, r) = (l * gain, r * gain);
+                    peak_l = peak_l.max(l.abs());
+                    peak_r = peak_r.max(r.abs());
                     for (c, s) in chunk.iter_mut().enumerate() {
                         *s = if c == 0 { l } else { r };
                     }
@@ -1177,6 +1191,9 @@ impl RingDrainer {
             self.underrun_frames.fetch_add(underruns, Ordering::Relaxed);
         }
         self.position_frames.fetch_add(frames, Ordering::Relaxed);
+        // f32 bits order like magnitude for non-negative values.
+        self.peak_l.fetch_max(peak_l.to_bits(), Ordering::Relaxed);
+        self.peak_r.fetch_max(peak_r.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -1185,6 +1202,9 @@ pub struct StreamingPlayer {
     stop: Arc<AtomicBool>,
     underruns: Arc<AtomicUsize>,
     position: Arc<AtomicUsize>,
+    gain: Arc<AtomicU32>,
+    peak_l: Arc<AtomicU32>,
+    peak_r: Arc<AtomicU32>,
     pub sample_rate: u32,
     /// Settings this player was started with (requested, not
     /// necessarily honoured — see `sample_rate` for the actual rate).
@@ -1226,6 +1246,9 @@ impl StreamingPlayer {
         let mut drainer = RingDrainer::new(consumer);
         let underruns = drainer.underrun_frames.clone();
         let position = drainer.position_frames.clone();
+        let gain = drainer.gain.clone();
+        let peak_l = drainer.peak_l.clone();
+        let peak_r = drainer.peak_r.clone();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_prod = stop.clone();
@@ -1259,6 +1282,9 @@ impl StreamingPlayer {
             stop,
             underruns,
             position,
+            gain,
+            peak_l,
+            peak_r,
             sample_rate,
             settings: settings.clone(),
             producer_thread: Some(producer_thread),
@@ -1302,6 +1328,20 @@ impl StreamingPlayer {
     /// Frames consumed by the device since start.
     pub fn position_frames(&self) -> usize {
         self.position.load(Ordering::Relaxed)
+    }
+    /// Live output gain applied in the device callback.
+    pub fn set_gain(&self, gain: f32) {
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+    /// Peak level per channel since the last call (resets to 0).
+    pub fn take_peaks(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.peak_l.swap(0, Ordering::Relaxed)),
+            f32::from_bits(self.peak_r.swap(0, Ordering::Relaxed)),
+        )
     }
     pub fn underruns(&self) -> usize {
         self.underruns.load(Ordering::Relaxed)
