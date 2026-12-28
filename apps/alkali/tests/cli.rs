@@ -70,11 +70,21 @@ fn stereo_wav(frames: usize, freq: f64, amp: f32) -> Wav {
     for s in sine(frames, freq, amp) {
         samples.extend_from_slice(&[s, s]);
     }
-    Wav { sample_rate: SR, channels: 2, samples, loop_meta: None }
+    Wav {
+        sample_rate: SR,
+        channels: 2,
+        samples,
+        loop_meta: None,
+    }
 }
 
 fn mono_wav(frames: usize, freq: f64, amp: f32) -> Wav {
-    Wav { sample_rate: SR, channels: 1, samples: sine(frames, freq, amp), loop_meta: None }
+    Wav {
+        sample_rate: SR,
+        channels: 1,
+        samples: sine(frames, freq, amp),
+        loop_meta: None,
+    }
 }
 
 fn click_wav(bpm: f64, seconds: f64) -> Wav {
@@ -89,8 +99,7 @@ fn click_wav(bpm: f64, seconds: f64) -> Wav {
             let noise = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02;
             let since = (t - first).rem_euclid(period);
             let thump = if t >= first && since < 0.06 {
-                ((since * 2.0 * std::f64::consts::PI * 90.0).sin() * (1.0 - since / 0.06))
-                    as f32
+                ((since * 2.0 * std::f64::consts::PI * 90.0).sin() * (1.0 - since / 0.06)) as f32
                     * 0.8
             } else {
                 0.0
@@ -98,7 +107,12 @@ fn click_wav(bpm: f64, seconds: f64) -> Wav {
             (noise + thump).clamp(-1.0, 1.0)
         })
         .collect();
-    Wav { sample_rate: SR, channels: 1, samples, loop_meta: None }
+    Wav {
+        sample_rate: SR,
+        channels: 1,
+        samples,
+        loop_meta: None,
+    }
 }
 
 fn write_wav_file(path: &Path, wav: &Wav) {
@@ -110,7 +124,10 @@ fn rms(samples: &[f32]) -> f32 {
 }
 
 fn assert_finite(samples: &[f32], label: &str) {
-    assert!(samples.iter().all(|s| s.is_finite()), "{label} contains non-finite samples");
+    assert!(
+        samples.iter().all(|s| s.is_finite()),
+        "{label} contains non-finite samples"
+    );
 }
 
 fn legacy_guid(s: &str) -> [u8; 16] {
@@ -207,13 +224,20 @@ fn demo_renders_expected_durations_and_is_deterministic() {
         assert!(out.status.success(), "{label} failed: {}", stderr(out));
         assert!(stdout(out).contains("wrote "), "{label}: {}", stdout(out));
     }
-    assert!(stdout(&out_120a).contains("120 BPM"), "{}", stdout(&out_120a));
+    assert!(
+        stdout(&out_120a).contains("120 BPM"),
+        "{}",
+        stdout(&out_120a)
+    );
     assert!(stdout(&out_90).contains("90 BPM"), "{}", stdout(&out_90));
 
     let bytes_120a = fs::read(&path_120a).expect("read 120a output");
     let bytes_120b = fs::read(&path_120b).expect("read 120b output");
     let bytes_90 = fs::read(&path_90).expect("read 90 output");
-    assert_eq!(bytes_120a, bytes_120b, "demo renders must be byte-identical across runs");
+    assert_eq!(
+        bytes_120a, bytes_120b,
+        "demo renders must be byte-identical across runs"
+    );
     assert_ne!(bytes_120a, bytes_90, "90/2 render must differ from 120/0");
 
     let wav_120 = read_wav(&bytes_120a).expect("read 120 WAV");
@@ -225,7 +249,10 @@ fn demo_renders_expected_durations_and_is_deterministic() {
         wav_120.duration_seconds()
     );
     assert_finite(&wav_120.samples, "demo 120");
-    assert!(wav_120.samples.iter().all(|s| s.abs() <= 1.0), "120 samples bounded");
+    assert!(
+        wav_120.samples.iter().all(|s| s.abs() <= 1.0),
+        "120 samples bounded"
+    );
     assert!(rms(&wav_120.samples) > 0.01, "120 output silent");
 
     let wav_90 = read_wav(&bytes_90).expect("read 90 WAV");
@@ -237,7 +264,10 @@ fn demo_renders_expected_durations_and_is_deterministic() {
         wav_90.duration_seconds()
     );
     assert_finite(&wav_90.samples, "demo 90");
-    assert!(wav_90.samples.iter().all(|s| s.abs() <= 1.0), "90 samples bounded");
+    assert!(
+        wav_90.samples.iter().all(|s| s.abs() <= 1.0),
+        "90 samples bounded"
+    );
     assert!(rms(&wav_90.samples) > 0.01, "90 output silent");
 }
 
@@ -297,7 +327,11 @@ fn info_missing_or_invalid_wav_reports_message_without_crash() {
     let dir = TempDir::new("info-errors");
     let missing = dir.join("missing.wav");
     let out = run_cli(&["info", path_str(&missing)]);
-    assert!(!out.status.success(), "missing path should fail: {}", stderr(&out));
+    assert!(
+        !out.status.success(),
+        "missing path should fail: {}",
+        stderr(&out)
+    );
     assert!(stdout(&out).is_empty());
     let err = stderr(&out);
     assert!(err.contains("could not read WAV"), "{err}");
@@ -306,7 +340,11 @@ fn info_missing_or_invalid_wav_reports_message_without_crash() {
     let invalid = dir.join("invalid.wav");
     fs::write(&invalid, b"not a wave file").expect("write invalid file");
     let out = run_cli(&["info", path_str(&invalid)]);
-    assert!(!out.status.success(), "invalid WAV should fail: {}", stderr(&out));
+    assert!(
+        !out.status.success(),
+        "invalid WAV should fail: {}",
+        stderr(&out)
+    );
     assert!(stdout(&out).is_empty());
     let err = stderr(&out);
     assert!(err.contains("could not read WAV"), "{err}");
@@ -328,12 +366,20 @@ fn beatmap_detects_click_tempos_and_beats_count() {
             .unwrap_or_else(|| panic!("unexpected beatmap output: {s}"));
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         assert_eq!(tokens.get(1), Some(&"BPM"), "{s}");
-        let read_bpm: f64 = tokens[0].parse().unwrap_or_else(|_| panic!("bad BPM token: {s}"));
-        let beats_idx = tokens.iter().position(|t| *t == "beats").expect("beats token");
+        let read_bpm: f64 = tokens[0]
+            .parse()
+            .unwrap_or_else(|_| panic!("bad BPM token: {s}"));
+        let beats_idx = tokens
+            .iter()
+            .position(|t| *t == "beats")
+            .expect("beats token");
         let beats: usize = tokens[beats_idx - 1]
             .parse()
             .unwrap_or_else(|_| panic!("bad beats token: {s}"));
-        assert!((read_bpm - bpm).abs() < 2.0, "expected {bpm}, got {read_bpm}: {s}");
+        assert!(
+            (read_bpm - bpm).abs() < 2.0,
+            "expected {bpm}, got {read_bpm}: {s}"
+        );
         let expected_beats = 8.0 * bpm / 60.0;
         assert!(
             (beats as f64 - expected_beats).abs() <= 2.0,
@@ -356,7 +402,11 @@ fn beatmap_silence_reports_no_tempo_on_stderr() {
     write_wav_file(&path, &wav);
 
     let out = run_cli(&["beatmap", path_str(&path)]);
-    assert!(!out.status.success(), "silence should fail: {}", stderr(&out));
+    assert!(
+        !out.status.success(),
+        "silence should fail: {}",
+        stderr(&out)
+    );
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("found no tempo"), "{err}");
@@ -414,7 +464,10 @@ fn convert_mono_wav_to_wav_preserves_mono_current_behavior() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains("wrote "), "{}", stdout(&out));
     let result = read_wav(&fs::read(&out_wav).expect("read output")).expect("valid WAV");
-    assert_eq!(result.channels, 1, "current convert WAV branch preserves source channels");
+    assert_eq!(
+        result.channels, 1,
+        "current convert WAV branch preserves source channels"
+    );
     assert_eq!(result.sample_rate, SR);
     assert_eq!(result.frames(), wav.frames());
     assert!(rms(&result.samples) > 0.1, "output too quiet");
@@ -426,7 +479,11 @@ fn convert_missing_input_reports_error_and_creates_no_output() {
     let input = dir.join("missing.wav");
     let output = dir.join("out.flac");
     let out = run_cli(&["convert", path_str(&input), path_str(&output)]);
-    assert!(!out.status.success(), "missing input should fail: {}", stderr(&out));
+    assert!(
+        !out.status.success(),
+        "missing input should fail: {}",
+        stderr(&out)
+    );
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("could not read WAV"), "{err}");
@@ -442,7 +499,11 @@ fn import_legacy_prints_fixture_metadata_and_track_list() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let s = stdout(&out);
     assert!(s.contains("122.00 BPM, 4/4, 8 tracks"), "{s}");
-    assert_eq!(s.lines().filter(|l| l.starts_with("  track ")).count(), 8, "{s}");
+    assert_eq!(
+        s.lines().filter(|l| l.starts_with("  track ")).count(),
+        8,
+        "{s}"
+    );
     for expected in [
         "DESIGNER DANCE TOOLS hPROMO 01.WAV (29 events)",
         "DESIGNER DANCE TOOLS hPROMO 02.WAV (24 events)",
@@ -470,7 +531,10 @@ fn import_legacy_garbage_falls_back_to_media_references() {
     let out = run_cli(&["import-legacy", path_str(&path)]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let s = stdout(&out);
-    assert!(s.contains(&format!("{} bytes, 1 media references", bytes.len())), "{s}");
+    assert!(
+        s.contains(&format!("{} bytes, 1 media references", bytes.len())),
+        "{s}"
+    );
     assert!(s.contains("C:\\Loops\\drums.wav"), "{s}");
     assert!(!s.contains("BPM"), "{s}");
 }
@@ -501,7 +565,11 @@ fn render_legacy_renders_synthetic_single_track_project() {
         rendered.duration_seconds()
     );
     assert_finite(&rendered.samples, "rendered");
-    assert!(rms(&rendered.samples) > 0.05, "rendered output silent: {}", rms(&rendered.samples));
+    assert!(
+        rms(&rendered.samples) > 0.05,
+        "rendered output silent: {}",
+        rms(&rendered.samples)
+    );
 }
 
 #[test]
@@ -603,5 +671,9 @@ fn render_legacy_missing_or_invalid_project_fails_cleanly() {
     fs::write(&invalid, b"not a legacy project").unwrap();
     let out = run_cli(&["render-legacy", path_str(&invalid)]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("could not parse legacy project"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("could not parse legacy project"),
+        "{}",
+        stderr(&out)
+    );
 }

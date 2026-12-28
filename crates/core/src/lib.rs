@@ -88,8 +88,7 @@ impl TempoMap {
             Some(m) => m.bpm = bpm,
             None => {
                 self.markers.push(TempoMarker { beat, bpm });
-                self.markers
-                    .sort_by(|a, b| a.beat.total_cmp(&b.beat));
+                self.markers.sort_by(|a, b| a.beat.total_cmp(&b.beat));
             }
         }
     }

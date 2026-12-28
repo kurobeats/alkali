@@ -6,7 +6,7 @@ end with something playable.
 ## M0 — Skeleton (now)
 - [x] Workspace, layering, clean-room rules
 - [x] `core`: tempo map, key, loop types, paint model + tests
-- [ ] CI quality gates: tests run in CI; fmt/clippy steps are advisory (`|| true`)
+- [x] CI quality gates: fmt, clippy (-D warnings) and tests all blocking
 
 ## M1 — It makes sound
 - [x] WAV decode (16/24-bit, float), loop-metadata chunk parser/writer

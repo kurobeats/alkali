@@ -64,7 +64,11 @@ fn write_mp3_produces_nonempty_mpeg_audio_frames() {
     let samples = stereo_ramp(4_410); // 100 ms at 44.1 kHz stereo
     let bytes = write_mp3(&samples, 44_100, 128).unwrap();
     assert!(!bytes.is_empty());
-    assert!(bytes.len() > 100, "unexpectedly small output: {}", bytes.len());
+    assert!(
+        bytes.len() > 100,
+        "unexpectedly small output: {}",
+        bytes.len()
+    );
     assert_eq!(bytes[0], 0xFF, "expected MPEG frame sync");
     assert_eq!(bytes[1] & 0xE0, 0xE0, "expected MPEG frame sync");
 }
@@ -238,7 +242,10 @@ fn write_bwf_inserts_bext_before_data_truncates_desc_and_rewrites_riff_size() {
     assert_eq!(bytes.len(), 654 + samples.len() * 2);
     let body = &bytes[bext + 8..bext + 8 + 602];
     assert_eq!(&body[..256], &[b'A'; 256]);
-    assert!(body[256..346].iter().all(|&b| b == 0), "description not truncated");
+    assert!(
+        body[256..346].iter().all(|&b| b == 0),
+        "description not truncated"
+    );
     assert_eq!(le16(body, 346), 1, "BWF version field at spec offset 346");
 
     assert_eq!(le32(&bytes, data + 4) as usize, samples.len() * 2);
@@ -247,7 +254,10 @@ fn write_bwf_inserts_bext_before_data_truncates_desc_and_rewrites_riff_size() {
     assert_eq!(back.frames(), samples.len() / 2);
     assert!(back.loop_meta.is_none());
     for (expected, actual) in samples.iter().zip(&back.samples) {
-        assert!((expected - actual).abs() <= WRITE_TOL, "{expected} vs {actual}");
+        assert!(
+            (expected - actual).abs() <= WRITE_TOL,
+            "{expected} vs {actual}"
+        );
     }
 }
 
@@ -267,7 +277,11 @@ fn write_rf64_ds64_fields_data_marker_and_pcm_samples() {
     assert_eq!(le32(&bytes, 44), 0);
     assert_eq!(data_size64, (samples.len() * 2) as u64);
     assert_eq!(sample_count64, (samples.len() / 2) as u64);
-    assert_eq!(riff_size64, (bytes.len() - 8) as u64, "riffSize64 must match file length - 8");
+    assert_eq!(
+        riff_size64,
+        (bytes.len() - 8) as u64,
+        "riffSize64 must match file length - 8"
+    );
 
     assert_eq!(&bytes[48..52], b"fmt ");
     assert_eq!(le32(&bytes, 52), 16);
@@ -323,7 +337,10 @@ fn write_wav_multichannel_has_header_fields_and_reads_back_as_six_channels() {
     assert_eq!(back.samples.len(), samples.len());
     assert!(back.loop_meta.is_none());
     for (expected, actual) in samples.iter().zip(&back.samples) {
-        assert!((expected - actual).abs() <= 2.0 / 32_768.0, "{expected} vs {actual}");
+        assert!(
+            (expected - actual).abs() <= 2.0 / 32_768.0,
+            "{expected} vs {actual}"
+        );
     }
 }
 

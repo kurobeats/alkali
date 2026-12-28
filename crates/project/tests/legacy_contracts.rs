@@ -23,19 +23,45 @@ fn guid(s: &str) -> Guid {
     out
 }
 
-fn riff_guid() -> Guid { guid("66666972-912e-11cf-a5d6-28db04c10000") }
-fn list_guid() -> Guid { guid("7473696c-912f-11cf-a5d6-28db04c10000") }
-fn project_guid() -> Guid { guid("b28f2d5a-230f-11d2-86af-00c04f8edb8a") }
-fn track_list_form() -> Guid { guid("4d6c0747-2316-11d2-86b0-00c04f8edb8a") }
-fn track_form() -> Guid { guid("4d6c0748-2316-11d2-86b0-00c04f8edb8a") }
-fn event_list_form() -> Guid { guid("4d6c0749-2316-11d2-86b0-00c04f8edb8a") }
-fn event_guid() -> Guid { guid("168d206a-2321-11d2-86b0-00c04f8edb8a") }
-fn source_loop_guid() -> Guid { guid("5c538752-e345-4f78-83b8-551935b4c6f7") }
-fn timebase_form() -> Guid { guid("946739be-391a-4384-8785-38bda35f409a") }
-fn root_form() -> Guid { guid("11111111-1111-1111-1111-111111111111") }
-fn media_fallback_guid() -> Guid { guid("22222222-2222-2222-2222-222222222222") }
-fn nested_form() -> Guid { guid("33333333-3333-3333-3333-333333333333") }
-fn timebase_leaf_guid() -> Guid { guid("44444444-4444-4444-4444-444444444444") }
+fn riff_guid() -> Guid {
+    guid("66666972-912e-11cf-a5d6-28db04c10000")
+}
+fn list_guid() -> Guid {
+    guid("7473696c-912f-11cf-a5d6-28db04c10000")
+}
+fn project_guid() -> Guid {
+    guid("b28f2d5a-230f-11d2-86af-00c04f8edb8a")
+}
+fn track_list_form() -> Guid {
+    guid("4d6c0747-2316-11d2-86b0-00c04f8edb8a")
+}
+fn track_form() -> Guid {
+    guid("4d6c0748-2316-11d2-86b0-00c04f8edb8a")
+}
+fn event_list_form() -> Guid {
+    guid("4d6c0749-2316-11d2-86b0-00c04f8edb8a")
+}
+fn event_guid() -> Guid {
+    guid("168d206a-2321-11d2-86b0-00c04f8edb8a")
+}
+fn source_loop_guid() -> Guid {
+    guid("5c538752-e345-4f78-83b8-551935b4c6f7")
+}
+fn timebase_form() -> Guid {
+    guid("946739be-391a-4384-8785-38bda35f409a")
+}
+fn root_form() -> Guid {
+    guid("11111111-1111-1111-1111-111111111111")
+}
+fn media_fallback_guid() -> Guid {
+    guid("22222222-2222-2222-2222-222222222222")
+}
+fn nested_form() -> Guid {
+    guid("33333333-3333-3333-3333-333333333333")
+}
+fn timebase_leaf_guid() -> Guid {
+    guid("44444444-4444-4444-4444-444444444444")
+}
 
 fn pad8(buf: &mut Vec<u8>) {
     while buf.len() % 8 != 0 {
@@ -238,7 +264,8 @@ fn extract_strings_min_len_boundary() {
 
 #[test]
 fn extract_strings_utf16le_and_min_len_boundary() {
-    let bytes = utf16le_z("ab").into_iter()
+    let bytes = utf16le_z("ab")
+        .into_iter()
         .chain(utf16le_z("abc"))
         .chain(utf16le_z("abcd"))
         .collect::<Vec<u8>>();
@@ -438,15 +465,7 @@ fn timebase_tempo_rounds_usecond_value() {
 #[test]
 fn meter_disambiguation_denominator_first_both_legal_and_illegal() {
     fn parsed(first: u16, second: u16) -> (u16, u16) {
-        let data = project_with_extra(
-            44100,
-            120.0,
-            first,
-            second,
-            480,
-            &[basic_track(&[])],
-            &[],
-        );
+        let data = project_with_extra(44100, 120.0, first, second, 480, &[basic_track(&[])], &[]);
         let p = parse_legacy_project(&data).unwrap();
         (p.time_sig_num, p.time_sig_den)
     }
@@ -509,10 +528,7 @@ fn event_filtering_rejects_bad_lengths_positions_and_short_payloads() {
     let p = parse_legacy_project(&project_with_events(&events)).unwrap();
     assert_eq!(p.tracks[0].events.len(), 4);
     approx(p.tracks[0].events[0].position_beats, 0.0);
-    approx(
-        p.tracks[0].events[0].length_beats,
-        MAX_TICKS as f64 / 480.0,
-    );
+    approx(p.tracks[0].events[0].length_beats, MAX_TICKS as f64 / 480.0);
     approx(
         p.tracks[0].events[1].position_beats,
         MAX_TICKS as f64 / 480.0,
@@ -745,23 +761,23 @@ fn rejects_truncated_files() {
 
 #[test]
 fn rejects_project_payload_smaller_than_48_bytes() {
-    let short_project = leaf_raw(project_guid(), &project_payload(44100, 120.0, 4, 4, 480)[..40]);
+    let short_project = leaf_raw(
+        project_guid(),
+        &project_payload(44100, 120.0, 4, 4, 480)[..40],
+    );
     let data = root(
         root_form(),
-        &[
-            short_project,
-            list(track_list_form(), &[basic_track(&[])]),
-        ],
+        &[short_project, list(track_list_form(), &[basic_track(&[])])],
     );
     assert!(parse_legacy_project(&data).is_none());
 
-    let short_project = leaf_raw(project_guid(), &project_payload(44100, 120.0, 4, 4, 480)[..47]);
+    let short_project = leaf_raw(
+        project_guid(),
+        &project_payload(44100, 120.0, 4, 4, 480)[..47],
+    );
     let data = root(
         root_form(),
-        &[
-            short_project,
-            list(track_list_form(), &[basic_track(&[])]),
-        ],
+        &[short_project, list(track_list_form(), &[basic_track(&[])])],
     );
     assert!(parse_legacy_project(&data).is_none());
 }
@@ -841,8 +857,8 @@ fn deep_nesting_boundary_is_64_and_65_is_rejected() {
 // ---------------------------------------------------------------------
 
 fn fixture_bytes() -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/hybrid/Hybrid.acd");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hybrid/Hybrid.acd");
     std::fs::read(path).expect("read Hybrid.acd fixture")
 }
 
@@ -919,7 +935,10 @@ fn hybrid_fixture_representative_events_and_source_metadata() {
     assert_eq!(p.tracks[0].source_beats, Some(4.0));
     assert_eq!(p.tracks[0].root_note, None);
 
-    approx(p.tracks[1].source_tempo_bpm.unwrap(), 116.132_858_276_367_19);
+    approx(
+        p.tracks[1].source_tempo_bpm.unwrap(),
+        116.132_858_276_367_19,
+    );
     assert_eq!(p.tracks[1].root_note, Some(57));
 
     for midi_track in [2usize, 3, 6] {
@@ -932,10 +951,16 @@ fn hybrid_fixture_representative_events_and_source_metadata() {
     assert_eq!(p.tracks[4].source_beats, Some(8.0));
     assert_eq!(p.tracks[4].root_note, Some(52));
 
-    approx(p.tracks[5].source_tempo_bpm.unwrap(), 141.000_625_610_351_56);
+    approx(
+        p.tracks[5].source_tempo_bpm.unwrap(),
+        141.000_625_610_351_56,
+    );
     assert_eq!(p.tracks[5].root_note, Some(60));
 
-    approx(p.tracks[7].source_tempo_bpm.unwrap(), 118.401_184_082_031_25);
+    approx(
+        p.tracks[7].source_tempo_bpm.unwrap(),
+        118.401_184_082_031_25,
+    );
     assert_eq!(p.tracks[7].root_note, Some(57));
 
     assert!(p.tracks.iter().all(|t| !t.one_shot));
@@ -965,7 +990,8 @@ fn hybrid_fixture_referenced_media_finds_track_filenames() {
 
 #[test]
 fn referenced_media_dedupes_case_variants() {
-    let bytes = b"C:\\Loops\\Drums.WAV\0C:\\loops\\drums.wav\0C:\\Loops\\BASS.MID\0c:\\loops\\bass.mid\0";
+    let bytes =
+        b"C:\\Loops\\Drums.WAV\0C:\\loops\\drums.wav\0C:\\Loops\\BASS.MID\0c:\\loops\\bass.mid\0";
     assert_eq!(
         referenced_media(bytes),
         vec!["C:\\Loops\\Drums.WAV", "C:\\Loops\\BASS.MID"]

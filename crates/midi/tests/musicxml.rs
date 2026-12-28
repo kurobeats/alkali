@@ -1,7 +1,9 @@
 use alkali_midi::notes_to_musicxml;
 
 fn note_block(step: &str, alter: Option<i32>, octave: i32, duration: i32) -> String {
-    let alter = alter.map(|a| format!("<alter>{a}</alter>")).unwrap_or_default();
+    let alter = alter
+        .map(|a| format!("<alter>{a}</alter>"))
+        .unwrap_or_default();
     format!(
         "<note><pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration></note>"
     )
@@ -91,7 +93,10 @@ fn musicxml_sorts_notes_by_start_time() {
     let c = xml.find("<step>C</step>").expect("C note");
     let d = xml.find("<step>D</step>").expect("D note");
     let e = xml.find("<step>E</step>").expect("E note");
-    assert!(c < d && d < e, "notes should follow start order: {c}, {d}, {e}");
+    assert!(
+        c < d && d < e,
+        "notes should follow start order: {c}, {d}, {e}"
+    );
 }
 
 #[test]
@@ -115,9 +120,16 @@ fn musicxml_emits_forward_and_backup_for_note_timing() {
         &[("Timing".into(), vec![(2.0, 1.0, 60), (0.5, 2.0, 64)])],
         120.0,
     );
-    let initial_gap = xml.find("<forward><duration>2</duration></forward>").expect("initial gap");
+    let initial_gap = xml
+        .find("<forward><duration>2</duration></forward>")
+        .expect("initial gap");
     let note_e = xml.find("<step>E</step>").expect("E note");
-    let backup = xml.find("<backup><duration>2</duration></backup>").expect("overlap backup");
+    let backup = xml
+        .find("<backup><duration>2</duration></backup>")
+        .expect("overlap backup");
     let note_c = xml.find("<step>C</step>").expect("C note");
-    assert!(initial_gap < note_e && note_e < backup && backup < note_c, "{xml}");
+    assert!(
+        initial_gap < note_e && note_e < backup && backup < note_c,
+        "{xml}"
+    );
 }

@@ -127,10 +127,10 @@ fn parses_format1_multiple_tracks_with_first_tempo_and_max_beats() {
 #[test]
 fn parses_running_status_note_events() {
     let track = track(&[
-        note_on(0, 0, 60, 100),       // sets running status 0x90
-        ev(240, &[62, 100]),          // running note-on
-        ev(240, &[60, 0]),            // running note-off (vel 0)
-        ev(0, &[62, 0]),              // running note-off (vel 0)
+        note_on(0, 0, 60, 100), // sets running status 0x90
+        ev(240, &[62, 100]),    // running note-on
+        ev(240, &[60, 0]),      // running note-off (vel 0)
+        ev(0, &[62, 0]),        // running note-off (vel 0)
         eot(0),
     ]);
 
@@ -216,11 +216,7 @@ fn preserves_multiple_channels_including_channel_9() {
 
 #[test]
 fn enforces_minimum_note_length_for_zero_length_notes() {
-    let track = track(&[
-        note_on(0, 0, 60, 100),
-        note_off(0, 0, 60),
-        eot(0),
-    ]);
+    let track = track(&[note_on(0, 0, 60, 100), note_off(0, 0, 60), eot(0)]);
 
     let midi = parse_smf(&smf(0, DIV, &[track])).expect("valid SMF");
 

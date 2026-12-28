@@ -13,8 +13,18 @@ fn peak_dbfs_handles_empty_silence_full_scale_and_minus_six_db() {
     approx(peak_dbfs(&[0.0; 16]), -180.0, 1e-3, "silence");
     approx(peak_dbfs(&[-1.0, 0.0, 0.5, 1.0]), 0.0, 1e-6, "full scale");
     approx(peak_dbfs(&[1.0]), 0.0, 1e-6, "single full-scale sample");
-    approx(peak_dbfs(&[0.5, -0.5]), 20.0 * 0.5f32.log10(), 1e-4, "-6 dB");
-    approx(peak_dbfs(&[-0.5]), 20.0 * 0.5f32.log10(), 1e-4, "-6 dB negative");
+    approx(
+        peak_dbfs(&[0.5, -0.5]),
+        20.0 * 0.5f32.log10(),
+        1e-4,
+        "-6 dB",
+    );
+    approx(
+        peak_dbfs(&[-0.5]),
+        20.0 * 0.5f32.log10(),
+        1e-4,
+        "-6 dB negative",
+    );
 }
 
 #[test]
@@ -22,9 +32,24 @@ fn loudness_lufs_approx_handles_empty_and_constant_signals() {
     assert_eq!(loudness_lufs_approx(&[]), -70.0);
 
     let half = -0.691 + 10.0 * 0.25f32.log10();
-    approx(loudness_lufs_approx(&[0.5; 100]), half, 1e-4, "constant +0.5");
-    approx(loudness_lufs_approx(&[-0.5; 100]), half, 1e-4, "constant -0.5");
-    approx(loudness_lufs_approx(&[1.0; 16]), -0.691, 1e-3, "constant full scale");
+    approx(
+        loudness_lufs_approx(&[0.5; 100]),
+        half,
+        1e-4,
+        "constant +0.5",
+    );
+    approx(
+        loudness_lufs_approx(&[-0.5; 100]),
+        half,
+        1e-4,
+        "constant -0.5",
+    );
+    approx(
+        loudness_lufs_approx(&[1.0; 16]),
+        -0.691,
+        1e-3,
+        "constant full scale",
+    );
     approx(
         loudness_lufs_approx(&[0.0; 16]),
         -0.691 + 10.0 * 1e-12f32.log10(),

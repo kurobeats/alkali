@@ -8,7 +8,9 @@ use std::sync::Mutex;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct EnvGuard {
@@ -112,10 +114,7 @@ fn search_paths_without_home_keeps_system_dirs() {
 fn search_paths_splits_clap_path_and_ignores_empty_entries() {
     let _lock = env_lock();
     let home = TempDir::new("home-clap-path");
-    let _env = EnvGuard::set(
-        Some(home.path()),
-        Some("::/opt/clap-one::/opt/clap-two:"),
-    );
+    let _env = EnvGuard::set(Some(home.path()), Some("::/opt/clap-one::/opt/clap-two:"));
 
     let paths = search_paths();
 
@@ -142,7 +141,10 @@ fn find_bundles_resolves_files_and_bundle_dirs_and_ignores_others() {
     let foo = clap_dir.join("foo.clap");
     fs::write(&foo, b"bundle placeholder").unwrap();
 
-    let inner = clap_dir.join("bar.clap").join("Contents").join("x86_64-linux");
+    let inner = clap_dir
+        .join("bar.clap")
+        .join("Contents")
+        .join("x86_64-linux");
     fs::create_dir_all(&inner).unwrap();
     let libbar = inner.join("libbar.so");
     fs::write(&libbar, b"library placeholder").unwrap();
@@ -166,7 +168,10 @@ fn find_bundles_resolves_files_and_bundle_dirs_and_ignores_others() {
 
     let found = find_bundles();
 
-    assert!(found.windows(2).all(|pair| pair[0] <= pair[1]), "not sorted: {found:?}");
+    assert!(
+        found.windows(2).all(|pair| pair[0] <= pair[1]),
+        "not sorted: {found:?}"
+    );
     let mut expected = vec![foo.clone(), libbar.clone()];
     expected.sort();
     let local: Vec<PathBuf> = found
@@ -179,7 +184,9 @@ fn find_bundles_resolves_files_and_bundle_dirs_and_ignores_others() {
         assert!(!found.contains(path), "ignored file was returned: {path:?}");
     }
     assert!(
-        !found.iter().any(|path| path.file_name() == Some(OsStr::new("bar.clap"))),
+        !found
+            .iter()
+            .any(|path| path.file_name() == Some(OsStr::new("bar.clap"))),
         "bundle directory itself should not be returned"
     );
 }
@@ -197,7 +204,10 @@ fn find_bundles_handles_nonexistent_search_path() {
 
     let found = find_bundles();
 
-    assert!(found.windows(2).all(|pair| pair[0] <= pair[1]), "not sorted: {found:?}");
+    assert!(
+        found.windows(2).all(|pair| pair[0] <= pair[1]),
+        "not sorted: {found:?}"
+    );
     assert!(!found.iter().any(|path| path.starts_with(&missing)));
     assert!(!found.iter().any(|path| path.starts_with(home.path())));
 }

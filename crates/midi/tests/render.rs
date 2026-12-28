@@ -1,7 +1,13 @@
 use alkali_midi::{render, Note};
 
 fn note(start_beat: f64, length_beats: f64, pitch: u8, velocity: u8, channel: u8) -> Note {
-    Note { start_beat, length_beats, pitch, velocity, channel }
+    Note {
+        start_beat,
+        length_beats,
+        pitch,
+        velocity,
+        channel,
+    }
 }
 
 fn peak(samples: &[f32]) -> f32 {
@@ -121,6 +127,9 @@ fn render_bpm_controls_duration() {
     let fast = render(&[], 120.0, rate, 2.0);
     let slow = render(&[], 60.0, rate, 2.0);
 
-    assert_eq!(fast.len(), ((2.0 * 60.0 / 120.0 * rate as f64) as usize) * 2);
+    assert_eq!(
+        fast.len(),
+        ((2.0 * 60.0 / 120.0 * rate as f64) as usize) * 2
+    );
     assert_eq!(slow.len(), fast.len() * 2);
 }

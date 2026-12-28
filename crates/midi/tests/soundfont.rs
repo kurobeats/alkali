@@ -1,7 +1,13 @@
 use alkali_midi::{render_soundfont, Note};
 
 fn note(start_beat: f64, length_beats: f64, pitch: u8, velocity: u8, channel: u8) -> Note {
-    Note { start_beat, length_beats, pitch, velocity, channel }
+    Note {
+        start_beat,
+        length_beats,
+        pitch,
+        velocity,
+        channel,
+    }
 }
 
 #[test]
@@ -20,10 +26,7 @@ fn render_soundfont_renders_dls_fixture() {
     let font = std::fs::read(path).expect("read DLS fixture");
     // The fixture's single DLS instrument is bank 0 / program 0, so use a
     // melodic channel; channel 9 would look for GM drum bank 128.
-    let notes = [
-        note(0.0, 0.25, 36, 110, 0),
-        note(0.25, 0.25, 42, 110, 0),
-    ];
+    let notes = [note(0.0, 0.25, 36, 110, 0), note(0.25, 0.25, 42, 110, 0)];
 
     let audio = render_soundfont(&notes, &font, 120.0, 44_100, 1.0)
         .expect("DLS fixture should load and render");

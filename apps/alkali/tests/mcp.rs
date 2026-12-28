@@ -19,7 +19,9 @@ impl McpSession {
 
     fn spawn_with_clap(clap_dir: Option<&std::path::Path>) -> Self {
         let home = temp_path("home");
-        let clap = clap_dir.map(|p| p.to_path_buf()).unwrap_or_else(|| temp_path("clap"));
+        let clap = clap_dir
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| temp_path("clap"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_alkali"))
             .arg("mcp")
             .env("HOME", home)
@@ -32,7 +34,11 @@ impl McpSession {
             .expect("spawn alkali mcp");
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Self { child, stdin: Some(stdin), stdout }
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        }
     }
 
     fn send_line(&mut self, line: &str) {
@@ -55,7 +61,9 @@ impl McpSession {
     fn close(mut self) {
         self.stdin.take();
         let mut rest = String::new();
-        self.stdout.read_to_string(&mut rest).expect("read remaining stdout");
+        self.stdout
+            .read_to_string(&mut rest)
+            .expect("read remaining stdout");
         assert!(rest.trim().is_empty(), "unexpected extra output: {rest}");
         let status = self.child.wait().expect("wait for mcp server");
         assert!(status.success(), "mcp server exited with {status}");
@@ -91,7 +99,10 @@ fn call_tool_full(session: &mut McpSession, id: u64, name: &str, arguments: Valu
     }));
     let resp = session.recv();
     assert_eq!(resp["id"], id);
-    assert!(resp.get("error").is_none(), "unexpected protocol error: {resp}");
+    assert!(
+        resp.get("error").is_none(),
+        "unexpected protocol error: {resp}"
+    );
     resp["result"].clone()
 }
 
@@ -116,7 +127,9 @@ fn initialize_reports_protocol_capabilities_and_server_info() {
     assert!(resp["result"]["capabilities"]["tools"].is_object());
     assert_eq!(resp["result"]["serverInfo"]["name"], "alkali");
     assert_eq!(resp["result"]["serverInfo"]["version"], "0.1.0");
-    assert!(resp["result"]["instructions"].as_str().is_some_and(|s| s.contains("Alkali")));
+    assert!(resp["result"]["instructions"]
+        .as_str()
+        .is_some_and(|s| s.contains("Alkali")));
 
     // Protocol version negotiation echoes a supported requested version.
     session.send(&json!({
@@ -139,8 +152,15 @@ fn tools_list_exposes_complete_tool_schemas() {
     assert_eq!(
         names,
         vec![
-            "info", "beatmap", "convert", "demo", "render_legacy",
-            "scan_plugins", "scan_plugin", "import_legacy", "list_midi_ports"
+            "info",
+            "beatmap",
+            "convert",
+            "demo",
+            "render_legacy",
+            "scan_plugins",
+            "scan_plugin",
+            "import_legacy",
+            "list_midi_ports"
         ]
     );
     for tool in tools {
@@ -149,16 +169,41 @@ fn tools_list_exposes_complete_tool_schemas() {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
-    for name in ["info", "beatmap", "scan_plugin", "import_legacy", "render_legacy"] {
-        assert_eq!(tool(name)["inputSchema"]["required"], json!(["path"]), "{name}");
-        assert_eq!(tool(name)["inputSchema"]["properties"]["path"]["type"], "string");
+    for name in [
+        "info",
+        "beatmap",
+        "scan_plugin",
+        "import_legacy",
+        "render_legacy",
+    ] {
+        assert_eq!(
+            tool(name)["inputSchema"]["required"],
+            json!(["path"]),
+            "{name}"
+        );
+        assert_eq!(
+            tool(name)["inputSchema"]["properties"]["path"]["type"],
+            "string"
+        );
     }
-    assert_eq!(tool("convert")["inputSchema"]["required"], json!(["input", "output"]));
-    assert_eq!(tool("convert")["inputSchema"]["properties"]["bitrate_kbps"]["maximum"], 320);
+    assert_eq!(
+        tool("convert")["inputSchema"]["required"],
+        json!(["input", "output"])
+    );
+    assert_eq!(
+        tool("convert")["inputSchema"]["properties"]["bitrate_kbps"]["maximum"],
+        320
+    );
     assert!(tool("demo")["inputSchema"].get("required").is_none());
-    assert_eq!(tool("demo")["inputSchema"]["properties"]["bpm"]["default"], 120);
+    assert_eq!(
+        tool("demo")["inputSchema"]["properties"]["bpm"]["default"],
+        120
+    );
     assert_eq!(tool("scan_plugins")["inputSchema"]["properties"], json!({}));
-    assert_eq!(tool("list_midi_ports")["inputSchema"]["properties"], json!({}));
+    assert_eq!(
+        tool("list_midi_ports")["inputSchema"]["properties"],
+        json!({})
+    );
     session.close();
 }
 
@@ -228,8 +273,14 @@ fn info_reports_wav_metadata_and_read_errors() {
     );
     assert_eq!(tagged_result["structuredContent"]["sample_rate"], 44_100);
     assert_eq!(tagged_result["structuredContent"]["channels"], 2);
-    assert_eq!(tagged_result["structuredContent"]["loop_metadata"]["root_note"], 45);
-    assert_eq!(tagged_result["structuredContent"]["loop_metadata"]["tempo"], 120.0);
+    assert_eq!(
+        tagged_result["structuredContent"]["loop_metadata"]["root_note"],
+        45
+    );
+    assert_eq!(
+        tagged_result["structuredContent"]["loop_metadata"]["tempo"],
+        120.0
+    );
 
     let invalid_text = call_tool(
         &mut session,
@@ -260,7 +311,12 @@ fn write_click_wav(path: &PathBuf, seconds: usize) {
         samples.push(v);
         samples.push(v);
     }
-    let wav = Wav { sample_rate, channels: 2, samples, loop_meta: None };
+    let wav = Wav {
+        sample_rate,
+        channels: 2,
+        samples,
+        loop_meta: None,
+    };
     std::fs::write(path, write_wav(&wav)).unwrap();
 }
 
@@ -295,7 +351,13 @@ fn beatmap_detects_click_track_and_reports_silence() {
         json!({"path": click_path.to_str().unwrap()}),
     );
     assert!((click_result["structuredContent"]["bpm"].as_f64().unwrap() - 120.0).abs() < 2.0);
-    assert!(click_result["structuredContent"]["beats"].as_array().unwrap().len() > 4);
+    assert!(
+        click_result["structuredContent"]["beats"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 4
+    );
 
     let silence_result = call_tool_full(
         &mut session,
@@ -320,8 +382,8 @@ fn scan_plugins_returns_no_plugins_in_isolated_environment() {
 
 #[test]
 fn import_legacy_returns_fixture_media_and_missing_file_error() {
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/hybrid/Hybrid.acd");
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hybrid/Hybrid.acd");
     let missing_path = temp_path("missing.acd");
     let _ = std::fs::remove_file(&missing_path);
 
@@ -338,8 +400,14 @@ fn import_legacy_returns_fixture_media_and_missing_file_error() {
     assert_eq!(structured["time_sig_num"], 4);
     assert_eq!(structured["time_sig_den"], 4);
     assert_eq!(structured["tracks"].as_array().unwrap().len(), 8);
-    assert_eq!(structured["tracks"][0]["media_path"], "DESIGNER DANCE TOOLS hPROMO 01.WAV");
-    assert_eq!(structured["tracks"][0]["events"].as_array().unwrap().len(), 29);
+    assert_eq!(
+        structured["tracks"][0]["media_path"],
+        "DESIGNER DANCE TOOLS hPROMO 01.WAV"
+    );
+    assert_eq!(
+        structured["tracks"][0]["events"].as_array().unwrap().len(),
+        29
+    );
     let lines: Vec<&str> = text.lines().collect();
     assert!(
         lines
@@ -351,8 +419,14 @@ fn import_legacy_returns_fixture_media_and_missing_file_error() {
         lines.iter().any(|l| l.ends_with("Hybrid Drums.mid")),
         "{text}"
     );
-    assert!(lines.iter().any(|l| l.to_lowercase().ends_with(".wav")), "{text}");
-    assert!(lines.iter().any(|l| l.to_lowercase().ends_with(".mid")), "{text}");
+    assert!(
+        lines.iter().any(|l| l.to_lowercase().ends_with(".wav")),
+        "{text}"
+    );
+    assert!(
+        lines.iter().any(|l| l.to_lowercase().ends_with(".mid")),
+        "{text}"
+    );
 
     let missing_text = call_tool(
         &mut session,
@@ -379,7 +453,10 @@ fn protocol_errors_and_notifications_are_handled() {
     let resp = session.recv();
     assert_eq!(resp["id"], 50);
     assert_eq!(resp["error"]["code"], -32602);
-    assert!(resp["error"]["message"].as_str().unwrap().contains("unknown tool: bogus"));
+    assert!(resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown tool: bogus"));
 
     // Parse error -> id null error (-32700).
     session.send_line("{ this is not json");
@@ -437,7 +514,6 @@ fn protocol_errors_and_notifications_are_handled() {
     session.close();
 }
 
-
 fn write_sine_wav(path: &PathBuf, frames: usize) {
     let samples: Vec<f32> = (0..frames)
         .flat_map(|i| {
@@ -445,7 +521,12 @@ fn write_sine_wav(path: &PathBuf, frames: usize) {
             [v, v]
         })
         .collect();
-    let wav = Wav { sample_rate: 44_100, channels: 2, samples, loop_meta: None };
+    let wav = Wav {
+        sample_rate: 44_100,
+        channels: 2,
+        samples,
+        loop_meta: None,
+    };
     std::fs::write(path, write_wav(&wav)).unwrap();
 }
 
@@ -476,7 +557,11 @@ fn convert_produces_supported_formats_and_reports_errors() {
         assert_eq!(result["structuredContent"]["format"], format);
         assert!(result["structuredContent"]["bytes"].as_u64().unwrap() > 0);
         let bytes = std::fs::read(&output).unwrap();
-        assert!(bytes.starts_with(magic), "{name}: bad magic {:02x?}", &bytes[..bytes.len().min(4)]);
+        assert!(
+            bytes.starts_with(magic),
+            "{name}: bad magic {:02x?}",
+            &bytes[..bytes.len().min(4)]
+        );
         if name == "out.bwf" {
             assert!(bytes.windows(4).any(|w| w == b"bext"));
         }
@@ -496,7 +581,10 @@ fn convert_produces_supported_formats_and_reports_errors() {
         json!({"input": temp_path("missing.wav").to_str().unwrap(), "output": temp_path("x.flac").to_str().unwrap()}),
     );
     assert_eq!(missing["isError"], true);
-    assert!(missing["content"][0]["text"].as_str().unwrap().contains("could not read"));
+    assert!(missing["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("could not read"));
 
     let unsupported = call_tool_full(
         &mut session,
@@ -505,7 +593,10 @@ fn convert_produces_supported_formats_and_reports_errors() {
         json!({"input": input.to_str().unwrap(), "output": temp_path("out.unknown").to_str().unwrap()}),
     );
     assert_eq!(unsupported["isError"], true);
-    assert!(unsupported["content"][0]["text"].as_str().unwrap().contains("unsupported output format"));
+    assert!(unsupported["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported output format"));
 
     session.send(&json!({
         "jsonrpc": "2.0", "id": 72, "method": "tools/call",
@@ -535,7 +626,11 @@ fn demo_renders_wav_and_validates_arguments() {
     let wav = read_wav(&std::fs::read(&output).unwrap()).expect("valid demo wav");
     assert_eq!((wav.sample_rate, wav.channels), (44_100, 2));
     let expected = 32.0 * 60.0 / 800.0;
-    assert!((wav.duration_seconds() - expected).abs() < 0.05, "{}", wav.duration_seconds());
+    assert!(
+        (wav.duration_seconds() - expected).abs() < 0.05,
+        "{}",
+        wav.duration_seconds()
+    );
     assert!(wav.samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     assert!(wav.samples.iter().any(|s| s.abs() > 0.01));
     let _ = std::fs::remove_file(&output);
@@ -568,13 +663,17 @@ fn legacy_node(guid: &str, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&legacy_guid(guid));
     out.extend_from_slice(&((24 + payload.len()) as u64).to_le_bytes());
     out.extend_from_slice(payload);
-    while out.len() % 8 != 0 { out.push(0); }
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
     out
 }
 
 fn legacy_list_node(form: &str, children: &[Vec<u8>]) -> Vec<u8> {
     let mut payload = legacy_guid(form).to_vec();
-    for child in children { payload.extend_from_slice(child); }
+    for child in children {
+        payload.extend_from_slice(child);
+    }
     legacy_node("7473696c-912f-11cf-a5d6-28db04c10000", &payload)
 }
 
@@ -589,7 +688,9 @@ fn synthetic_legacy_project(bpm: f64, media: &str, length_beats: i64) -> Vec<u8>
     let project = legacy_node("b28f2d5a-230f-11d2-86af-00c04f8edb8a", &meta);
 
     let mut media_payload = Vec::new();
-    for unit in media.encode_utf16() { media_payload.extend_from_slice(&unit.to_le_bytes()); }
+    for unit in media.encode_utf16() {
+        media_payload.extend_from_slice(&unit.to_le_bytes());
+    }
     media_payload.extend_from_slice(&[0, 0]);
     let record = legacy_node("4d6c0749-2316-11d2-86b0-00c04f8edb8a", &media_payload);
 
@@ -629,13 +730,23 @@ fn render_legacy_renders_project_and_reports_errors() {
         json!({"path": project.to_str().unwrap(), "output": output.to_str().unwrap()}),
     );
     assert!(result.get("isError").is_none(), "{result}");
-    assert_eq!(result["structuredContent"]["project"], project.to_str().unwrap());
-    assert_eq!(result["structuredContent"]["output"], output.to_str().unwrap());
+    assert_eq!(
+        result["structuredContent"]["project"],
+        project.to_str().unwrap()
+    );
+    assert_eq!(
+        result["structuredContent"]["output"],
+        output.to_str().unwrap()
+    );
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Rendered"), "{text}");
     let wav = read_wav(&std::fs::read(&output).unwrap()).expect("valid rendered wav");
     assert_eq!((wav.sample_rate, wav.channels), (44_100, 2));
-    assert!((wav.duration_seconds() - 0.5).abs() < 0.05, "{}", wav.duration_seconds());
+    assert!(
+        (wav.duration_seconds() - 0.5).abs() < 0.05,
+        "{}",
+        wav.duration_seconds()
+    );
     assert!(wav.samples.iter().any(|s| s.abs() > 0.01));
 
     let missing = call_tool_full(
@@ -645,7 +756,10 @@ fn render_legacy_renders_project_and_reports_errors() {
         json!({"path": dir.join("missing.acd").to_str().unwrap()}),
     );
     assert_eq!(missing["isError"], true);
-    assert!(missing["content"][0]["text"].as_str().unwrap().contains("could not read"));
+    assert!(missing["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("could not read"));
 
     let invalid = dir.join("invalid.acd");
     std::fs::write(&invalid, b"not a project").unwrap();
@@ -656,7 +770,10 @@ fn render_legacy_renders_project_and_reports_errors() {
         json!({"path": invalid.to_str().unwrap()}),
     );
     assert_eq!(bad["isError"], true);
-    assert!(bad["content"][0]["text"].as_str().unwrap().contains("could not parse"));
+    assert!(bad["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("could not parse"));
 
     session.close();
     let _ = std::fs::remove_dir_all(&dir);
@@ -672,9 +789,24 @@ fn scan_plugin_and_scan_plugins_report_errors_and_skips() {
     let mut session = McpSession::spawn_with_clap(Some(&dir));
     let scan = call_tool_full(&mut session, 100, "scan_plugins", json!({}));
     assert_eq!(scan["structuredContent"]["discovered"], 1);
-    assert_eq!(scan["structuredContent"]["plugins"].as_array().unwrap().len(), 0);
-    assert_eq!(scan["structuredContent"]["skipped"].as_array().unwrap().len(), 1);
-    assert!(scan["content"][0]["text"].as_str().unwrap().contains("skipped (crashed or failed)"));
+    assert_eq!(
+        scan["structuredContent"]["plugins"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        scan["structuredContent"]["skipped"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(scan["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("skipped (crashed or failed)"));
 
     let missing = call_tool_full(
         &mut session,

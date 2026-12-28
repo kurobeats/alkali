@@ -18,7 +18,12 @@ pub fn search_paths() -> Vec<PathBuf> {
         paths.push(PathBuf::from(home).join(".clap"));
     }
     if let Ok(extra) = std::env::var("CLAP_PATH") {
-        paths.extend(extra.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+        paths.extend(
+            extra
+                .split(':')
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        );
     }
     if std::env::var_os("ALKALI_CLAP_IGNORE_SYSTEM").is_none() {
         paths.push(PathBuf::from("/usr/lib/clap"));
@@ -46,8 +51,15 @@ pub fn find_bundles() -> Vec<PathBuf> {
                                 for lib in libs.flatten() {
                                     let lib_path = lib.path();
                                     let is_lib = lib_path.is_file()
-                                        && lib_path.extension().and_then(|e| e.to_str())
-                                            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "so" | "dylib" | "dll"));
+                                        && lib_path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .is_some_and(|e| {
+                                                matches!(
+                                                    e.to_ascii_lowercase().as_str(),
+                                                    "so" | "dylib" | "dll"
+                                                )
+                                            });
                                     if is_lib {
                                         found.push(lib_path);
                                     }
@@ -72,22 +84,21 @@ pub fn describe_bundle(path: &PathBuf) -> Result<Vec<PluginInfo>, String> {
     for descriptor in factory.plugin_descriptors() {
         infos.push(PluginInfo {
             path: path.clone(),
-            id: descriptor.id().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-            name: descriptor.name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-            vendor: descriptor.vendor().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            id: descriptor
+                .id()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            name: descriptor
+                .name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            vendor: descriptor
+                .vendor()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         });
     }
     Ok(infos)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn search_paths_include_home() {
-        assert!(search_paths().iter().any(|p| p.ends_with(".clap")));
-    }
 }
 
 struct AlkaliHostShared;
@@ -147,7 +158,9 @@ pub fn process_stereo_automated(
         min_frames_count: 1,
         max_frames_count: BLOCK as u32,
     };
-    let stopped = instance.activate(|_, _| (), config).map_err(|e| e.to_string())?;
+    let stopped = instance
+        .activate(|_, _| (), config)
+        .map_err(|e| e.to_string())?;
     let mut processor = stopped.start_processing().map_err(|e| e.to_string())?;
 
     let frames = samples.len() / 2;
@@ -171,10 +184,19 @@ pub fn process_stereo_automated(
         let mut out_r = vec![0.0f32; n];
         {
             let param_events: Vec<ParamValueEvent> = match automation {
-                Some((param_id, points)) => points.iter()
+                Some((param_id, points)) => points
+                    .iter()
                     .filter(|(frame, _)| *frame >= pos && *frame < pos + n)
-                    .filter_map(|(frame, value)| ClapId::from_raw(param_id)
-                        .map(|id| ParamValueEvent::new((frame - pos) as u32, id, Pckn::match_all(), *value)))
+                    .filter_map(|(frame, value)| {
+                        ClapId::from_raw(param_id).map(|id| {
+                            ParamValueEvent::new(
+                                (frame - pos) as u32,
+                                id,
+                                Pckn::match_all(),
+                                *value,
+                            )
+                        })
+                    })
                     .collect(),
                 None => Vec::new(),
             };
@@ -183,17 +205,28 @@ pub fn process_stereo_automated(
             let input_audio = input_ports.with_input_buffers([AudioPortBuffer {
                 latency: 0,
                 channels: AudioPortBufferType::f32_input_only(
-                    [&mut in_l, &mut in_r].into_iter().map(|b| InputChannel::variable(b)),
+                    [&mut in_l, &mut in_r]
+                        .into_iter()
+                        .map(InputChannel::variable),
                 ),
             }]);
             let mut output_audio = output_ports.with_output_buffers([AudioPortBuffer {
                 latency: 0,
                 channels: AudioPortBufferType::f32_output_only(
-                    [&mut out_l, &mut out_r].into_iter().map(|b| b.as_mut_slice()),
+                    [&mut out_l, &mut out_r]
+                        .into_iter()
+                        .map(|b| b.as_mut_slice()),
                 ),
             }]);
             processor
-                .process(&input_audio, &mut output_audio, &input_events, &mut output_events, None, None)
+                .process(
+                    &input_audio,
+                    &mut output_audio,
+                    &input_events,
+                    &mut output_events,
+                    None,
+                    None,
+                )
                 .map_err(|e| e.to_string())?;
         }
         for i in 0..n {
@@ -222,14 +255,19 @@ pub fn list_params(path: &PathBuf, plugin_id: &str) -> Result<Vec<ParamInfo>, St
     use clack_extensions::params::{ParamInfoBuffer, PluginParams};
     let entry = unsafe { PluginEntry::load(path) }.map_err(|e| e.to_string())?;
     let factory = entry.get_plugin_factory().ok_or("no plug-in factory")?;
-    let descriptor = factory.plugin_descriptors()
+    let descriptor = factory
+        .plugin_descriptors()
         .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id))
         .ok_or("plug-in not in bundle")?;
     let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
     let mut instance = PluginInstance::<AlkaliHost>::new(
-        |_| AlkaliHostShared, |_| (), &entry,
-        descriptor.id().ok_or("no id")?, &host_info,
-    ).map_err(|e| e.to_string())?;
+        |_| AlkaliHostShared,
+        |_| (),
+        &entry,
+        descriptor.id().ok_or("no id")?,
+        &host_info,
+    )
+    .map_err(|e| e.to_string())?;
     let handle = instance.plugin_handle();
     let Some(params) = handle.get_extension::<PluginParams>() else {
         return Ok(Vec::new());
@@ -242,7 +280,9 @@ pub fn list_params(path: &PathBuf, plugin_id: &str) -> Result<Vec<ParamInfo>, St
             out.push(ParamInfo {
                 id: info.id.get(),
                 name: String::from_utf8_lossy(info.name).into_owned(),
-                min: info.min_value, max: info.max_value, default: info.default_value,
+                min: info.min_value,
+                max: info.max_value,
+                default: info.default_value,
             });
         }
     }
@@ -256,7 +296,10 @@ pub fn scan_vst3() -> Vec<String> {
         Err(_) => return Vec::new(),
     };
     match host.discover_plugins() {
-        Ok(infos) => infos.iter().map(|i| format!("{} ({})", i.name, i.path.display())).collect(),
+        Ok(infos) => infos
+            .iter()
+            .map(|i| format!("{} ({})", i.name, i.path.display()))
+            .collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -283,7 +326,9 @@ pub fn process_vst3_stereo(
             buffers.inputs[0][i] = samples[(pos + i) * 2];
             buffers.inputs[1][i] = samples[(pos + i) * 2 + 1];
         }
-        plugin.process_audio(&mut buffers).map_err(|e| e.to_string())?;
+        plugin
+            .process_audio(&mut buffers)
+            .map_err(|e| e.to_string())?;
         for i in 0..n {
             out[(pos + i) * 2] = buffers.outputs[0][i];
             out[(pos + i) * 2 + 1] = buffers.outputs[1][i];
@@ -296,16 +341,32 @@ pub fn process_vst3_stereo(
 /// Plug-in latency in samples (for delay compensation).
 pub fn plugin_latency(path: &PathBuf, plugin_id: &str) -> u32 {
     use clack_extensions::latency::PluginLatency;
-    let Ok(entry) = (unsafe { PluginEntry::load(path) }) else { return 0 };
-    let Some(factory) = entry.get_plugin_factory() else { return 0 };
-    let Some(descriptor) = factory.plugin_descriptors()
-        .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id)) else { return 0 };
-    let Ok(host_info) = HostInfo::new("Alkali", "Alkali", "", "0.1.0") else { return 0 };
+    let Ok(entry) = (unsafe { PluginEntry::load(path) }) else {
+        return 0;
+    };
+    let Some(factory) = entry.get_plugin_factory() else {
+        return 0;
+    };
+    let Some(descriptor) = factory
+        .plugin_descriptors()
+        .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id))
+    else {
+        return 0;
+    };
+    let Ok(host_info) = HostInfo::new("Alkali", "Alkali", "", "0.1.0") else {
+        return 0;
+    };
     let Some(id) = descriptor.id() else { return 0 };
-    let Ok(mut instance) = PluginInstance::<AlkaliHost>::new(
-        |_| AlkaliHostShared, |_| (), &entry, id, &host_info) else { return 0 };
+    let Ok(mut instance) =
+        PluginInstance::<AlkaliHost>::new(|_| AlkaliHostShared, |_| (), &entry, id, &host_info)
+    else {
+        return 0;
+    };
     let handle = instance.plugin_handle();
-    handle.get_extension::<PluginLatency>().map(|l| l.get(&handle)).unwrap_or(0)
+    handle
+        .get_extension::<PluginLatency>()
+        .map(|l| l.get(&handle))
+        .unwrap_or(0)
 }
 
 /// Open a plug-in's native editor in its own X11 window (Linux).
@@ -320,18 +381,27 @@ pub fn open_editor(path: &PathBuf, plugin_id: &str) -> Result<String, String> {
 
     let entry = unsafe { PluginEntry::load(path) }.map_err(|e| e.to_string())?;
     let factory = entry.get_plugin_factory().ok_or("no factory")?;
-    let descriptor = factory.plugin_descriptors()
+    let descriptor = factory
+        .plugin_descriptors()
         .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id))
         .ok_or("plug-in not in bundle")?;
     let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
     let mut instance = PluginInstance::<AlkaliHost>::new(
-        |_| AlkaliHostShared, |_| (), &entry,
-        descriptor.id().ok_or("no id")?, &host_info,
-    ).map_err(|e| e.to_string())?;
+        |_| AlkaliHostShared,
+        |_| (),
+        &entry,
+        descriptor.id().ok_or("no id")?,
+        &host_info,
+    )
+    .map_err(|e| e.to_string())?;
     let handle = instance.plugin_handle();
-    let gui = handle.get_extension::<PluginGui>()
+    let gui = handle
+        .get_extension::<PluginGui>()
         .ok_or("plug-in has no GUI extension (use generic editor)")?;
-    let config = GuiConfiguration { api_type: GuiApiType::X11, is_floating: false };
+    let config = GuiConfiguration {
+        api_type: GuiApiType::X11,
+        is_floating: false,
+    };
     if !gui.is_api_supported(&handle, config) {
         return Err("plug-in GUI does not support X11 embedding".into());
     }
@@ -340,14 +410,31 @@ pub fn open_editor(path: &PathBuf, plugin_id: &str) -> Result<String, String> {
     let screen = &conn.setup().roots[screen_num];
     let win = conn.generate_id().map_err(|e| e.to_string())?;
     conn.create_window(
-        x11rb::COPY_DEPTH_FROM_PARENT, win, screen.root,
-        100, 100, 640, 480, 0,
-        WindowClass::INPUT_OUTPUT, screen.root_visual,
-        &CreateWindowAux::new().background_pixel(screen.black_pixel)
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        win,
+        screen.root,
+        100,
+        100,
+        640,
+        480,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(screen.black_pixel)
             .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
-    ).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
-    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME,
-        AtomEnum::STRING, b"Alkali plug-in editor").map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| e.to_string())?
+    .check()
+    .map_err(|e| e.to_string())?;
+    conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        b"Alkali plug-in editor",
+    )
+    .map_err(|e| e.to_string())?;
     conn.map_window(win).map_err(|e| e.to_string())?;
     conn.flush().map_err(|e| e.to_string())?;
     let window = Window::from_generic_ptr(GuiApiType::X11, win as usize as *mut std::ffi::c_void);
@@ -357,14 +444,22 @@ pub fn open_editor(path: &PathBuf, plugin_id: &str) -> Result<String, String> {
     // Instance must outlive the editor window; leak it for the session
     // (closing Alkali reclaims it). Connection pumped on a thread.
     std::mem::forget(instance);
-    std::thread::spawn(move || {
-        loop {
-            match conn.wait_for_event() {
-                Ok(x11rb::protocol::Event::DestroyNotify(_)) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
+    std::thread::spawn(move || loop {
+        match conn.wait_for_event() {
+            Ok(x11rb::protocol::Event::DestroyNotify(_)) => break,
+            Ok(_) => {}
+            Err(_) => break,
         }
     });
     Ok("editor window opened".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_paths_include_home() {
+        assert!(search_paths().iter().any(|p| p.ends_with(".clap")));
+    }
 }

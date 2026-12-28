@@ -133,8 +133,8 @@ fn time_stretch_stereo_does_not_bleed_between_channels() {
     let stereo: Vec<f32> = left.iter().flat_map(|&s| [s, 0.0]).collect();
     let out = time_stretch(&stereo, 2, 1.25);
     assert_eq!(out.len() % 2, 0);
-    assert!(out.chunks_exact(2).all(|p| p[1] == 0.0));
-    let left_out: Vec<f32> = out.chunks_exact(2).map(|p| p[0]).collect();
+    assert!(out.as_chunks::<2>().0.iter().all(|p| p[1] == 0.0));
+    let left_out: Vec<f32> = out.as_chunks::<2>().0.iter().map(|p| p[0]).collect();
     assert!(rms(&left_out) > 0.2);
 }
 
@@ -181,8 +181,7 @@ fn resample_stereo_keeps_interleaving_and_channel_values() {
     let out = resample(&stereo, 2, 2.0);
     assert_eq!(out.len(), 16);
     let expected = [
-        0.0f32, 10.0, 0.5, 10.5, 1.0, 11.0, 1.5, 11.5, 2.0, 12.0, 2.5, 12.5, 3.0, 13.0, 3.0,
-        13.0,
+        0.0f32, 10.0, 0.5, 10.5, 1.0, 11.0, 1.5, 11.5, 2.0, 12.0, 2.5, 12.5, 3.0, 13.0, 3.0, 13.0,
     ];
     for (i, (a, b)) in out.iter().zip(expected.iter()).enumerate() {
         assert!((a - b).abs() < 1e-6, "sample {i}: {a} vs {b}");
@@ -295,7 +294,10 @@ fn loop_crossfade_equal_power_constant_signals() {
     let out = loop_crossfade(&input, 1, 4);
     assert_eq!(out.len(), 4);
     let midpoint = out[2];
-    assert!((midpoint - std::f32::consts::SQRT_2).abs() < 1e-6, "mid {midpoint}");
+    assert!(
+        (midpoint - std::f32::consts::SQRT_2).abs() < 1e-6,
+        "mid {midpoint}"
+    );
     assert!(midpoint > 1.0);
     for sample in &out {
         assert!(sample.is_finite());
@@ -314,7 +316,7 @@ fn loop_crossfade_stereo_processes_channels_independently() {
     }
     let out = loop_crossfade(&stereo, 2, fade);
     assert_eq!(out.len(), (frames - fade) * 2);
-    for pair in out.chunks_exact(2) {
+    for pair in out.as_chunks::<2>().0 {
         assert!((pair[0] + pair[1]).abs() < 1e-6, "pair {pair:?}");
     }
 }
@@ -373,13 +375,17 @@ fn conform_hq_stereo_keeps_interleaving_and_both_channels_audible() {
     let frames = 44_100;
     let left = sine(frames, 220.0, 0.5);
     let right = sine(frames, 330.0, 0.5);
-    let stereo: Vec<f32> = left.iter().zip(&right).flat_map(|(&l, &r)| [l, r]).collect();
-    let out = conform_hq(&stereo, 2, 44_100, 120.0, 90.0, 0.0)
-        .expect("stereo conform should succeed");
+    let stereo: Vec<f32> = left
+        .iter()
+        .zip(&right)
+        .flat_map(|(&l, &r)| [l, r])
+        .collect();
+    let out =
+        conform_hq(&stereo, 2, 44_100, 120.0, 90.0, 0.0).expect("stereo conform should succeed");
     assert_eq!(out.len() % 2, 0, "stereo output must stay interleaved");
     assert_finite(&out, "stereo conform");
-    let l: Vec<f32> = out.chunks_exact(2).map(|p| p[0]).collect();
-    let r: Vec<f32> = out.chunks_exact(2).map(|p| p[1]).collect();
+    let l: Vec<f32> = out.as_chunks::<2>().0.iter().map(|p| p[0]).collect();
+    let r: Vec<f32> = out.as_chunks::<2>().0.iter().map(|p| p[1]).collect();
     assert!(rms(&l) > 0.05, "left silent: {}", rms(&l));
     assert!(rms(&r) > 0.05, "right silent: {}", rms(&r));
 }

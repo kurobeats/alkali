@@ -30,9 +30,7 @@ fn max_abs(samples: &[f32]) -> f32 {
 
 #[test]
 fn fx_default_params_are_identity() {
-    let input: Vec<f32> = (0..2048)
-        .map(|i| ((i as f32 * 0.017).sin() * 0.6) as f32)
-        .collect();
+    let input: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.017).sin() * 0.6).collect();
     let expected = input.clone();
     let mut samples = input;
     fx::process(&mut samples, 44_100, &fx::FxParams::default());
@@ -107,7 +105,10 @@ fn fx_delay_feedback_decays_successive_echoes() {
 fn fx_lowpass_passes_lows_and_attenuates_highs() {
     let sr = 16_000u32;
     let frames = 1_600usize;
-    let p = fx::FxParams { cutoff_hz: 500.0, ..Default::default() };
+    let p = fx::FxParams {
+        cutoff_hz: 500.0,
+        ..Default::default()
+    };
 
     let low = sine_stereo(frames, 100.0, 0.5, sr as f32);
     let mut low_out = low.clone();
@@ -141,13 +142,19 @@ fn fx_cutoff_clamps_at_low_and_high_boundaries() {
     fx::process(
         &mut low_zero,
         sr,
-        &fx::FxParams { cutoff_hz: 0.0, ..Default::default() },
+        &fx::FxParams {
+            cutoff_hz: 0.0,
+            ..Default::default()
+        },
     );
     let mut low_clamped = input.clone();
     fx::process(
         &mut low_clamped,
         sr,
-        &fx::FxParams { cutoff_hz: 40.0, ..Default::default() },
+        &fx::FxParams {
+            cutoff_hz: 40.0,
+            ..Default::default()
+        },
     );
     assert_eq!(low_zero, low_clamped, "cutoff below 40 Hz should clamp");
     assert_finite(&low_zero, "low cutoff");
@@ -165,7 +172,10 @@ fn fx_cutoff_clamps_at_low_and_high_boundaries() {
     fx::process(
         &mut high_clamped,
         sr,
-        &fx::FxParams { cutoff_hz: 17_999.0, ..p_high },
+        &fx::FxParams {
+            cutoff_hz: 17_999.0,
+            ..p_high
+        },
     );
     assert_eq!(high_extreme, high_clamped, "cutoff above Nyquist clamp");
     assert_finite(&high_extreme, "high cutoff");
@@ -229,9 +239,7 @@ fn fx_empty_short_and_zero_inputs_are_safe() {
 
 #[test]
 fn fx2_default_params_are_identity() {
-    let input: Vec<f32> = (0..1024)
-        .map(|i| ((i as f32 * 0.031).cos() * 0.5) as f32)
-        .collect();
+    let input: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.031).cos() * 0.5).collect();
     let expected = input.clone();
     let mut samples = input;
     fx2::process(&mut samples, 44_100, &fx2::Fx2Params::default());
@@ -240,9 +248,14 @@ fn fx2_default_params_are_identity() {
 
 #[test]
 fn fx2_drive_saturates_and_stays_bounded() {
-    let values = [-10.0f32, -2.0, -1.0, -0.9, -0.1, 0.0, 0.1, 0.9, 1.0, 2.0, 10.0];
+    let values = [
+        -10.0f32, -2.0, -1.0, -0.9, -0.1, 0.0, 0.1, 0.9, 1.0, 2.0, 10.0,
+    ];
     let mut samples: Vec<f32> = values.iter().flat_map(|&v| [v, v]).collect();
-    let p = fx2::Fx2Params { drive: 1.0, ..Default::default() };
+    let p = fx2::Fx2Params {
+        drive: 1.0,
+        ..Default::default()
+    };
     fx2::process(&mut samples, 44_100, &p);
     assert_finite(&samples, "drive");
 
@@ -251,7 +264,10 @@ fn fx2_drive_saturates_and_stays_bounded() {
         assert_eq!(out, samples[i * 2 + 1], "channels must match at {v}");
         assert!(out.abs() <= 1.0 / 3.0 + 1e-4, "drive bound at {v}: {out}");
         let expected = (v * 10.0).tanh() / 3.0;
-        assert!((out - expected).abs() < 1e-4, "drive {v}: {out} vs {expected}");
+        assert!(
+            (out - expected).abs() < 1e-4,
+            "drive {v}: {out} vs {expected}"
+        );
     }
     for i in 0..values.len() {
         let neg = samples[(values.len() - 1 - i) * 2];
@@ -278,9 +294,18 @@ fn fx2_eq_bands_boost_and_cut() {
         let before = rms(&input[start * 2..]);
 
         let boost_params = match band {
-            "low" => fx2::Fx2Params { eq_low_db: 12.0, ..Default::default() },
-            "mid" => fx2::Fx2Params { eq_mid_db: 12.0, ..Default::default() },
-            _ => fx2::Fx2Params { eq_high_db: 12.0, ..Default::default() },
+            "low" => fx2::Fx2Params {
+                eq_low_db: 12.0,
+                ..Default::default()
+            },
+            "mid" => fx2::Fx2Params {
+                eq_mid_db: 12.0,
+                ..Default::default()
+            },
+            _ => fx2::Fx2Params {
+                eq_high_db: 12.0,
+                ..Default::default()
+            },
         };
         let mut boosted = input.clone();
         fx2::process(&mut boosted, sr, &boost_params);
@@ -291,9 +316,18 @@ fn fx2_eq_bands_boost_and_cut() {
         );
 
         let cut_params = match band {
-            "low" => fx2::Fx2Params { eq_low_db: -12.0, ..Default::default() },
-            "mid" => fx2::Fx2Params { eq_mid_db: -12.0, ..Default::default() },
-            _ => fx2::Fx2Params { eq_high_db: -12.0, ..Default::default() },
+            "low" => fx2::Fx2Params {
+                eq_low_db: -12.0,
+                ..Default::default()
+            },
+            "mid" => fx2::Fx2Params {
+                eq_mid_db: -12.0,
+                ..Default::default()
+            },
+            _ => fx2::Fx2Params {
+                eq_high_db: -12.0,
+                ..Default::default()
+            },
         };
         let mut cut = input.clone();
         fx2::process(&mut cut, sr, &cut_params);
@@ -314,8 +348,14 @@ fn fx2_chorus_and_flange_change_output_but_stay_bounded() {
     let input = sine_stereo(frames, 440.0, 0.4, sr as f32);
 
     for p in [
-        fx2::Fx2Params { chorus_mix: 0.5, ..Default::default() },
-        fx2::Fx2Params { flange_mix: 0.5, ..Default::default() },
+        fx2::Fx2Params {
+            chorus_mix: 0.5,
+            ..Default::default()
+        },
+        fx2::Fx2Params {
+            flange_mix: 0.5,
+            ..Default::default()
+        },
     ] {
         let mut out = input.clone();
         fx2::process(&mut out, sr, &p);
@@ -374,9 +414,27 @@ fn fx2_empty_and_short_inputs_are_safe() {
 
 #[test]
 fn fx3_invert_is_exact_negation() {
-    let input = [0.0f32, -0.0, 0.5, -0.5, 1.0, -1.0, 0.125, -0.333_333_34, 1e-6, -1e-6];
+    let input = [
+        0.0f32,
+        -0.0,
+        0.5,
+        -0.5,
+        1.0,
+        -1.0,
+        0.125,
+        -0.333_333_34,
+        1e-6,
+        -1e-6,
+    ];
     let mut out = input;
-    fx3::process(&mut out, 44_100, &fx3::Fx3Params { invert: true, ..Default::default() });
+    fx3::process(
+        &mut out,
+        44_100,
+        &fx3::Fx3Params {
+            invert: true,
+            ..Default::default()
+        },
+    );
     for (i, (a, b)) in out.iter().zip(input.iter()).enumerate() {
         assert_eq!(*a, -*b, "invert mismatch at {i}");
     }
@@ -394,7 +452,10 @@ fn fx3_dc_remove_converges_to_zero() {
     fx3::process(
         &mut samples,
         sr,
-        &fx3::Fx3Params { dc_remove: true, ..Default::default() },
+        &fx3::Fx3Params {
+            dc_remove: true,
+            ..Default::default()
+        },
     );
     assert_finite(&samples, "dc remove");
     let left = |frame: usize| samples[frame * 2].abs();
@@ -402,7 +463,11 @@ fn fx3_dc_remove_converges_to_zero() {
     assert!(left(1_000) > left(2_000));
     assert!(left(2_000) > left(4_000));
     assert!(left(4_000) > left(frames - 1));
-    assert!(left(frames - 1) < 0.01, "dc did not converge: {}", left(frames - 1));
+    assert!(
+        left(frames - 1) < 0.01,
+        "dc did not converge: {}",
+        left(frames - 1)
+    );
     for frame in 0..frames {
         assert!(
             (samples[frame * 2] + samples[frame * 2 + 1]).abs() < 1e-4,
@@ -420,7 +485,10 @@ fn fx3_ring_modulator_is_bounded_and_modulates() {
     fx3::process(
         &mut out,
         sr,
-        &fx3::Fx3Params { ring_mix: 1.0, ..Default::default() },
+        &fx3::Fx3Params {
+            ring_mix: 1.0,
+            ..Default::default()
+        },
     );
     assert_finite(&out, "ring mod");
     assert!(out[0].abs() < 1e-6, "carrier starts at zero: {}", out[0]);
@@ -437,7 +505,10 @@ fn fx3_phaser_is_finite_and_bounded() {
     fx3::process(
         &mut out,
         sr,
-        &fx3::Fx3Params { phaser_mix: 0.7, ..Default::default() },
+        &fx3::Fx3Params {
+            phaser_mix: 0.7,
+            ..Default::default()
+        },
     );
     assert_finite(&out, "phaser");
     assert_ne!(out, input);
@@ -454,10 +525,17 @@ fn fx3_autopan_modulates_left_right_and_stays_bounded() {
     fx3::process(
         &mut out,
         sr,
-        &fx3::Fx3Params { autopan_depth: 1.0, ..Default::default() },
+        &fx3::Fx3Params {
+            autopan_depth: 1.0,
+            ..Default::default()
+        },
     );
     assert_finite(&out, "autopan");
-    assert!(max_abs(&out) <= 0.5 * 1.4 + 1e-4, "autopan bound {}", max_abs(&out));
+    assert!(
+        max_abs(&out) <= 0.5 * 1.4 + 1e-4,
+        "autopan bound {}",
+        max_abs(&out)
+    );
     // At t = 0.25 s the pan is positive, so right exceeds left.
     let frame = 2_000usize;
     let l = out[frame * 2];
@@ -465,8 +543,16 @@ fn fx3_autopan_modulates_left_right_and_stays_bounded() {
     assert!(r > l * 1.2, "pan at 0.25s: L={l} R={r}");
     // At t = 1 s the pan is at its positive peak: left is muted.
     let frame = 8_000usize;
-    assert!(out[frame * 2].abs() < 0.01, "left at 1s: {}", out[frame * 2]);
-    assert!(out[frame * 2 + 1].abs() > 0.6, "right at 1s: {}", out[frame * 2 + 1]);
+    assert!(
+        out[frame * 2].abs() < 0.01,
+        "left at 1s: {}",
+        out[frame * 2]
+    );
+    assert!(
+        out[frame * 2 + 1].abs() > 0.6,
+        "right at 1s: {}",
+        out[frame * 2 + 1]
+    );
 }
 
 #[test]
@@ -526,9 +612,7 @@ fn fx3_combined_processing_is_finite_and_bounded() {
 
 #[test]
 fn conv_mix_zero_is_exact_identity() {
-    let input: Vec<f32> = (0..256)
-        .map(|i| ((i as f32 * 0.11).sin() * 0.5) as f32)
-        .collect();
+    let input: Vec<f32> = (0..256).map(|i| (i as f32 * 0.11).sin() * 0.5).collect();
     let mut samples = input.clone();
     conv::process(&mut samples, 44_100, 0.0, 0.5);
     assert_eq!(samples, input);
@@ -571,7 +655,7 @@ fn conv_mix_one_is_finite_and_removes_dry_with_zero_decay() {
     assert_finite(&wet, "conv mix 1");
     assert!(max_abs(&wet) < 2.0, "conv mix 1 bound {}", max_abs(&wet));
 
-    let mut dry_removed = stereo_from_mono(&vec![0.5f32; 16]);
+    let mut dry_removed = stereo_from_mono(&[0.5f32; 16]);
     let expected_zero = vec![0.0f32; dry_removed.len()];
     conv::process(&mut dry_removed, sr, 1.0, 0.0);
     assert_eq!(dry_removed, expected_zero);

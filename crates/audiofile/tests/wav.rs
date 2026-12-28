@@ -135,7 +135,10 @@ fn write_wav_roundtrips_mono_and_stereo_with_pcm16_tolerance() {
     assert_eq!(back.frames(), mono.samples.len());
     assert!(back.loop_meta.is_none());
     for (expected, actual) in mono.samples.iter().zip(&back.samples) {
-        assert!((expected - actual).abs() <= QUANT_TOL, "{expected} vs {actual}");
+        assert!(
+            (expected - actual).abs() <= QUANT_TOL,
+            "{expected} vs {actual}"
+        );
     }
 
     let stereo = Wav {
@@ -150,7 +153,10 @@ fn write_wav_roundtrips_mono_and_stereo_with_pcm16_tolerance() {
     assert_eq!(back.frames(), 3);
     assert_eq!(back.samples.len(), stereo.samples.len());
     for (expected, actual) in stereo.samples.iter().zip(&back.samples) {
-        assert!((expected - actual).abs() <= QUANT_TOL, "{expected} vs {actual}");
+        assert!(
+            (expected - actual).abs() <= QUANT_TOL,
+            "{expected} vs {actual}"
+        );
     }
 }
 
@@ -246,10 +252,7 @@ fn decodes_pcm16_pcm24_and_float32_samples() {
         let b = v.to_le_bytes();
         data24.extend_from_slice(&b[0..3]);
     }
-    let pcm24 = wav_bytes(&[
-        (b"fmt ", fmt_pcm(1, 1, 48_000, 24)),
-        (b"data", data24),
-    ]);
+    let pcm24 = wav_bytes(&[(b"fmt ", fmt_pcm(1, 1, 48_000, 24)), (b"data", data24)]);
     let w = read_wav(&pcm24).unwrap();
     let expected24 = [0.0, 0.5, -0.5, 8_388_607.0 / 8_388_608.0, -1.0];
     assert_eq!(w.samples.len(), expected24.len());
@@ -262,10 +265,7 @@ fn decodes_pcm16_pcm24_and_float32_samples() {
     for f in floats {
         dataf.extend_from_slice(&f.to_le_bytes());
     }
-    let float = wav_bytes(&[
-        (b"fmt ", fmt_pcm(3, 1, 48_000, 32)),
-        (b"data", dataf),
-    ]);
+    let float = wav_bytes(&[(b"fmt ", fmt_pcm(3, 1, 48_000, 32)), (b"data", dataf)]);
     let w = read_wav(&float).unwrap();
     assert_eq!(w.samples, floats);
 }
@@ -301,7 +301,10 @@ fn decodes_wave_format_extensible_pcm16_and_float32() {
     let malformed = wav_bytes(&[(b"fmt ", short_ext), (b"data", pcm16_le(&[0]))]);
     assert_eq!(
         read_wav(&malformed).unwrap_err(),
-        WavError::UnsupportedFormat { format: 0xFFFE, bits: 16 }
+        WavError::UnsupportedFormat {
+            format: 0xFFFE,
+            bits: 16
+        }
     );
 }
 
@@ -383,31 +386,39 @@ fn read_wav_reports_missing_and_truncated_chunks() {
 
 #[test]
 fn read_wav_rejects_unsupported_format_bits_and_zero_channels() {
-    let with = |fmt_payload: Vec<u8>| {
-        wav_bytes(&[
-            (b"fmt ", fmt_payload),
-            (b"data", pcm16_le(&[0])),
-        ])
-    };
+    let with =
+        |fmt_payload: Vec<u8>| wav_bytes(&[(b"fmt ", fmt_payload), (b"data", pcm16_le(&[0]))]);
     assert_eq!(
         read_wav(&with(fmt_pcm(1, 1, 48_000, 8))).unwrap_err(),
         WavError::UnsupportedFormat { format: 1, bits: 8 }
     );
     assert_eq!(
         read_wav(&with(fmt_pcm(1, 1, 48_000, 32))).unwrap_err(),
-        WavError::UnsupportedFormat { format: 1, bits: 32 }
+        WavError::UnsupportedFormat {
+            format: 1,
+            bits: 32
+        }
     );
     assert_eq!(
         read_wav(&with(fmt_pcm(2, 1, 48_000, 16))).unwrap_err(),
-        WavError::UnsupportedFormat { format: 2, bits: 16 }
+        WavError::UnsupportedFormat {
+            format: 2,
+            bits: 16
+        }
     );
     assert_eq!(
         read_wav(&with(fmt_pcm(3, 1, 48_000, 16))).unwrap_err(),
-        WavError::UnsupportedFormat { format: 3, bits: 16 }
+        WavError::UnsupportedFormat {
+            format: 3,
+            bits: 16
+        }
     );
     assert_eq!(
         read_wav(&with(fmt_pcm(1, 0, 48_000, 16))).unwrap_err(),
-        WavError::UnsupportedFormat { format: 1, bits: 16 }
+        WavError::UnsupportedFormat {
+            format: 1,
+            bits: 16
+        }
     );
 }
 
@@ -417,7 +428,11 @@ fn wav_error_display_matches_variants() {
     assert_eq!(WavError::MissingFmt.to_string(), "missing fmt chunk");
     assert_eq!(WavError::MissingData.to_string(), "missing data chunk");
     assert_eq!(
-        WavError::UnsupportedFormat { format: 3, bits: 32 }.to_string(),
+        WavError::UnsupportedFormat {
+            format: 3,
+            bits: 32
+        }
+        .to_string(),
         "unsupported WAV format 3 at 32 bits"
     );
     assert_eq!(WavError::Truncated.to_string(), "file is truncated");
@@ -504,13 +519,23 @@ fn loop_chunk_clamps_meter_and_ignores_out_of_range_or_unflagged_roots() {
 
     let negative_root = wav_with_acid(acid_bytes(0x02, -1, [0; 6], 0, 4, 4, 0.0));
     assert_eq!(
-        read_wav(&negative_root).unwrap().loop_meta.unwrap().meta.root_note,
+        read_wav(&negative_root)
+            .unwrap()
+            .loop_meta
+            .unwrap()
+            .meta
+            .root_note,
         None
     );
 
     let max_root = wav_with_acid(acid_bytes(0x02, 127, [0; 6], 0, 4, 4, 0.0));
     assert_eq!(
-        read_wav(&max_root).unwrap().loop_meta.unwrap().meta.root_note,
+        read_wav(&max_root)
+            .unwrap()
+            .loop_meta
+            .unwrap()
+            .meta
+            .root_note,
         Some(127)
     );
 
@@ -522,13 +547,7 @@ fn loop_chunk_clamps_meter_and_ignores_out_of_range_or_unflagged_roots() {
 
 #[test]
 fn loop_chunk_rounds_beats_and_clamps_negative_to_zero() {
-    for (beats, expected) in [
-        (8.4, 8.0),
-        (8.5, 9.0),
-        (8.6, 9.0),
-        (0.0, 0.0),
-        (-2.0, 0.0),
-    ] {
+    for (beats, expected) in [(8.4, 8.0), (8.5, 9.0), (8.6, 9.0), (0.0, 0.0), (-2.0, 0.0)] {
         let wav = Wav {
             sample_rate: 44_100,
             channels: 1,
@@ -551,12 +570,7 @@ fn loop_chunk_tempo_roundtrips_within_f32_tolerance() {
         sample_rate: 44_100,
         channels: 1,
         samples: vec![0.0],
-        loop_meta: Some(LoopChunk::new(loop_meta(
-            TrackType::Loop,
-            None,
-            4.0,
-            126.3,
-        ))),
+        loop_meta: Some(LoopChunk::new(loop_meta(TrackType::Loop, None, 4.0, 126.3))),
     };
     let back = read_wav(&write_wav(&wav)).unwrap().loop_meta.unwrap();
     assert!(

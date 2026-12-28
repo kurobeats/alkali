@@ -298,5 +298,8 @@ fn tempo_map_ignores_non_finite_and_non_positive_markers() {
     approx(map.bpm_at(8.0), 90.0);
     approx(map.bpm_at(100.0), 90.0);
     approx(map.beat_to_seconds(4.0), 4.0 * 60.0 / 120.0);
-    approx(map.beat_to_seconds(8.0), 4.0 * 60.0 / 120.0 + 4.0 * 60.0 / 90.0);
+    approx(
+        map.beat_to_seconds(8.0),
+        4.0 * 60.0 / 120.0 + 4.0 * 60.0 / 90.0,
+    );
 }

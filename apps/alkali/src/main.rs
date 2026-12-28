@@ -6,7 +6,7 @@
 //! to the requested project tempo and key, loop-painting style.
 
 use alkali_audiofile::{write_wav, LoopChunk, Wav};
-use alkali_core::{paint, LoopMeta, TrackType};
+use alkali_core::{LoopMeta, TrackType};
 use alkali_stretch::{pitch_shift, time_stretch};
 
 mod gui;
@@ -62,24 +62,43 @@ pub(crate) fn drums() -> Wav {
             for i in 0..(SR as usize / 4) {
                 let t = i as f64 / SR as f64;
                 let f = 120.0 * (-t * 30.0).exp() + 45.0;
-                add(&mut s, at + i, (2.0 * std::f64::consts::PI * f * t).sin() as f32 * (-t * 18.0).exp() as f32 * 0.9);
+                add(
+                    &mut s,
+                    at + i,
+                    (2.0 * std::f64::consts::PI * f * t).sin() as f32
+                        * (-t * 18.0).exp() as f32
+                        * 0.9,
+                );
             }
         }
         if step % 8 == 4 {
             // snare: noise burst
             for i in 0..(SR as usize / 8) {
                 let t = i as f64 / SR as f64;
-                add(&mut s, at + i, noise.next() * (-t * 35.0).exp() as f32 * 0.45);
+                add(
+                    &mut s,
+                    at + i,
+                    noise.next() * (-t * 35.0).exp() as f32 * 0.45,
+                );
             }
         }
         // hats on off-8ths, quieter 16ths between
         let gain = if step % 2 == 1 { 0.16 } else { 0.05 };
         for i in 0..(SR as usize / 20) {
             let t = i as f64 / SR as f64;
-            add(&mut s, at + i, noise.next() * (-t * 160.0).exp() as f32 * gain);
+            add(
+                &mut s,
+                at + i,
+                noise.next() * (-t * 160.0).exp() as f32 * gain,
+            );
         }
     }
-    Wav { sample_rate: SR, channels: 2, samples: s, loop_meta: Some(meta(None)) }
+    Wav {
+        sample_rate: SR,
+        channels: 2,
+        samples: s,
+        loop_meta: Some(meta(None)),
+    }
 }
 
 fn note_hz(midi: u8) -> f64 {
@@ -91,7 +110,9 @@ pub(crate) fn bass() -> Wav {
     let mut s = vec![0.0f32; frames * 2];
     let beat = SR as f64 * 60.0 / BPM;
     // A minor eighth-note line, root A (MIDI 45)
-    let line = [45u8, 45, 48, 45, 43, 43, 45, 47, 45, 45, 48, 45, 50, 48, 47, 45];
+    let line = [
+        45u8, 45, 48, 45, 43, 43, 45, 47, 45, 45, 48, 45, 50, 48, 47, 45,
+    ];
     for (step, &note) in line.iter().enumerate() {
         let at = (step as f64 * beat / 2.0) as usize;
         let len = (beat / 2.0) as usize;
@@ -103,7 +124,12 @@ pub(crate) fn bass() -> Wav {
             add(&mut s, at + i, v * env);
         }
     }
-    Wav { sample_rate: SR, channels: 2, samples: s, loop_meta: Some(meta(Some(45))) }
+    Wav {
+        sample_rate: SR,
+        channels: 2,
+        samples: s,
+        loop_meta: Some(meta(Some(45))),
+    }
 }
 
 pub(crate) fn chords() -> Wav {
@@ -125,16 +151,30 @@ pub(crate) fn chords() -> Wav {
             add(&mut s, at + i, v * env);
         }
     }
-    Wav { sample_rate: SR, channels: 2, samples: s, loop_meta: Some(meta(Some(57))) }
+    Wav {
+        sample_rate: SR,
+        channels: 2,
+        samples: s,
+        loop_meta: Some(meta(Some(57))),
+    }
 }
 
 /// Paint `track`'s loop over [from_beat, to_beat) into the mix.
-pub(crate) fn paint_into(mix: &mut [f32], track: &Wav, from_beat: f64, to_beat: f64, gain: f32, bpm: f64) {
+pub(crate) fn paint_into(
+    mix: &mut [f32],
+    track: &Wav,
+    from_beat: f64,
+    to_beat: f64,
+    gain: f32,
+    bpm: f64,
+) {
     let frames_per_beat = SR as f64 * 60.0 / bpm;
     let start = (from_beat * frames_per_beat) as usize;
     let end = (to_beat * frames_per_beat) as usize;
     let track_frames = track.samples.len() / 2;
-    if track_frames == 0 { return; }
+    if track_frames == 0 {
+        return;
+    }
     // Equal-power crossfade at event edges (0.05 beat) to avoid clicks
     // where painted events butt against each other.
     let fade = (frames_per_beat * 0.05) as usize;
@@ -157,24 +197,61 @@ pub(crate) fn paint_into(mix: &mut [f32], track: &Wav, from_beat: f64, to_beat: 
 pub(crate) fn conform(track: &Wav, bpm: f64, semitones: f64) -> Wav {
     // Loop behaviour: loops follow project tempo (WSOLA) and key
     // (pitch-shift); drums have no root note so they only stretch.
-    if matches!(track.loop_meta.as_ref().map(|a| a.meta.track_type), Some(TrackType::OneShot)) {
+    if matches!(
+        track.loop_meta.as_ref().map(|a| a.meta.track_type),
+        Some(TrackType::OneShot)
+    ) {
         let ch = track.channels.max(1) as usize;
-        let samples = if ch == 2 { track.samples.clone() }
-            else if ch == 1 { track.samples.iter().flat_map(|&s| [s, s]).collect() }
-            else { track.samples.chunks(ch).flat_map(|f| [f[0], f[1]]).collect() };
-        return Wav { sample_rate: track.sample_rate, channels: 2, samples, loop_meta: track.loop_meta.clone() };
+        let samples = if ch == 2 {
+            track.samples.clone()
+        } else if ch == 1 {
+            track.samples.iter().flat_map(|&s| [s, s]).collect()
+        } else {
+            track
+                .samples
+                .chunks(ch)
+                .flat_map(|f| [f[0], f[1]])
+                .collect()
+        };
+        return Wav {
+            sample_rate: track.sample_rate,
+            channels: 2,
+            samples,
+            loop_meta: track.loop_meta,
+        };
     }
-    let orig_tempo = track.loop_meta.as_ref().map(|a| a.meta.tempo).unwrap_or(BPM);
+    let orig_tempo = track
+        .loop_meta
+        .as_ref()
+        .map(|a| a.meta.tempo)
+        .unwrap_or(BPM);
     let ch = track.channels.max(1) as usize;
-    let shift = if track.loop_meta.as_ref().and_then(|a| a.meta.root_note).is_some() {
+    let shift = if track
+        .loop_meta
+        .as_ref()
+        .and_then(|a| a.meta.root_note)
+        .is_some()
+    {
         semitones
-    } else { 0.0 };
+    } else {
+        0.0
+    };
     // High-quality backend first (timestretch-rs), WSOLA fallback.
     let shifted = alkali_stretch::conform_hq(
-        &track.samples, ch, track.sample_rate, orig_tempo, bpm, shift,
-    ).unwrap_or_else(|| {
+        &track.samples,
+        ch,
+        track.sample_rate,
+        orig_tempo,
+        bpm,
+        shift,
+    )
+    .unwrap_or_else(|| {
         let stretched = time_stretch(&track.samples, ch, orig_tempo / bpm);
-        if shift != 0.0 { pitch_shift(&stretched, ch, shift) } else { stretched }
+        if shift != 0.0 {
+            pitch_shift(&stretched, ch, shift)
+        } else {
+            stretched
+        }
     });
     // Normalise to stereo for the mixer.
     let samples = if ch == 2 {
@@ -184,7 +261,12 @@ pub(crate) fn conform(track: &Wav, bpm: f64, semitones: f64) -> Wav {
     } else {
         shifted.chunks(ch).flat_map(|f| [f[0], f[1]]).collect()
     };
-    Wav { sample_rate: track.sample_rate, channels: 2, samples, loop_meta: track.loop_meta.clone() }
+    Wav {
+        sample_rate: track.sample_rate,
+        channels: 2,
+        samples,
+        loop_meta: track.loop_meta,
+    }
 }
 
 pub(crate) fn demo(out: &str, bpm: f64, semitones: f64) -> Result<String, String> {
@@ -197,7 +279,11 @@ pub(crate) fn demo(out: &str, bpm: f64, semitones: f64) -> Result<String, String
     let total_beats = 32.0;
     let frames = (total_beats * 60.0 / bpm * SR as f64) as usize;
     let mut mix = vec![0.0f32; frames * 2];
-    let (d, b, c) = (conform(&drums(), bpm, semitones), conform(&bass(), bpm, semitones), conform(&chords(), bpm, semitones));
+    let (d, b, c) = (
+        conform(&drums(), bpm, semitones),
+        conform(&bass(), bpm, semitones),
+        conform(&chords(), bpm, semitones),
+    );
     paint_into(&mut mix, &c, 0.0, 32.0, 0.9, bpm);
     paint_into(&mut mix, &d, 8.0, 32.0, 0.9, bpm);
     paint_into(&mut mix, &b, 16.0, 32.0, 0.9, bpm);
@@ -205,7 +291,12 @@ pub(crate) fn demo(out: &str, bpm: f64, semitones: f64) -> Result<String, String
     for s in &mut mix {
         *s = s.tanh() * 0.95;
     }
-    let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
+    let wav = Wav {
+        sample_rate: SR,
+        channels: 2,
+        samples: mix,
+        loop_meta: None,
+    };
     std::fs::write(out, write_wav(&wav)).map_err(|e| format!("could not write {out}: {e}"))?;
     Ok(format!(
         "wrote {out}: {:.1}s, {} BPM, painted from 3 generated loop-tagged loops ({} beats each)",
@@ -225,12 +316,16 @@ pub(crate) fn convert_wav(input: &str, output: &str, bitrate_kbps: u32) -> Resul
         return Err(format!("invalid bitrate: {bitrate_kbps}"));
     }
     let bytes = std::fs::read(input).map_err(|e| format!("could not read WAV: {input}: {e}"))?;
-    let wav = alkali_audiofile::read_wav(&bytes).map_err(|e| format!("could not read WAV: {input}: {e}"))?;
+    let wav = alkali_audiofile::read_wav(&bytes)
+        .map_err(|e| format!("could not read WAV: {input}: {e}"))?;
     let ch = wav.channels.max(1) as usize;
     let stereo: Vec<f32> = if wav.channels == 2 {
         wav.samples.clone()
     } else {
-        wav.samples.chunks(ch).flat_map(|f| [f[0], *f.get(1).unwrap_or(&f[0])]).collect()
+        wav.samples
+            .chunks(ch)
+            .flat_map(|f| [f[0], *f.get(1).unwrap_or(&f[0])])
+            .collect()
     };
     let lower = output.to_ascii_lowercase();
     let out_bytes = if lower.ends_with(".flac") {
@@ -256,13 +351,21 @@ pub(crate) fn convert_wav(input: &str, output: &str, bitrate_kbps: u32) -> Resul
 
 pub(crate) fn convert_format_name(output: &str) -> &'static str {
     let lower = output.to_ascii_lowercase();
-    if lower.ends_with(".flac") { "flac" }
-    else if lower.ends_with(".mp3") { "mp3" }
-    else if lower.ends_with(".opus") { "opus" }
-    else if lower.ends_with(".aiff") || lower.ends_with(".aif") { "aiff" }
-    else if lower.ends_with(".bwf") { "bwf" }
-    else if lower.ends_with(".rf64") { "rf64" }
-    else { "wav" }
+    if lower.ends_with(".flac") {
+        "flac"
+    } else if lower.ends_with(".mp3") {
+        "mp3"
+    } else if lower.ends_with(".opus") {
+        "opus"
+    } else if lower.ends_with(".aiff") || lower.ends_with(".aif") {
+        "aiff"
+    } else if lower.ends_with(".bwf") {
+        "bwf"
+    } else if lower.ends_with(".rf64") {
+        "rf64"
+    } else {
+        "wav"
+    }
 }
 
 pub(crate) fn import_legacy_report(path: &str) -> Result<(String, Vec<String>), String> {
@@ -270,20 +373,37 @@ pub(crate) fn import_legacy_report(path: &str) -> Result<(String, Vec<String>), 
     let refs = alkali_project::referenced_media(&bytes);
     let mut out = String::new();
     if let Some(proj) = alkali_project::parse_legacy_project(&bytes) {
-        out += &format!("{path}: {:.2} BPM, {}/{}, {} tracks\n",
-            proj.tempo_bpm, proj.time_sig_num, proj.time_sig_den, proj.tracks.len());
+        out += &format!(
+            "{path}: {:.2} BPM, {}/{}, {} tracks\n",
+            proj.tempo_bpm,
+            proj.time_sig_num,
+            proj.time_sig_den,
+            proj.tracks.len()
+        );
         for (i, track) in proj.tracks.iter().enumerate() {
-            out += &format!("  track {}: {} ({} events{})\n", i + 1,
+            out += &format!(
+                "  track {}: {} ({} events{})\n",
+                i + 1,
                 track.media_path.as_deref().unwrap_or("<no media>"),
                 track.events.len(),
-                if track.one_shot { ", one-shot" } else { "" });
+                if track.one_shot { ", one-shot" } else { "" }
+            );
             for ev in &track.events {
-                out += &format!("    beat {:.2} length {:.2}\n", ev.position_beats, ev.length_beats);
+                out += &format!(
+                    "    beat {:.2} length {:.2}\n",
+                    ev.position_beats, ev.length_beats
+                );
             }
         }
     } else {
-        out += &format!("{path}: {} bytes, {} media references\n", bytes.len(), refs.len());
-        for m in &refs { out += &format!("  {m}\n"); }
+        out += &format!(
+            "{path}: {} bytes, {} media references\n",
+            bytes.len(),
+            refs.len()
+        );
+        for m in &refs {
+            out += &format!("  {m}\n");
+        }
         if refs.is_empty() {
             out += "(no embedded paths found — send a sample file for structural parsing)\n";
         }
@@ -299,7 +419,10 @@ pub(crate) struct PluginScan {
 }
 
 pub(crate) fn scan_plugins_isolated() -> PluginScan {
-    let searched = alkali_plugins::search_paths().iter().map(|p| p.display().to_string()).collect();
+    let searched = alkali_plugins::search_paths()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     let bundles = alkali_plugins::find_bundles();
     let exe = std::env::current_exe().unwrap_or_default();
     let mut plugins = Vec::new();
@@ -312,7 +435,9 @@ pub(crate) fn scan_plugins_isolated() -> PluginScan {
         {
             Ok(out) if out.status.success() => {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if !line.trim().is_empty() { plugins.push(line.to_string()); }
+                    if !line.trim().is_empty() {
+                        plugins.push(line.to_string());
+                    }
                 }
             }
             Ok(out) => {
@@ -323,7 +448,12 @@ pub(crate) fn scan_plugins_isolated() -> PluginScan {
             Err(e) => skipped.push(format!("{} ({e})", bundle.display())),
         }
     }
-    PluginScan { discovered: bundles.len(), plugins, skipped, searched }
+    PluginScan {
+        discovered: bundles.len(),
+        plugins,
+        skipped,
+        searched,
+    }
 }
 
 pub(crate) fn scan_single_plugin(path: &str) -> Result<Vec<String>, String> {
@@ -334,70 +464,133 @@ pub(crate) fn scan_single_plugin(path: &str) -> Result<Vec<String>, String> {
         .map_err(|e| format!("could not run scan-one: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "plug-in scan failed".into() } else { err });
+        return Err(if err.is_empty() {
+            "plug-in scan failed".into()
+        } else {
+            err
+        });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
     let proj = alkali_project::parse_legacy_project(&bytes)
         .ok_or_else(|| format!("could not parse legacy project: {path}"))?;
-    let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
-    let total_beats = proj.tracks.iter()
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    let total_beats = proj
+        .tracks
+        .iter()
         .flat_map(|tr| tr.events.iter().map(|e| e.position_beats + e.length_beats))
         .fold(0.0f64, f64::max);
     let frames = (total_beats * 60.0 / proj.tempo_bpm * SR as f64) as usize;
     let mut mix = vec![0.0f32; frames * 2];
     for track in &proj.tracks {
-        let Some(media) = &track.media_path else { continue };
-        let name = std::path::Path::new(media).file_name()
-            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(media) = &track.media_path else {
+            continue;
+        };
+        let name = std::path::Path::new(media)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let file = dir.join(&name);
         let Ok(wav_bytes) = std::fs::read(&file) else {
             eprintln!("missing media: {name}");
             continue;
         };
         if name.to_lowercase().ends_with(".mid") {
-            let Some(midi) = alkali_midi::parse_smf(&wav_bytes) else { continue };
+            let Some(midi) = alkali_midi::parse_smf(&wav_bytes) else {
+                continue;
+            };
             let mut all_notes: Vec<alkali_midi::Note> = Vec::new();
             for ev in &track.events {
-                all_notes.extend(midi.notes.iter()
-                    .filter(|n| n.start_beat < ev.length_beats)
-                    .map(|n| alkali_midi::Note {
-                        start_beat: n.start_beat + ev.position_beats, ..*n }));
+                all_notes.extend(
+                    midi.notes
+                        .iter()
+                        .filter(|n| n.start_beat < ev.length_beats)
+                        .map(|n| alkali_midi::Note {
+                            start_beat: n.start_beat + ev.position_beats,
+                            ..*n
+                        }),
+                );
             }
             let lower = name.to_lowercase();
-            let role = if lower.contains("drum") { "drum" }
-                else if lower.contains("bass") { "bass" } else { "" };
-            let font = if role.is_empty() { None } else {
+            let role = if lower.contains("drum") {
+                "drum"
+            } else if lower.contains("bass") {
+                "bass"
+            } else {
+                ""
+            };
+            let font = if role.is_empty() {
+                None
+            } else {
                 std::fs::read_dir(dir).ok().and_then(|entries| {
                     entries.filter_map(|e| e.ok()).find_map(|e| {
                         let fname = e.file_name().to_string_lossy().to_lowercase();
                         if fname.ends_with(".dls") && fname.contains(role) {
                             std::fs::read(e.path()).ok()
-                        } else { None }
+                        } else {
+                            None
+                        }
                     })
                 })
             };
-            let audio = font.as_deref()
-                .and_then(|bytes| alkali_midi::render_soundfont(
-                    &all_notes, bytes, proj.tempo_bpm, SR, total_beats))
-                .unwrap_or_else(|| alkali_midi::render(&all_notes, proj.tempo_bpm, SR, total_beats));
-            for (m, a) in mix.iter_mut().zip(audio.iter()) { *m += a * 0.7; }
+            let audio = font
+                .as_deref()
+                .and_then(|bytes| {
+                    alkali_midi::render_soundfont(
+                        &all_notes,
+                        bytes,
+                        proj.tempo_bpm,
+                        SR,
+                        total_beats,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    alkali_midi::render(&all_notes, proj.tempo_bpm, SR, total_beats)
+                });
+            for (m, a) in mix.iter_mut().zip(audio.iter()) {
+                *m += a * 0.7;
+            }
             continue;
         }
-        let Ok(wav) = alkali_audiofile::read_wav(&wav_bytes) else { continue };
+        let Ok(wav) = alkali_audiofile::read_wav(&wav_bytes) else {
+            continue;
+        };
         let conformed = conform(&wav, proj.tempo_bpm, 0.0);
         for ev in &track.events {
-            paint_into(&mut mix, &conformed, ev.position_beats, ev.position_beats + ev.length_beats, 0.7, proj.tempo_bpm);
+            paint_into(
+                &mut mix,
+                &conformed,
+                ev.position_beats,
+                ev.position_beats + ev.length_beats,
+                0.7,
+                proj.tempo_bpm,
+            );
         }
     }
-    for s in &mut mix { *s = s.tanh(); }
-    let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
+    for s in &mut mix {
+        *s = s.tanh();
+    }
+    let wav = Wav {
+        sample_rate: SR,
+        channels: 2,
+        samples: mix,
+        loop_meta: None,
+    };
     std::fs::write(out, write_wav(&wav)).map_err(|e| format!("could not write {out}: {e}"))?;
-    Ok(format!("Rendered {out}: {:.0} BPM, {total_beats:.0} beats, {:.1}s",
-        proj.tempo_bpm, total_beats * 60.0 / proj.tempo_bpm))
+    Ok(format!(
+        "Rendered {out}: {:.0} BPM, {total_beats:.0} beats, {:.1}s",
+        proj.tempo_bpm,
+        total_beats * 60.0 / proj.tempo_bpm
+    ))
 }
 
 fn main() {
@@ -408,20 +601,29 @@ fn main() {
             let bpm = match args.get(3) {
                 Some(s) => match s.parse::<f64>() {
                     Ok(v) if v.is_finite() && (1.0..=1000.0).contains(&v) => v,
-                    _ => { eprintln!("invalid bpm: {s}"); std::process::exit(1); }
+                    _ => {
+                        eprintln!("invalid bpm: {s}");
+                        std::process::exit(1);
+                    }
                 },
                 None => BPM,
             };
             let semitones = match args.get(4) {
                 Some(s) => match s.parse::<f64>() {
                     Ok(v) if v.is_finite() && v.abs() <= 48.0 => v,
-                    _ => { eprintln!("invalid key shift: {s}"); std::process::exit(1); }
+                    _ => {
+                        eprintln!("invalid key shift: {s}");
+                        std::process::exit(1);
+                    }
                 },
                 None => 0.0,
             };
             match demo(out, bpm, semitones) {
                 Ok(msg) => println!("{msg}"),
-                Err(e) => { eprintln!("demo failed: {e}"); std::process::exit(1); }
+                Err(e) => {
+                    eprintln!("demo failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         Some("mcp") => mcp::serve(),
@@ -435,34 +637,62 @@ fn main() {
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match read_wav_file(path) {
                 Ok(wav) => {
-                    println!("{path}: {} Hz, {} ch, {:.2}s", wav.sample_rate, wav.channels, wav.duration_seconds());
+                    println!(
+                        "{path}: {} Hz, {} ch, {:.2}s",
+                        wav.sample_rate,
+                        wav.channels,
+                        wav.duration_seconds()
+                    );
                     match &wav.loop_meta {
-                        Some(c) => println!("loop metadata: {:?}, root {:?}, {} beats, {}/{}, {:.1} BPM",
-                            c.meta.track_type, c.meta.root_note, c.meta.beats, c.meta.meter_num, c.meta.meter_den, c.meta.tempo),
+                        Some(c) => println!(
+                            "loop metadata: {:?}, root {:?}, {} beats, {}/{}, {:.1} BPM",
+                            c.meta.track_type,
+                            c.meta.root_note,
+                            c.meta.beats,
+                            c.meta.meter_num,
+                            c.meta.meter_den,
+                            c.meta.tempo
+                        ),
                         None => println!("no loop metadata (try: alkali beatmap {path})"),
                     }
                 }
-                Err(msg) => { eprintln!("{msg}"); std::process::exit(1); }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
             }
         }
         Some("beatmap") => {
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match read_wav_file(path) {
                 Ok(wav) => {
-                    let mono: Vec<f32> = wav.samples.chunks(wav.channels.max(1) as usize)
-                        .map(|f| f.iter().sum::<f32>() / f.len() as f32).collect();
+                    let mono: Vec<f32> = wav
+                        .samples
+                        .chunks(wav.channels.max(1) as usize)
+                        .map(|f| f.iter().sum::<f32>() / f.len() as f32)
+                        .collect();
                     let mut ear = taktus::Ear::new(wav.sample_rate);
                     let onsets: Vec<f32> = mono.iter().filter_map(|&s| ear.hear(s)).collect();
                     match taktus::tempo_of(&onsets) {
                         Some(beat) => {
                             let beats = taktus::beats_of(&onsets, beat.period);
-                            println!("{path}: {:.1} BPM (confidence {:.2}), {} beats",
-                                60.0 / beat.period, beat.sure, beats.len());
+                            println!(
+                                "{path}: {:.1} BPM (confidence {:.2}), {} beats",
+                                60.0 / beat.period,
+                                beat.sure,
+                                beats.len()
+                            );
                         }
-                        None => { eprintln!("beat mapping found no tempo in {path}"); std::process::exit(1); }
+                        None => {
+                            eprintln!("beat mapping found no tempo in {path}");
+                            std::process::exit(1);
+                        }
                     }
                 }
-                Err(msg) => { eprintln!("{msg}"); std::process::exit(1); }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
             }
         }
         Some("scan-one") => {
@@ -472,10 +702,15 @@ fn main() {
                 std::process::exit(1);
             };
             match alkali_plugins::describe_bundle(&std::path::PathBuf::from(path)) {
-                Ok(infos) => for i in infos {
-                    println!("{}\t{}\t{}", i.id, i.name, i.path.display());
-                },
-                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+                Ok(infos) => {
+                    for i in infos {
+                        println!("{}\t{}\t{}", i.id, i.name, i.path.display());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
             }
         }
         Some("scan-plugins") => {
@@ -483,7 +718,9 @@ fn main() {
             if scan.discovered == 0 {
                 println!("no CLAP plug-ins found in {:?}", scan.searched);
             }
-            for line in &scan.plugins { println!("{line}"); }
+            for line in &scan.plugins {
+                println!("{line}");
+            }
             for skipped in &scan.skipped {
                 eprintln!("skipped (crashed or failed): {skipped}");
             }
@@ -492,24 +729,39 @@ fn main() {
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match import_legacy_report(path) {
                 Ok((report, _)) => print!("{report}"),
-                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
             }
         }
         Some("convert") => {
             let inp = args.get(2).map(String::as_str).unwrap_or("");
             let outp = args.get(3).map(String::as_str).unwrap_or("");
-            let bitrate = args.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(320);
+            let bitrate = args
+                .get(4)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(320);
             match convert_wav(inp, outp, bitrate) {
                 Ok(msg) => println!("{msg}"),
-                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
             }
         }
         Some("render-legacy") => {
             let path = args.get(2).map(String::as_str).unwrap_or("");
-            let out = args.get(3).map(String::as_str).unwrap_or("alkali-legacy-render.wav");
+            let out = args
+                .get(3)
+                .map(String::as_str)
+                .unwrap_or("alkali-legacy-render.wav");
             match render_legacy(path, out) {
                 Ok(msg) => println!("{msg}"),
-                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
             }
         }
         _ => {
@@ -530,7 +782,10 @@ mod tests {
     }
 
     fn assert_finite(samples: &[f32], label: &str) {
-        assert!(samples.iter().all(|s| s.is_finite()), "{label} contains non-finite samples");
+        assert!(
+            samples.iter().all(|s| s.is_finite()),
+            "{label} contains non-finite samples"
+        );
     }
 
     fn constant_track(frames: usize, value: f32) -> Wav {
@@ -553,7 +808,8 @@ mod tests {
         let frames = loop_frames();
         assert_eq!(frames, (LOOP_BEATS * 60.0 / BPM * SR as f64) as usize);
 
-        let builders: [(&str, fn() -> Wav, Option<u8>); 3] = [
+        type Builder = (&'static str, fn() -> Wav, Option<u8>);
+        let builders: [Builder; 3] = [
             ("drums", drums, None),
             ("bass", bass, Some(45)),
             ("chords", chords, Some(57)),
@@ -632,7 +888,10 @@ mod tests {
         assert!((ratio - 1.0).abs() < 0.05, "tempo ratio {ratio}");
         let ratio = shifted.frames() as f64 / expected_frames;
         assert!((ratio - 1.0).abs() < 0.05, "shifted tempo ratio {ratio}");
-        assert_ne!(natural.samples, shifted.samples, "rooted loop must pitch shift");
+        assert_ne!(
+            natural.samples, shifted.samples,
+            "rooted loop must pitch shift"
+        );
 
         let mono = Wav {
             sample_rate: SR,
@@ -653,7 +912,10 @@ mod tests {
         let track = short_track(drums(), frames);
         let plain = conform(&track, 90.0, 0.0);
         let shifted = conform(&track, 90.0, 5.0);
-        assert_eq!(plain.samples, shifted.samples, "rootless loop must ignore key shift");
+        assert_eq!(
+            plain.samples, shifted.samples,
+            "rootless loop must ignore key shift"
+        );
         assert_eq!(plain.channels, 2);
         assert_finite(&plain.samples, "plain");
         assert_ne!(plain.samples.len(), track.samples.len());
@@ -664,7 +926,12 @@ mod tests {
 
     #[test]
     fn paint_into_ignores_empty_track_and_clips_to_mix_bounds() {
-        let empty = Wav { sample_rate: SR, channels: 2, samples: Vec::new(), loop_meta: None };
+        let empty = Wav {
+            sample_rate: SR,
+            channels: 2,
+            samples: Vec::new(),
+            loop_meta: None,
+        };
         let mut mix = vec![0.0f32; 100];
         paint_into(&mut mix, &empty, 0.0, 4.0, 1.0, BPM);
         assert!(mix.iter().all(|&s| s == 0.0));
@@ -701,7 +968,10 @@ mod tests {
         let half = constant_track(1000, 0.5);
         paint_into(&mut additive, &half, 0.0, 1.0, 1.0, 60.0);
         let mid = additive[10_000 * 2];
-        assert!((mid - 0.75).abs() < 1e-5, "paint must add to existing mix: {mid}");
+        assert!(
+            (mid - 0.75).abs() < 1e-5,
+            "paint must add to existing mix: {mid}"
+        );
         assert_eq!(additive[45_000 * 2], 0.25);
     }
 
@@ -715,8 +985,18 @@ mod tests {
 
         assert_eq!(fast[30_000 * 2], 0.0);
         assert!(slow[30_000 * 2] > 0.4);
-        let fast_nonzero = fast.chunks_exact(2).filter(|f| f[0] != 0.0).count();
-        let slow_nonzero = slow.chunks_exact(2).filter(|f| f[0] != 0.0).count();
+        let fast_nonzero = fast
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|f| f[0] != 0.0)
+            .count();
+        let slow_nonzero = slow
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|f| f[0] != 0.0)
+            .count();
         assert!(
             (slow_nonzero as f64 / fast_nonzero as f64 - 2.0).abs() < 0.02,
             "{slow_nonzero} vs {fast_nonzero}"

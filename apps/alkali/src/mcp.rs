@@ -5,8 +5,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 const DEFAULT_PROTOCOL: &str = "2024-11-05";
-const SUPPORTED_PROTOCOLS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18"];
+const SUPPORTED_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
 fn tool_list() -> Value {
     json!([
@@ -141,7 +140,9 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError>
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
-        _ => Err(ToolError::Protocol(format!("invalid string argument '{key}'"))),
+        _ => Err(ToolError::Protocol(format!(
+            "invalid string argument '{key}'"
+        ))),
     }
 }
 
@@ -183,7 +184,10 @@ fn tool_info(args: &Value) -> Result<ToolOut, ToolError> {
     let path = arg_str(args, "path")?;
     let w = crate::read_wav_file(path).map_err(ToolError::Runtime)?;
     let meta_text = w.loop_meta.map(|c| {
-        format!("{:?} {} beats {:.1} BPM", c.meta.track_type, c.meta.beats, c.meta.tempo)
+        format!(
+            "{:?} {} beats {:.1} BPM",
+            c.meta.track_type, c.meta.beats, c.meta.tempo
+        )
     });
     let text = format!(
         "{} Hz, {} ch, {:.2}s, loop metadata: {:?}",
@@ -225,8 +229,10 @@ fn tool_beatmap(args: &Value) -> Result<ToolOut, ToolError> {
     match taktus::tempo_of(&onsets) {
         Some(beat) => {
             let bpm = 60.0 / beat.period;
-            let beats: Vec<f32> =
-                taktus::beats_of(&onsets, beat.period).into_iter().map(|b| b as f32).collect();
+            let beats: Vec<f32> = taktus::beats_of(&onsets, beat.period)
+                .into_iter()
+                .map(|b| b as f32)
+                .collect();
             let text = format!(
                 "{:.1} BPM (confidence {:.2}), {} beats",
                 bpm,
@@ -252,7 +258,9 @@ fn tool_demo(args: &Value) -> Result<ToolOut, ToolError> {
         return Err(ToolError::Protocol(format!("invalid bpm: {bpm}")));
     }
     if !key_shift.is_finite() || key_shift.abs() > 48.0 {
-        return Err(ToolError::Protocol(format!("invalid key_shift: {key_shift}")));
+        return Err(ToolError::Protocol(format!(
+            "invalid key_shift: {key_shift}"
+        )));
     }
     let text = crate::demo(out, bpm, key_shift).map_err(ToolError::Runtime)?;
     let structured = json!({"output": out, "bpm": bpm, "key_shift": key_shift});
@@ -284,7 +292,9 @@ fn tool_render_legacy(args: &Value) -> Result<ToolOut, ToolError> {
 
 fn tool_scan_plugins(args: &Value) -> Result<ToolOut, ToolError> {
     if !args.as_object().is_some_and(|o| o.is_empty()) {
-        return Err(ToolError::Protocol("scan_plugins takes no arguments".into()));
+        return Err(ToolError::Protocol(
+            "scan_plugins takes no arguments".into(),
+        ));
     }
     let scan = crate::scan_plugins_isolated();
     let plugins = parse_plugin_lines(&scan.plugins);
@@ -385,20 +395,21 @@ fn tool_import_legacy(args: &Value) -> Result<ToolOut, ToolError> {
 
 fn tool_list_midi_ports(args: &Value) -> Result<ToolOut, ToolError> {
     if !args.as_object().is_some_and(|o| o.is_empty()) {
-        return Err(ToolError::Protocol("list_midi_ports takes no arguments".into()));
+        return Err(ToolError::Protocol(
+            "list_midi_ports takes no arguments".into(),
+        ));
     }
     let (inputs, outputs) = alkali_midi::list_ports();
-    let text = format!(
-        "MIDI inputs: {:?}\nMIDI outputs: {:?}",
-        inputs, outputs
-    );
+    let text = format!("MIDI inputs: {:?}\nMIDI outputs: {:?}", inputs, outputs);
     let structured = json!({"inputs": inputs, "outputs": outputs});
     Ok((text, Some(structured)))
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<ToolOut, ToolError> {
     if !args.is_object() {
-        return Err(ToolError::Protocol("tool arguments must be an object".into()));
+        return Err(ToolError::Protocol(
+            "tool arguments must be an object".into(),
+        ));
     }
     match name {
         "info" => tool_info(args),
@@ -421,16 +432,28 @@ struct RpcError {
 
 impl RpcError {
     fn parse(msg: impl Into<String>) -> Self {
-        Self { code: -32700, message: msg.into() }
+        Self {
+            code: -32700,
+            message: msg.into(),
+        }
     }
     fn invalid_request(msg: impl Into<String>) -> Self {
-        Self { code: -32600, message: msg.into() }
+        Self {
+            code: -32600,
+            message: msg.into(),
+        }
     }
     fn method_not_found(msg: impl Into<String>) -> Self {
-        Self { code: -32601, message: msg.into() }
+        Self {
+            code: -32601,
+            message: msg.into(),
+        }
     }
     fn invalid_params(msg: impl Into<String>) -> Self {
-        Self { code: -32602, message: msg.into() }
+        Self {
+            code: -32602,
+            message: msg.into(),
+        }
     }
     fn to_json(&self) -> Value {
         json!({"code": self.code, "message": self.message})
@@ -503,20 +526,31 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, RpcError> {
         "shutdown" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tool_list()})),
         "tools/call" => call_tool_result(params),
-        _ => Err(RpcError::method_not_found(format!("method not found: {method}"))),
+        _ => Err(RpcError::method_not_found(format!(
+            "method not found: {method}"
+        ))),
     }
 }
 
 fn process_request(req: &Value) -> Option<Value> {
     let Some(obj) = req.as_object() else {
-        return Some(error_response(Value::Null, RpcError::invalid_request("request must be an object")));
+        return Some(error_response(
+            Value::Null,
+            RpcError::invalid_request("request must be an object"),
+        ));
     };
     let id = req.get("id").cloned();
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(error_response(id.unwrap_or(Value::Null), RpcError::invalid_request("jsonrpc must be \"2.0\"")));
+        return Some(error_response(
+            id.unwrap_or(Value::Null),
+            RpcError::invalid_request("jsonrpc must be \"2.0\""),
+        ));
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(error_response(id.unwrap_or(Value::Null), RpcError::invalid_request("method must be a string")));
+        return Some(error_response(
+            id.unwrap_or(Value::Null),
+            RpcError::invalid_request("method must be a string"),
+        ));
     };
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     match handle_method(method, &params) {
@@ -536,7 +570,8 @@ pub fn serve() {
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                let resp = error_response(Value::Null, RpcError::parse(format!("parse error: {e}")));
+                let resp =
+                    error_response(Value::Null, RpcError::parse(format!("parse error: {e}")));
                 let _ = writeln!(stdout, "{resp}");
                 let _ = stdout.flush();
                 continue;

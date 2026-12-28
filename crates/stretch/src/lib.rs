@@ -49,8 +49,8 @@ pub fn time_stretch_window(input: &[f32], channels: usize, ratio: f64, window: u
         } else {
             let overlap = win - hop_out;
             let lo = (expected - search as isize).max(0);
-            let hi = (expected + search as isize)
-                .min((in_frames - overlap.min(in_frames)) as isize);
+            let hi =
+                (expected + search as isize).min((in_frames - overlap.min(in_frames)) as isize);
             let mut best = expected.clamp(0, in_frames as isize - 1);
             let mut best_score = f32::MIN;
             if hi >= lo && out_pos + overlap <= out_frames {
@@ -61,8 +61,8 @@ pub fn time_stretch_window(input: &[f32], channels: usize, ratio: f64, window: u
                     let mut i = 0;
                     while i < overlap {
                         for c in 0..ch {
-                            score += out[(out_pos + i) * ch + c]
-                                * input[(cand as usize + i) * ch + c];
+                            score +=
+                                out[(out_pos + i) * ch + c] * input[(cand as usize + i) * ch + c];
                         }
                         i += stride;
                     }
@@ -91,13 +91,12 @@ pub fn time_stretch_window(input: &[f32], channels: usize, ratio: f64, window: u
             best
         };
         first = false;
-        for i in 0..win {
+        for (i, &w) in hann.iter().enumerate().take(win) {
             let dst = out_pos + i;
             if dst >= out_frames {
                 break;
             }
             let s = src + i as isize;
-            let w = hann[i];
             for c in 0..ch {
                 let v = if s >= 0 && (s as usize) < in_frames {
                     input[s as usize * ch + c]
@@ -200,8 +199,16 @@ mod tests {
         let input = sine(44_100, 440.0, 44_100.0);
         let longer = time_stretch(&input, 1, 1.5);
         let shorter = time_stretch(&input, 1, 0.75);
-        assert!((longer.len() as f64 - 66_150.0).abs() < 100.0, "{}", longer.len());
-        assert!((shorter.len() as f64 - 33_075.0).abs() < 100.0, "{}", shorter.len());
+        assert!(
+            (longer.len() as f64 - 66_150.0).abs() < 100.0,
+            "{}",
+            longer.len()
+        );
+        assert!(
+            (shorter.len() as f64 - 33_075.0).abs() < 100.0,
+            "{}",
+            shorter.len()
+        );
     }
 
     #[test]
@@ -237,7 +244,7 @@ mod tests {
         let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, s]).collect();
         let out = time_stretch(&stereo, 2, 1.333);
         assert_eq!(out.len() % 2, 0);
-        for pair in out.chunks_exact(2) {
+        for pair in out.as_chunks::<2>().0 {
             assert!((pair[0] - pair[1]).abs() < 1e-6);
         }
     }
@@ -282,7 +289,9 @@ mod hq_tests {
     #[test]
     fn hq_conform_length() {
         let sr = 44_100;
-        let samples: Vec<f32> = (0..sr * 2).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
+        let samples: Vec<f32> = (0..sr * 2)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
         let out = conform_hq(&samples, 2, sr, 120.0, 90.0, 0.0).expect("hq render");
         let ratio = out.len() as f64 / samples.len() as f64;
         assert!((ratio - 120.0 / 90.0).abs() < 0.05, "ratio {ratio}");

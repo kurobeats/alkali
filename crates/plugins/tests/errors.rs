@@ -16,10 +16,12 @@ fn missing_bundle(label: &str) -> PathBuf {
 }
 
 fn stereo_click() -> Vec<f32> {
-    (0..512).flat_map(|i| {
-        let sample = if i == 0 { 0.25 } else { 0.0 };
-        [sample, sample]
-    }).collect()
+    (0..512)
+        .flat_map(|i| {
+            let sample = if i == 0 { 0.25 } else { 0.0 };
+            [sample, sample]
+        })
+        .collect()
 }
 
 #[test]

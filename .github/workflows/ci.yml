@@ -6,7 +6,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - run: cargo fmt --check || true
-      - run: cargo clippy --workspace -- -D warnings || true
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
