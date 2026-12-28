@@ -85,6 +85,11 @@ alkali render-legacy <project-file> [out.wav]
 alkali mcp                              # MCP stdio server
 ```
 
+MCP tools: `info`, `beatmap`, `convert`, `demo`, `render_legacy`,
+`scan_plugins`, `scan_plugin`, `import_legacy`, `list_midi_ports`.
+Errors are JSON-RPC errors for protocol problems and `isError` results
+for tool failures; notifications and batches are supported.
+
 ## Building
 
 ```

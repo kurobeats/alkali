@@ -43,7 +43,7 @@ end with something playable.
 - [x] Legacy project import: structural Wave64 GUID parser ported from ACID2REAPER (MIT, attributed), verified against the real Hybrid.acd fixture; GUI + CLI import
 
 ## M6 — Agent-native + everywhere
-- [x] CLI + MCP server (stdio, info/beatmap/scan_plugins/import_legacy tools)
+- [x] CLI + feature-complete MCP server (stdio JSON-RPC 2.0: info, beatmap, convert, demo, render_legacy, scan_plugins, scan_plugin, import_legacy, list_midi_ports; errors, notifications, batches, version negotiation)
 - WASM: dropped by request 2026-12-28; desktop app only
 - [x] Releases: GitHub Actions matrix Linux/Windows/macOS + FreeBSD VM job on tag
 
