@@ -18,10 +18,46 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxcb1-dev libxkbcommon-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p alkali
+      - name: Build RPM package
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y rpm
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/alkali/Cargo.toml | head -1)
+          mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} dist
+          cp target/release/alkali rpmbuild/SOURCES/alkali
+          cat > rpmbuild/SPECS/alkali.spec <<EOF
+          Name: alkali
+          Version: ${version}
+          Release: 1
+          Summary: Loop-based digital audio workstation
+          License: GPL-3.0-only
+          URL: https://github.com/kurobeats/alkali
+          Source0: alkali
+          BuildArch: x86_64
+
+          %description
+          Alkali is a loop-based digital audio workstation written in Rust.
+
+          %install
+          mkdir -p %{buildroot}/usr/bin
+          install -m 0755 %{SOURCE0} %{buildroot}/usr/bin/alkali
+
+          %files
+          /usr/bin/alkali
+          EOF
+          rpmbuild --define "_topdir $PWD/rpmbuild" -bb rpmbuild/SPECS/alkali.spec
+          cp rpmbuild/RPMS/x86_64/alkali-*.rpm dist/
+          ls -l dist/
       - uses: actions/upload-artifact@v4
         with:
           name: alkali-${{ matrix.os }}
           path: |
             target/release/alkali
             target/release/alkali.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: alkali-rpm
+          path: dist/*.rpm
           if-no-files-found: error
