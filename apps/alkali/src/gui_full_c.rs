@@ -3620,7 +3620,7 @@ impl AlkaliApp {
                 if !self.master_bus_surround {
                     ui.heading("No Surround Project");
                     ui.label(
-                        "This project is stereo. Enable 5.1 surround to                          pan tracks in surround.",
+                        "This project is stereo. Enable 5.1 surround to pan tracks in surround.",
                     );
                     if ui.button("Enable 5.1 Surround").clicked() {
                         self.master_bus_surround = true;

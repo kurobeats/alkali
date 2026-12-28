@@ -3484,7 +3484,7 @@ impl AlkaliApp {
             }
             "file.open" => self.load(),
             "file.save" => self.save(),
-            "file.properties" => self.show_prefs = true,
+            "file.properties" => self.show_project_props = true,
             "file.close" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             "window.track_view" => {
                 self.status = "Track view focused".into();
@@ -4998,6 +4998,7 @@ impl AlkaliApp {
             style.spacing.indent = 12.0;
             style.spacing.menu_margin = egui::Margin::same(2);
             style.spacing.window_margin = egui::Margin::same(4);
+            style.animation_time = 0.0;
         });
     }
 
