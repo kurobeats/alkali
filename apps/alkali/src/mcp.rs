@@ -62,7 +62,7 @@ pub fn serve() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() { continue; }
         let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-        let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let id = req.get("id").cloned();
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let result = match method {
             "initialize" => serde_json::json!({
@@ -80,6 +80,7 @@ pub fn serve() {
             "ping" => serde_json::json!({}),
             _ => continue, // notifications etc.
         };
+        let Some(id) = id else { continue }; // JSON-RPC notifications get no response
         let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
         let _ = writeln!(stdout, "{resp}");
         let _ = stdout.flush();

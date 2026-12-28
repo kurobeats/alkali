@@ -379,13 +379,12 @@ pub fn write_opus(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> 
         let mut out = vec![0.0f32; out_frames * 2];
         for f in 0..out_frames {
             let src = f as f64 * sample_rate as f64 / 48_000.0;
-            let i = src as usize;
-            let frac = (src - i as f64) as f32;
-            if i + 1 < frames {
-                for ch in 0..2 {
-                    out[f * 2 + ch] = samples[i * 2 + ch] * (1.0 - frac)
-                        + samples[(i + 1) * 2 + ch] * frac;
-                }
+            let i0 = (src as usize).min(frames.saturating_sub(1));
+            let frac = (src - src.floor()) as f32;
+            let i1 = (i0 + 1).min(frames.saturating_sub(1));
+            for ch in 0..2 {
+                out[f * 2 + ch] = samples[i0 * 2 + ch] * (1.0 - frac)
+                    + samples[i1 * 2 + ch] * frac;
             }
         }
         out
@@ -433,6 +432,9 @@ pub fn write_opus(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> 
 
 /// Write AIFF (16-bit big-endian PCM, FORM/COMM/SSND).
 pub fn write_aiff(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
+    if channels == 0 {
+        return Vec::new();
+    }
     let frames = (samples.len() / channels as usize) as u32;
     let data_len = frames * channels as u32 * 2;
     let mut out = Vec::new();

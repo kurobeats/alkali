@@ -308,9 +308,17 @@ pub fn notes_to_musicxml(tracks: &[(String, Vec<(f32, f32, u8)>)], bpm: f64) -> 
         xml += &format!("<attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>\n<direction><sound tempo=\"{bpm:.0}\"/></direction>\n");
         let mut sorted = notes.clone();
         sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut cursor = 0i32;
         for (start, len, note) in sorted {
-            let _ = start;
+            let start_ticks = ((start.max(0.0) as f64) * 4.0).round() as i32;
             let duration = ((len * 4.0).round() as i32).max(1);
+            if start_ticks > cursor {
+                xml += &format!("<forward><duration>{}</duration></forward>\n", start_ticks - cursor);
+                cursor = start_ticks;
+            } else if start_ticks < cursor {
+                xml += &format!("<backup><duration>{}</duration></backup>\n", cursor - start_ticks);
+                cursor = start_ticks;
+            }
             let step = steps[(note % 12) as usize];
             let alter = alters[(note % 12) as usize];
             let octave = note / 12 - 1;
@@ -318,6 +326,7 @@ pub fn notes_to_musicxml(tracks: &[(String, Vec<(f32, f32, u8)>)], bpm: f64) -> 
             xml += &format!("<step>{step}</step>");
             if alter != 0 { xml += &format!("<alter>{alter}</alter>"); }
             xml += &format!("<octave>{octave}</octave></pitch><duration>{duration}</duration></note>\n");
+            cursor += duration;
         }
         xml += "</measure></part>\n";
     }

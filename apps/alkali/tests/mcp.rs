@@ -16,6 +16,9 @@ impl McpSession {
     fn spawn() -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_alkali"))
             .arg("mcp")
+            .env("HOME", temp_path("home"))
+            .env("CLAP_PATH", temp_path("clap"))
+            .env("ALKALI_CLAP_IGNORE_SYSTEM", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -255,10 +258,10 @@ fn beatmap_detects_click_track_and_reports_silence() {
 }
 
 #[test]
-fn scan_plugins_returns_text_without_crashing() {
+fn scan_plugins_returns_no_plugins_in_isolated_environment() {
     let mut session = McpSession::spawn();
     let text = call_tool(&mut session, 30, "scan_plugins", json!({}));
-    assert!(!text.is_empty());
+    assert_eq!(text, "no CLAP plug-ins found");
     session.close();
 }
 
@@ -312,6 +315,7 @@ fn unknown_tool_invalid_json_and_notifications_are_handled() {
     session.send_line("{ this is not json");
     session.send_line("");
     session.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    session.send(&json!({"jsonrpc": "2.0", "method": "ping"}));
     session.send(&json!({"jsonrpc": "2.0", "id": 51, "method": "ping"}));
     let resp = session.recv();
     assert_eq!(resp["id"], 51);

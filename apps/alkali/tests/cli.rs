@@ -297,7 +297,7 @@ fn info_missing_or_invalid_wav_reports_message_without_crash() {
     let dir = TempDir::new("info-errors");
     let missing = dir.join("missing.wav");
     let out = run_cli(&["info", path_str(&missing)]);
-    assert!(out.status.success(), "missing path crashed: {}", stderr(&out));
+    assert!(!out.status.success(), "missing path should fail: {}", stderr(&out));
     assert!(stdout(&out).is_empty());
     let err = stderr(&out);
     assert!(err.contains("could not read WAV"), "{err}");
@@ -306,7 +306,7 @@ fn info_missing_or_invalid_wav_reports_message_without_crash() {
     let invalid = dir.join("invalid.wav");
     fs::write(&invalid, b"not a wave file").expect("write invalid file");
     let out = run_cli(&["info", path_str(&invalid)]);
-    assert!(out.status.success(), "invalid WAV crashed: {}", stderr(&out));
+    assert!(!out.status.success(), "invalid WAV should fail: {}", stderr(&out));
     assert!(stdout(&out).is_empty());
     let err = stderr(&out);
     assert!(err.contains("could not read WAV"), "{err}");
@@ -356,7 +356,7 @@ fn beatmap_silence_reports_no_tempo_on_stderr() {
     write_wav_file(&path, &wav);
 
     let out = run_cli(&["beatmap", path_str(&path)]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(!out.status.success(), "silence should fail: {}", stderr(&out));
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("found no tempo"), "{err}");
@@ -426,7 +426,7 @@ fn convert_missing_input_reports_error_and_creates_no_output() {
     let input = dir.join("missing.wav");
     let output = dir.join("out.flac");
     let out = run_cli(&["convert", path_str(&input), path_str(&output)]);
-    assert!(out.status.success(), "missing input crashed: {}", stderr(&out));
+    assert!(!out.status.success(), "missing input should fail: {}", stderr(&out));
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("could not read WAV"), "{err}");
@@ -516,6 +516,7 @@ fn scan_plugins_empty_search_paths_reports_none() {
         .arg("scan-plugins")
         .env("CLAP_PATH", &claps)
         .env("HOME", &home)
+        .env("ALKALI_CLAP_IGNORE_SYSTEM", "1")
         .output()
         .expect("spawn scan-plugins");
     assert!(out.status.success(), "stderr: {}", stderr(&out));
@@ -538,21 +539,24 @@ fn scan_plugins_invalid_clap_exits_success_without_crashing() {
         .arg("scan-plugins")
         .env("CLAP_PATH", &claps)
         .env("HOME", &home)
+        .env("ALKALI_CLAP_IGNORE_SYSTEM", "1")
         .output()
         .expect("spawn scan-plugins");
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let s = stdout(&out);
     assert!(!s.contains("no CLAP plug-ins found"), "{s}");
     assert!(!s.contains("panicked"), "{s}");
-    assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("skipped (crashed or failed)"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
 }
 
 #[test]
-fn scan_one_nonexistent_bundle_prints_error_and_exits_success() {
+fn scan_one_nonexistent_bundle_prints_error_and_fails() {
     let dir = TempDir::new("scan-one");
     let missing = dir.join("missing.clap");
     let out = run_cli(&["scan-one", path_str(&missing)]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     let err = stderr(&out);
     assert!(err.contains("missing.clap"), "{err}");
@@ -560,11 +564,44 @@ fn scan_one_nonexistent_bundle_prints_error_and_exits_success() {
 }
 
 #[test]
-fn unknown_subcommand_prints_usage() {
+fn unknown_subcommand_prints_usage_and_fails() {
     let out = run_cli(&["definitely-not-a-subcommand"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    let s = stdout(&out);
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    let s = stderr(&out);
     assert!(s.contains("Usage:"), "{s}");
     assert!(s.contains("alkali demo"), "{s}");
     assert!(s.contains("import-legacy"), "{s}");
+}
+
+#[test]
+fn demo_rejects_invalid_bpm_and_key_shift() {
+    let dir = TempDir::new("demo-invalid");
+    let out_path = dir.join("out.wav");
+    for args in [
+        vec!["demo", path_str(&out_path), "0", "0"],
+        vec!["demo", path_str(&out_path), "-120", "0"],
+        vec!["demo", path_str(&out_path), "NaN", "0"],
+        vec!["demo", path_str(&out_path), "120", "NaN"],
+    ] {
+        let out = run_cli(&args);
+        assert!(!out.status.success(), "args {args:?} should fail");
+        assert!(!out_path.exists(), "args {args:?} created output");
+        assert!(stderr(&out).contains("invalid"), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn render_legacy_missing_or_invalid_project_fails_cleanly() {
+    let dir = TempDir::new("render-legacy-errors");
+    let missing = dir.join("missing.acd");
+    let out = run_cli(&["render-legacy", path_str(&missing)]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("could not read"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
+
+    let invalid = dir.join("invalid.acd");
+    fs::write(&invalid, b"not a legacy project").unwrap();
+    let out = run_cli(&["render-legacy", path_str(&invalid)]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("could not parse legacy project"), "{}", stderr(&out));
 }

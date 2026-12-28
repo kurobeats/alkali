@@ -81,12 +81,15 @@ impl TempoMap {
     }
 
     pub fn set(&mut self, beat: f64, bpm: f64) {
+        if !beat.is_finite() || !bpm.is_finite() || bpm <= 0.0 {
+            return;
+        }
         match self.markers.iter_mut().find(|m| m.beat == beat) {
             Some(m) => m.bpm = bpm,
             None => {
                 self.markers.push(TempoMarker { beat, bpm });
                 self.markers
-                    .sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+                    .sort_by(|a, b| a.beat.total_cmp(&b.beat));
             }
         }
     }

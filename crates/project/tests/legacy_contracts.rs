@@ -962,3 +962,12 @@ fn hybrid_fixture_referenced_media_finds_track_filenames() {
     assert_eq!(unique.len(), refs.len(), "duplicate references in {refs:?}");
     assert_eq!(refs, referenced_media(&bytes));
 }
+
+#[test]
+fn referenced_media_dedupes_case_variants() {
+    let bytes = b"C:\\Loops\\Drums.WAV\0C:\\loops\\drums.wav\0C:\\Loops\\BASS.MID\0c:\\loops\\bass.mid\0";
+    assert_eq!(
+        referenced_media(bytes),
+        vec!["C:\\Loops\\Drums.WAV", "C:\\Loops\\BASS.MID"]
+    );
+}

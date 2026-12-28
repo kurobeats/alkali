@@ -20,8 +20,10 @@ pub fn search_paths() -> Vec<PathBuf> {
     if let Ok(extra) = std::env::var("CLAP_PATH") {
         paths.extend(extra.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
     }
-    paths.push(PathBuf::from("/usr/lib/clap"));
-    paths.push(PathBuf::from("/usr/local/lib/clap"));
+    if std::env::var_os("ALKALI_CLAP_IGNORE_SYSTEM").is_none() {
+        paths.push(PathBuf::from("/usr/lib/clap"));
+        paths.push(PathBuf::from("/usr/local/lib/clap"));
+    }
     paths
 }
 
@@ -42,7 +44,13 @@ pub fn find_bundles() -> Vec<PathBuf> {
                         for arch in inner.flatten() {
                             if let Ok(libs) = std::fs::read_dir(arch.path()) {
                                 for lib in libs.flatten() {
-                                    found.push(lib.path());
+                                    let lib_path = lib.path();
+                                    let is_lib = lib_path.is_file()
+                                        && lib_path.extension().and_then(|e| e.to_str())
+                                            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "so" | "dylib" | "dll"));
+                                    if is_lib {
+                                        found.push(lib_path);
+                                    }
                                 }
                             }
                         }

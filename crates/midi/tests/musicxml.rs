@@ -108,3 +108,16 @@ fn musicxml_escapes_track_names() {
         "{xml}"
     );
 }
+
+#[test]
+fn musicxml_emits_forward_and_backup_for_note_timing() {
+    let xml = notes_to_musicxml(
+        &[("Timing".into(), vec![(2.0, 1.0, 60), (0.5, 2.0, 64)])],
+        120.0,
+    );
+    let initial_gap = xml.find("<forward><duration>2</duration></forward>").expect("initial gap");
+    let note_e = xml.find("<step>E</step>").expect("E note");
+    let backup = xml.find("<backup><duration>2</duration></backup>").expect("overlap backup");
+    let note_c = xml.find("<step>C</step>").expect("C note");
+    assert!(initial_gap < note_e && note_e < backup && backup < note_c, "{xml}");
+}

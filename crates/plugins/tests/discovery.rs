@@ -146,11 +146,14 @@ fn find_bundles_resolves_files_and_bundle_dirs_and_ignores_others() {
     fs::create_dir_all(&inner).unwrap();
     let libbar = inner.join("libbar.so");
     fs::write(&libbar, b"library placeholder").unwrap();
+    let inner_readme = inner.join("readme.txt");
+    fs::write(&inner_readme, b"not a library").unwrap();
 
     let ignored = [
         clap_dir.join("readme.txt"),
         clap_dir.join("plugin.so"),
         clap_dir.join("foo.clap.bak"),
+        inner_readme.clone(),
     ];
     for path in &ignored {
         fs::write(path, b"ignored").unwrap();

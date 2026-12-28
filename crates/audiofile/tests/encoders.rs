@@ -326,3 +326,9 @@ fn write_wav_multichannel_has_header_fields_and_reads_back_as_six_channels() {
         assert!((expected - actual).abs() <= 2.0 / 32_768.0, "{expected} vs {actual}");
     }
 }
+
+#[test]
+fn write_aiff_zero_channels_returns_empty_without_panicking() {
+    let bytes = write_aiff(&[0.5, -0.5, 0.25, -0.25], 44_100, 0);
+    assert!(bytes.is_empty());
+}

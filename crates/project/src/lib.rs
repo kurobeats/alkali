@@ -39,7 +39,7 @@ pub fn referenced_media(bytes: &[u8]) -> Vec<String> {
     for s in extract_strings(bytes, 5) {
         let lower = s.to_lowercase();
         for ext in [".wav", ".mid", ".midi", ".aif", ".aiff", ".mp3"] {
-            if lower.ends_with(ext) && !seen.contains(&s) {
+            if lower.ends_with(ext) && !seen.iter().any(|s: &String| s.to_lowercase() == lower) {
                 seen.push(s.clone());
             }
         }

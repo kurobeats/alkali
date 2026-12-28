@@ -281,3 +281,22 @@ fn paint_invariants_contiguous_and_sum_lengths() {
         approx(last.start_beat + last.length_beats, to);
     }
 }
+
+#[test]
+fn tempo_map_ignores_non_finite_and_non_positive_markers() {
+    let mut map = TempoMap::new(120.0);
+    map.set(4.0, 90.0);
+    let before_bpm = map.bpm_at(0.0);
+    map.set(f64::NAN, 100.0);
+    map.set(f64::INFINITY, 100.0);
+    map.set(8.0, f64::NAN);
+    map.set(8.0, f64::INFINITY);
+    map.set(8.0, 0.0);
+    map.set(8.0, -60.0);
+    approx(map.bpm_at(0.0), before_bpm);
+    approx(map.bpm_at(4.0), 90.0);
+    approx(map.bpm_at(8.0), 90.0);
+    approx(map.bpm_at(100.0), 90.0);
+    approx(map.beat_to_seconds(4.0), 4.0 * 60.0 / 120.0);
+    approx(map.beat_to_seconds(8.0), 4.0 * 60.0 / 120.0 + 4.0 * 60.0 / 90.0);
+}

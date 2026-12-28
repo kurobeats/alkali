@@ -187,7 +187,7 @@ pub(crate) fn conform(track: &Wav, bpm: f64, semitones: f64) -> Wav {
     Wav { sample_rate: track.sample_rate, channels: 2, samples, loop_meta: track.loop_meta.clone() }
 }
 
-fn demo(out: &str, bpm: f64, semitones: f64) {
+fn demo(out: &str, bpm: f64, semitones: f64) -> Result<(), String> {
     let total_beats = 32.0;
     let frames = (total_beats * 60.0 / bpm * SR as f64) as usize;
     let mut mix = vec![0.0f32; frames * 2];
@@ -200,27 +200,45 @@ fn demo(out: &str, bpm: f64, semitones: f64) {
         *s = s.tanh() * 0.95;
     }
     let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
-    std::fs::write(out, write_wav(&wav)).expect("write demo wav");
+    std::fs::write(out, write_wav(&wav)).map_err(|e| format!("write {out}: {e}"))?;
     println!(
         "wrote {out}: {:.1}s, {} BPM, painted from 3 generated loop-tagged loops ({} beats each)",
         wav.duration_seconds(),
         bpm,
         LOOP_BEATS
     );
+    Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("demo") => demo(
-            args.get(2).map(String::as_str).unwrap_or("alkali-demo.wav"),
-            args.get(3).and_then(|s| s.parse().ok()).unwrap_or(BPM),
-            args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        ),
+        Some("demo") => {
+            let out = args.get(2).map(String::as_str).unwrap_or("alkali-demo.wav");
+            let bpm = match args.get(3) {
+                Some(s) => match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (1.0..=1000.0).contains(&v) => v,
+                    _ => { eprintln!("invalid bpm: {s}"); std::process::exit(1); }
+                },
+                None => BPM,
+            };
+            let semitones = match args.get(4) {
+                Some(s) => match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v.abs() <= 48.0 => v,
+                    _ => { eprintln!("invalid key shift: {s}"); std::process::exit(1); }
+                },
+                None => 0.0,
+            };
+            if let Err(e) = demo(out, bpm, semitones) {
+                eprintln!("demo failed: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("mcp") => mcp::serve(),
         Some("gui") | None => {
             if let Err(e) = gui::run() {
                 eprintln!("GUI failed: {e}");
+                std::process::exit(1);
             }
         }
         Some("info") => {
@@ -234,7 +252,7 @@ fn main() {
                         None => println!("no loop metadata (try: alkali beatmap {path})"),
                     }
                 }
-                None => eprintln!("could not read WAV: {path}"),
+                None => { eprintln!("could not read WAV: {path}"); std::process::exit(1); }
             }
         }
         Some("beatmap") => {
@@ -251,21 +269,23 @@ fn main() {
                             println!("{path}: {:.1} BPM (confidence {:.2}), {} beats",
                                 60.0 / beat.period, beat.sure, beats.len());
                         }
-                        None => eprintln!("beat mapping found no tempo in {path}"),
+                        None => { eprintln!("beat mapping found no tempo in {path}"); std::process::exit(1); }
                     }
                 }
-                None => eprintln!("could not read WAV: {path}"),
+                None => { eprintln!("could not read WAV: {path}"); std::process::exit(1); }
             }
         }
         Some("scan-one") => {
             // Crash-isolated helper: describe one bundle, print JSON lines.
-            if let Some(path) = args.get(2) {
-                match alkali_plugins::describe_bundle(&std::path::PathBuf::from(path)) {
-                    Ok(infos) => for i in infos {
-                        println!("{}\t{}\t{}", i.id, i.name, i.path.display());
-                    },
-                    Err(e) => eprintln!("{e}"),
-                }
+            let Some(path) = args.get(2) else {
+                eprintln!("scan-one needs a bundle path");
+                std::process::exit(1);
+            };
+            match alkali_plugins::describe_bundle(&std::path::PathBuf::from(path)) {
+                Ok(infos) => for i in infos {
+                    println!("{}\t{}\t{}", i.id, i.name, i.path.display());
+                },
+                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
             }
         }
         Some("scan-plugins") => {
@@ -313,7 +333,7 @@ fn main() {
                         println!("(no embedded paths found — send a sample file for structural parsing)");
                     }
                 }
-                Err(e) => eprintln!("could not read {path}: {e}"),
+                Err(e) => { eprintln!("could not read {path}: {e}"); std::process::exit(1); }
             }
         }
         Some("convert") => {
@@ -333,20 +353,29 @@ fn main() {
                     };
                     match result {
                         Ok(bytes) => {
-                            let _ = std::fs::write(outp, &bytes);
+                            if let Err(e) = std::fs::write(outp, &bytes) {
+                                eprintln!("could not write {outp}: {e}");
+                                std::process::exit(1);
+                            }
                             println!("wrote {outp} ({} KB)", bytes.len() / 1024);
                         }
-                        Err(e) => eprintln!("convert failed: {e}"),
+                        Err(e) => { eprintln!("convert failed: {e}"); std::process::exit(1); }
                     }
                 }
-                None => eprintln!("could not read WAV: {inp}"),
+                None => { eprintln!("could not read WAV: {inp}"); std::process::exit(1); }
             }
         }
         Some("render-legacy") => {
             let path = args.get(2).map(String::as_str).unwrap_or("");
             let out = args.get(3).map(String::as_str).unwrap_or("alkali-legacy-render.wav");
-            let bytes = std::fs::read(path).expect("read project");
-            let proj = alkali_project::parse_legacy_project(&bytes).expect("parse project");
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(e) => { eprintln!("could not read {path}: {e}"); std::process::exit(1); }
+            };
+            let Some(proj) = alkali_project::parse_legacy_project(&bytes) else {
+                eprintln!("could not parse legacy project: {path}");
+                std::process::exit(1);
+            };
             let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
             let total_beats = proj.tracks.iter()
                 .flat_map(|tr| tr.events.iter().map(|e| e.position_beats + e.length_beats))
@@ -399,11 +428,17 @@ fn main() {
             }
             for s in &mut mix { *s = s.tanh(); }
             let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
-            std::fs::write(out, write_wav(&wav)).expect("write render");
+            if let Err(e) = std::fs::write(out, write_wav(&wav)) {
+                eprintln!("could not write {out}: {e}");
+                std::process::exit(1);
+            }
             println!("Rendered {out}: {:.0} BPM, {total_beats:.0} beats, {:.1}s",
                 proj.tempo_bpm, total_beats * 60.0 / proj.tempo_bpm);
         }
-        _ => println!("Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.wav>\n  alkali import-legacy <project-file>\n  alkali render-legacy <project-file> [out.wav]"),
+        _ => {
+            eprintln!("Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.wav>\n  alkali import-legacy <project-file>\n  alkali render-legacy <project-file> [out.wav]");
+            std::process::exit(1);
+        }
     }
 }
 

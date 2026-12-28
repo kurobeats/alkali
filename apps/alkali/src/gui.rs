@@ -496,8 +496,8 @@ impl AlkaliApp {
     /// constant-power gains to L/R/Ls/Rs, centre from front-centre
     /// proximity, LFE fed a lowpassed sum.
     fn render_surround(&self) -> Vec<f32> {
-        let (_mix, stems) = self.render_mix_stems();
-        let frames = stems.first().map(|s| s.2.len() / 2).unwrap_or(0);
+        let (mix, stems) = self.render_mix_stems();
+        let frames = mix.len() / 2;
         let mut out = vec![0.0f32; frames * 6];
         for (x, y, stem) in &stems {
             // Constant-power gains: front/rear from Y, left/right from X.
@@ -1810,12 +1810,32 @@ fn export_midi(tracks: &[Track], bpm: f64) -> Vec<u8> {
     tempo.extend([0xff, 0x2f, 0x00]);
     track_chunks.push(tempo);
     for track in tracks {
-        if track.step_notes.is_empty() { continue; }
+        let mut notes: Vec<(f64, f64, u8, u8)> = track
+            .step_notes
+            .iter()
+            .map(|&(beat, pitch)| (beat as f64, 0.5, pitch, 100))
+            .collect();
+        if track.kind == "midi" && !track.source.is_empty() {
+            if let Some(midi) = std::fs::read(&track.source).ok()
+                .and_then(|b| alkali_midi::parse_smf(&b))
+            {
+                for &(start, len) in &track.events {
+                    notes.extend(
+                        midi.notes
+                            .iter()
+                            .filter(|n| n.start_beat < len as f64)
+                            .map(|n| (n.start_beat + start as f64, n.length_beats, n.pitch, n.velocity)),
+                    );
+                }
+            }
+        }
+        if notes.is_empty() { continue; }
         let mut events: Vec<(u32, [u8; 3])> = Vec::new();
-        for (beat, pitch) in &track.step_notes {
-            let start = (*beat as f64 * ppq as f64) as u32;
-            events.push((start, [0x90, *pitch, 100]));
-            events.push((start + ppq / 2, [0x80, *pitch, 0]));
+        for (beat, length, pitch, velocity) in notes {
+            let start = (beat.max(0.0) * ppq as f64) as u32;
+            let len_ticks = ((length.max(0.05) * ppq as f64) as u32).max(1);
+            events.push((start, [0x90, pitch, velocity.clamp(1, 127)]));
+            events.push((start + len_ticks, [0x80, pitch, 0]));
         }
         events.sort_by_key(|e| e.0);
         let mut chunk = Vec::new();
@@ -2099,7 +2119,9 @@ mod tests {
         assert_eq!(empty_mix.len(), frames * 2);
         assert!(empty_mix.iter().all(|s| s.is_finite() && s.abs() <= 0.95));
         assert!(empty_mix.iter().all(|s| *s == 0.0));
-        assert_eq!(app.render_surround().len(), 0);
+        let empty_surround = app.render_surround();
+        assert_eq!(empty_surround.len(), frames * 6);
+        assert!(empty_surround.iter().all(|s| *s == 0.0));
 
         let mut muted = test_track("chords");
         muted.muted = true;
@@ -2144,6 +2166,24 @@ mod tests {
         assert_eq!(restored.tracks[0].loop_beats, 3.5);
         assert_eq!(restored.tracks[0].auto_env, vec![(0.0, 0.2), (4.0, 0.8)]);
         assert_eq!(restored.tracks[0].surround_env, vec![(0.0, -1.0), (8.0, 1.0)]);
+    }
+
+    #[test]
+    fn export_midi_includes_midi_track_events() {
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/hybrid/Hybrid Drums.mid"
+        );
+        let mut track = test_track(source);
+        track.kind = "midi".into();
+        track.events = vec![(0.0, 4.0)];
+        let bytes = export_midi(&[track], 120.0);
+        let midi = alkali_midi::parse_smf(&bytes).expect("valid exported SMF");
+        assert!(!midi.notes.is_empty());
+        assert!(midi.notes.iter().all(|n| n.start_beat < 4.0));
+        assert_eq!(midi.notes.len(), alkali_midi::parse_smf(
+            &std::fs::read(source).expect("read fixture midi")
+        ).expect("parse fixture midi").notes.iter().filter(|n| n.start_beat < 4.0).count());
     }
 
     #[test]
