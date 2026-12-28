@@ -8,7 +8,8 @@ macOS.
 ## Arranging
 
 - Paint, erase and select tools with beat snapping, drag-painting and
-  right-click erase; equal-power crossfades at event edges
+  right-click erase; event slip/offset, source-preserving split/join and
+  smooth/sharp/hold fade curves
 - Loop, one-shot, beat-mapped, MIDI, bus and video tracks, unlimited count
 - Real-time tempo and key: rooted loops pitch-shift to the project key,
   drums stretch only; tempo and key envelopes warp and transpose the render
@@ -16,7 +17,9 @@ macOS.
 - Ripple editing, split/join, duplicate, paste-repeat, nudge, trim keys,
   chopper loop cloning, markers, loop region, punch region, time selection
 - Track rename, colour, reorder, clone, playlists of alternate event sets,
-  VCA groups, freeze/consolidate
+  VCA groups, freeze/consolidate, ACID-style bus tracks with routed sends
+- Variable project length, key root + major/minor, 1/1–99/32 time signatures,
+  markers and full project-state save/load
 - Undo/redo (100 deep), autosave, project save/load, project zip packing
   with referenced media
 
@@ -37,8 +40,9 @@ macOS.
 
 - Standard MIDI File import, piano roll with step recording, event list,
   quantize and transpose
-- Built-in synth so MIDI tracks sound immediately, plus DLS and SF2
-  soundfont rendering for sampled instruments
+- Built-in synth so MIDI tracks sound immediately, plus per-track DLS/SF2
+  soundfont rendering for sampled instruments; SMF import preserves CC,
+  pitch bend, program changes, aftertouch, SysEx and full tempo map
 - External MIDI ports, MIDI clock and MTC output
 - Audio-to-MIDI pitch tracking, MusicXML score export, MIDI export
 
@@ -56,7 +60,7 @@ macOS.
   project tempo and key before you commit; drag files to the timeline
 - Legacy project import: tempo, meter, tracks, events and media recovered
   from old project files, including MIDI tracks and their soundfonts
-- Render to WAV, FLAC, MP3, Ogg Opus, AIFF, BWF, RF64, 5.1 WAV, stems,
+- Render to 16/24-bit WAV, FLAC, MP3, Ogg Opus, AIFF, BWF, RF64, 5.1 WAV, stems,
   MIDI, MusicXML, video mux, disc image, and a publishable HTML page
 - Peak and loudness reporting, peak and LUFS normalise renders, TPDF dither
 - Loop metadata is read and written in WAV files, so loops carry their

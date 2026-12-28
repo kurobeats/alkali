@@ -36,8 +36,19 @@ pub fn play_buffer(
     sample_rate: u32,
     loop_region: Option<(usize, usize)>,
 ) -> Result<Player, String> {
+    play_buffer_from(samples, sample_rate, loop_region, 0)
+}
+
+/// As `play_buffer`, starting at `start_frame` (clamped into the loop region
+/// when looped) so live tempo/key re-renders can resume at the same beat.
+pub fn play_buffer_from(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    loop_region: Option<(usize, usize)>,
+    start_frame: usize,
+) -> Result<Player, String> {
     let stop = Arc::new(AtomicBool::new(false));
-    let position = Arc::new(AtomicUsize::new(0));
+    let position = Arc::new(AtomicUsize::new(start_frame));
     let (stop_t, pos_t) = (stop.clone(), position.clone());
     let stop_cb = stop.clone();
 
@@ -54,7 +65,16 @@ pub fn play_buffer(
 
     std::thread::spawn(move || {
         let total_frames = samples.len() / 2;
-        let mut frame = loop_region.map(|(s, _)| s).unwrap_or(0);
+        let mut frame = match loop_region {
+            Some((s, e)) => {
+                if start_frame >= s && start_frame < e {
+                    start_frame
+                } else {
+                    s
+                }
+            }
+            None => start_frame.min(total_frames.saturating_sub(1)),
+        };
         // Simple linear resample step if device rate differs.
         let step = sample_rate as f64 / device_rate as f64;
         let mut frac = 0.0f64;

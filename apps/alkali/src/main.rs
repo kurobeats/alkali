@@ -168,6 +168,40 @@ pub(crate) fn paint_into(
     gain: f32,
     bpm: f64,
 ) {
+    paint_event_into(
+        mix, track, from_beat, to_beat, 0.0, 0.0, 0.0, "smooth", gain, bpm,
+    );
+}
+
+fn fade_gain(t: f32, curve: &str) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    match curve {
+        "sharp" => t * t,
+        "hold" => {
+            if t >= 1.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => (t * std::f32::consts::FRAC_PI_2).sin(),
+    }
+}
+
+/// Paint one event with source offset and fade times (beats).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_event_into(
+    mix: &mut [f32],
+    track: &Wav,
+    from_beat: f64,
+    to_beat: f64,
+    source_start_beat: f64,
+    fade_in_beats: f64,
+    fade_out_beats: f64,
+    fade_curve: &str,
+    gain: f32,
+    bpm: f64,
+) {
     let frames_per_beat = SR as f64 * 60.0 / bpm;
     let start = (from_beat * frames_per_beat) as usize;
     let end = (to_beat * frames_per_beat) as usize;
@@ -175,19 +209,25 @@ pub(crate) fn paint_into(
     if track_frames == 0 {
         return;
     }
-    // Equal-power crossfade at event edges (0.05 beat) to avoid clicks
-    // where painted events butt against each other.
-    let fade = (frames_per_beat * 0.05) as usize;
+    let offset = (source_start_beat * frames_per_beat) as usize;
+    let fade_in = if fade_in_beats > 0.0 {
+        (fade_in_beats * frames_per_beat) as usize
+    } else {
+        (frames_per_beat * 0.05) as usize
+    };
+    let fade_out = if fade_out_beats > 0.0 {
+        (fade_out_beats * frames_per_beat) as usize
+    } else {
+        (frames_per_beat * 0.05) as usize
+    };
     for f in start..end.min(mix.len() / 2) {
-        let src = (f - start) % track_frames;
+        let src = (offset + (f - start)) % track_frames;
         let mut g = gain;
-        if f - start < fade {
-            let t = (f - start) as f32 / fade as f32;
-            g *= (t * std::f32::consts::FRAC_PI_2).sin();
+        if fade_in > 0 && f - start < fade_in {
+            g *= fade_gain((f - start) as f32 / fade_in as f32, fade_curve);
         }
-        if end - f < fade {
-            let t = (end - f) as f32 / fade as f32;
-            g *= (t * std::f32::consts::FRAC_PI_2).sin();
+        if fade_out > 0 && end - f < fade_out {
+            g *= fade_gain((end - f) as f32 / fade_out as f32, fade_curve);
         }
         mix[f * 2] += track.samples[src * 2] * g;
         mix[f * 2 + 1] += track.samples[src * 2 + 1] * g;

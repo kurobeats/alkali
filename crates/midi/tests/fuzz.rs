@@ -159,6 +159,25 @@ fn assert_midi_invariants(midi: &MidiFile, ctx: &str) {
         assert!(note.channel <= 15, "{ctx}: channel {}", note.channel);
         assert!(note.velocity > 0, "{ctx}: zero velocity note");
     }
+    for event in &midi.events {
+        assert!(
+            event.beat.is_finite() && event.beat >= 0.0,
+            "{ctx}: invalid event beat {}",
+            event.beat
+        );
+        assert!(
+            event.channel <= 15,
+            "{ctx}: event channel {}",
+            event.channel
+        );
+    }
+    for &(beat, bpm) in &midi.tempo_map {
+        assert!(
+            beat.is_finite() && beat >= 0.0,
+            "{ctx}: invalid tempo beat {beat}"
+        );
+        assert!(bpm.is_finite() && bpm > 0.0, "{ctx}: invalid tempo {bpm}");
+    }
 }
 
 fn check_no_panic(bytes: &[u8], ctx: &str) {

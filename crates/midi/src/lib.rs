@@ -10,9 +10,37 @@ pub struct Note {
     pub channel: u8,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum MidiEventKind {
+    /// Controller change (0xB0..=0xBF).
+    ControlChange { controller: u8, value: u8 },
+    /// Program change (0xC0..=0xCF).
+    ProgramChange { program: u8 },
+    /// Channel pressure (0xD0..=0xDF).
+    ChannelPressure { pressure: u8 },
+    /// Polyphonic key pressure (0xA0..=0xAF).
+    PolyAftertouch { pitch: u8, pressure: u8 },
+    /// Pitch bend (0xE0..=0xEF), raw 14-bit value (0..=16383, center 8192).
+    PitchBend { value: u16 },
+    /// SysEx payload bytes (0xF0 / 0xF7), as stored in the track.
+    SysEx { data: Vec<u8> },
+}
+
+/// A non-note channel/system event, timed in beats (quarter notes).
+/// `channel` is 0 for system events such as SysEx.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MidiEvent {
+    pub beat: f64,
+    pub channel: u8,
+    pub kind: MidiEventKind,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MidiFile {
     pub notes: Vec<Note>,
+    pub events: Vec<MidiEvent>,
+    /// Every tempo event as `(beat, bpm)`, sorted by beat.
+    pub tempo_map: Vec<(f64, f64)>,
     pub tempo_bpm: Option<f64>,
     pub beats: f64,
 }
@@ -22,15 +50,16 @@ fn read_vlq(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     loop {
         let b = *bytes.get(*pos)?;
         *pos += 1;
-        value = (value << 7) | (b & 0x7f) as u32;
+        value = value.checked_mul(128)?.checked_add((b & 0x7f) as u32)?;
         if b & 0x80 == 0 {
             return Some(value);
         }
     }
 }
 
-/// Parse a format 0/1 Standard MIDI File. Tempo map is flattened to
-/// the first tempo event; note timing is in beats (quarter notes).
+/// Parse a format 0/1 Standard MIDI File. Note timing is in beats (quarter
+/// notes); all tempo events are kept in `tempo_map` while `tempo_bpm` holds
+/// the first tempo event.
 pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
     if bytes.get(0..4)? != b"MThd" {
         return None;
@@ -87,11 +116,55 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                         });
                     }
                 }
-                0xa0..=0xbf | 0xe0..=0xef => {
+                0xa0..=0xaf => {
+                    let pitch = *track.get(p)?;
+                    let pressure = *track.get(p + 1)?;
                     p += 2;
+                    out.events.push(MidiEvent {
+                        beat: tick as f64 / division,
+                        channel: status & 0x0f,
+                        kind: MidiEventKind::PolyAftertouch { pitch, pressure },
+                    });
                 }
-                0xc0..=0xdf => {
+                0xb0..=0xbf => {
+                    let controller = *track.get(p)?;
+                    let value = *track.get(p + 1)?;
+                    p += 2;
+                    out.events.push(MidiEvent {
+                        beat: tick as f64 / division,
+                        channel: status & 0x0f,
+                        kind: MidiEventKind::ControlChange { controller, value },
+                    });
+                }
+                0xc0..=0xcf => {
+                    let program = *track.get(p)?;
                     p += 1;
+                    out.events.push(MidiEvent {
+                        beat: tick as f64 / division,
+                        channel: status & 0x0f,
+                        kind: MidiEventKind::ProgramChange { program },
+                    });
+                }
+                0xd0..=0xdf => {
+                    let pressure = *track.get(p)?;
+                    p += 1;
+                    out.events.push(MidiEvent {
+                        beat: tick as f64 / division,
+                        channel: status & 0x0f,
+                        kind: MidiEventKind::ChannelPressure { pressure },
+                    });
+                }
+                0xe0..=0xef => {
+                    let lsb = *track.get(p)?;
+                    let msb = *track.get(p + 1)?;
+                    p += 2;
+                    out.events.push(MidiEvent {
+                        beat: tick as f64 / division,
+                        channel: status & 0x0f,
+                        kind: MidiEventKind::PitchBend {
+                            value: (lsb as u16) | ((msb as u16) << 7),
+                        },
+                    });
                 }
                 0xff => {
                     let meta = *track.get(p)?;
@@ -101,12 +174,16 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                     if end > track.len() {
                         return None;
                     }
-                    if meta == 0x51 && mlen == 3 && out.tempo_bpm.is_none() {
+                    if meta == 0x51 && mlen == 3 {
                         let mpqn = ((track[p] as u32) << 16)
                             | ((track[p + 1] as u32) << 8)
                             | track[p + 2] as u32;
                         if mpqn > 0 {
-                            out.tempo_bpm = Some(60_000_000.0 / mpqn as f64);
+                            let bpm = 60_000_000.0 / mpqn as f64;
+                            out.tempo_map.push((tick as f64 / division, bpm));
+                            if out.tempo_bpm.is_none() {
+                                out.tempo_bpm = Some(bpm);
+                            }
                         }
                     }
                     p = end;
@@ -117,6 +194,13 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                     if end > track.len() {
                         return None;
                     }
+                    out.events.push(MidiEvent {
+                        beat: tick as f64 / division,
+                        channel: 0,
+                        kind: MidiEventKind::SysEx {
+                            data: track[p..end].to_vec(),
+                        },
+                    });
                     p = end;
                 }
                 _ => return None,
@@ -126,6 +210,9 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
     }
     out.notes
         .sort_by(|a, b| a.start_beat.partial_cmp(&b.start_beat).unwrap());
+    out.events
+        .sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+    out.tempo_map.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     Some(out)
 }
 

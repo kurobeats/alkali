@@ -1,4 +1,4 @@
-use alkali_midi::{parse_smf, MidiFile};
+use alkali_midi::{parse_smf, MidiEventKind, MidiFile};
 
 const DIV: u16 = 480;
 
@@ -368,6 +368,120 @@ fn rejects_truncated_tracks_events_and_vlq() {
     // Sysex payload shorter than declared length.
     let truncated_sysex_payload = track(&[ev(0, &[0xf0, 0x04, 0x7e])]);
     assert!(parse_smf(&smf(0, DIV, &[truncated_sysex_payload])).is_none());
+}
+
+#[test]
+fn preserves_channel_events_sysex_and_all_tempos() {
+    let track = track(&[
+        tempo(0, 500_000), // 120 BPM at beat 0
+        ev(0, &[0xb0, 7, 100]),
+        note_on(0, 0, 60, 100),
+        ev(0, &[0xc0, 5]),
+        ev(240, &[0xe0, 0x00, 0x40]), // pitch bend center at beat 0.5
+        sysex(0, &[0x7e, 0x7f, 0x09, 0x01, 0xf7]),
+        ev(0, &[0xd1, 77]),
+        ev(0, &[0xa2, 64, 33]),
+        tempo(0, 1_000_000), // 60 BPM at beat 0.5
+        note_off(240, 0, 60),
+        eot(0),
+    ]);
+    let midi = parse_smf(&smf(0, DIV, &[track])).expect("valid format 0 SMF");
+
+    assert_eq!(midi.notes.len(), 1);
+    assert_eq!(midi.notes[0].pitch, 60);
+    assert!((midi.notes[0].length_beats - 1.0).abs() < 1e-12);
+
+    assert!((midi.tempo_bpm.unwrap() - 120.0).abs() < 1e-9);
+    assert_eq!(midi.tempo_map.len(), 2);
+    assert!((midi.tempo_map[0].0 - 0.0).abs() < 1e-12);
+    assert!((midi.tempo_map[0].1 - 120.0).abs() < 1e-9);
+    assert!((midi.tempo_map[1].0 - 0.5).abs() < 1e-12);
+    assert!((midi.tempo_map[1].1 - 60.0).abs() < 1e-9);
+
+    assert_eq!(midi.events.len(), 6);
+    for pair in midi.events.windows(2) {
+        assert!(pair[0].beat <= pair[1].beat);
+    }
+    assert!(midi.events.iter().any(|e| e.beat == 0.0
+        && e.channel == 0
+        && e.kind
+            == MidiEventKind::ControlChange {
+                controller: 7,
+                value: 100
+            }));
+    assert!(midi.events.iter().any(|e| e.beat == 0.0
+        && e.channel == 0
+        && e.kind == MidiEventKind::ProgramChange { program: 5 }));
+    assert!(midi.events.iter().any(|e| e.beat == 0.5
+        && e.channel == 0
+        && e.kind == MidiEventKind::PitchBend { value: 8192 }));
+    assert!(midi.events.iter().any(|e| e.beat == 0.5
+        && e.kind
+            == MidiEventKind::SysEx {
+                data: vec![0x7e, 0x7f, 0x09, 0x01, 0xf7],
+            }));
+    assert!(midi.events.iter().any(|e| e.beat == 0.5
+        && e.channel == 1
+        && e.kind == MidiEventKind::ChannelPressure { pressure: 77 }));
+    assert!(midi.events.iter().any(|e| e.beat == 0.5
+        && e.channel == 2
+        && e.kind
+            == MidiEventKind::PolyAftertouch {
+                pitch: 64,
+                pressure: 33
+            }));
+}
+
+#[test]
+fn parses_running_status_controller_changes() {
+    let track = track(&[
+        ev(0, &[0xb3, 7, 100]), // sets running status 0xB3 (channel 3)
+        ev(120, &[10, 64]),     // running CC10
+        ev(120, &[7, 90]),      // running CC7
+        eot(0),
+    ]);
+    let midi = parse_smf(&smf(0, DIV, &[track])).expect("running status CC SMF");
+
+    assert!(midi.notes.is_empty());
+    assert_eq!(midi.events.len(), 3);
+    assert!(midi.events[0].beat == 0.0);
+    assert!(
+        midi.events[0].kind
+            == MidiEventKind::ControlChange {
+                controller: 7,
+                value: 100
+            }
+    );
+    assert!((midi.events[1].beat - 0.25).abs() < 1e-12);
+    assert!(
+        midi.events[1].kind
+            == MidiEventKind::ControlChange {
+                controller: 10,
+                value: 64
+            }
+    );
+    assert!((midi.events[2].beat - 0.5).abs() < 1e-12);
+    assert!(
+        midi.events[2].kind
+            == MidiEventKind::ControlChange {
+                controller: 7,
+                value: 90
+            }
+    );
+    assert!(midi.events.iter().all(|e| e.channel == 3));
+}
+
+#[test]
+fn rejects_truncated_channel_event_payloads() {
+    for bytes in [
+        vec![0xb0, 7],    // CC missing value
+        vec![0xe0, 0x00], // pitch bend missing MSB
+        vec![0xa0, 60],   // poly aftertouch missing pressure
+        vec![0xc0],       // program change missing program
+        vec![0xd0],       // channel pressure missing pressure
+    ] {
+        assert!(parse_smf(&smf(0, DIV, &[ev(0, &bytes)])).is_none());
+    }
 }
 
 #[test]

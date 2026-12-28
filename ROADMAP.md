@@ -47,6 +47,19 @@ end with something playable.
 - WASM: dropped by request 2026-12-28; desktop app only
 - [x] Releases: GitHub Actions matrix Linux/Windows/macOS + FreeBSD VM job on tag
 
+## M7 — ACID 4 parity hardening (in progress, 2026-12-28)
+- [x] Event model v2: source offset/slip, fade in/out + smooth/sharp/hold curves, split preserves source offset, join; legacy tuple JSON still loads
+- [x] Full project state persistence: variable `end_beat`, key root + major/minor, time-signature numerator/denominator, markers, tempo/key envelopes, grid snap, loop/punch, VCA gains, theme/timecode, editable project path; old JSON defaults still load
+- [x] Bus tracks: Insert > Bus track, post-fader send routing via `bus_target`, per-bus FX chain/automation, create/mute/solo
+- [x] 5.1 render applies per-track surround X envelope per frame
+- [x] MIDI: per-track DLS/SF2 soundfont path; SMF parser preserves CC, pitch bend, program change, aftertouch, SysEx and full tempo map; event list shown in piano-roll panel
+- [x] 24-bit WAV export (`write_wav24` + Render WAV 24-bit button)
+- [x] Live tempo/key playback resumes at current beat (`play_buffer_from`) instead of restarting from zero
+- [x] Keyboard/workflow: Ctrl+N/C/X/V event clipboard, F cycles fade curve, dynamic project-length snapping, 1..16 numerators + 1/2/4/8/16/32 denominators
+- [ ] Real-time streaming engine with stateful FX/plugin instances (playback still pre-renders mix before cpal)
+- [ ] VST Instrument hosting + real-time MIDI input/per-track routing
+- [ ] Piano-roll drag/velocity editing, real BPM tempo markers, video track, CD markers/ripping
+
 ## Explicitly out of scope
 - DirectX plug-ins, ReWire, WMA/RM/PCA codecs, Yamaha OPT (dead formats;
   note them in docs, don't build them)

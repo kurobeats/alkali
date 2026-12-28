@@ -2,7 +2,7 @@
 //!
 //! Pure Rust, no dependencies beyond `core`. Decodes PCM 16/24-bit and
 //! IEEE float32 (including WAVE_FORMAT_EXTENSIBLE wrappers), encodes
-//! PCM16. The loop-metadata chunk is the community-documented 24-byte form:
+//! PCM16 and PCM24. The loop-metadata chunk is the community-documented 24-byte form:
 //! type flags, root note, beat count, meter, original tempo. The two
 //! undocumented fields in the middle are preserved verbatim via
 //! [`LoopChunk::reserved`] so files round-trip until black-box captures
@@ -247,6 +247,38 @@ pub fn write_wav(wav: &Wav) -> Vec<u8> {
         out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
     }
     if data_len & 1 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+/// Encode interleaved f32 as 24-bit PCM WAV, clamping samples to -1.0..=1.0.
+/// Returns empty for zero channels. Trailing partial frame is dropped.
+pub fn write_wav24(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
+    if channels == 0 {
+        return Vec::new();
+    }
+    let sample_count = (samples.len() / channels as usize) * channels as usize;
+    let data_len = sample_count * 3;
+    let pad = data_len & 1;
+    let mut out = Vec::with_capacity(44 + data_len + pad);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len + pad) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * channels as u32 * 3).to_le_bytes());
+    out.extend_from_slice(&(channels * 3).to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for s in &samples[..sample_count] {
+        let v = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+        out.extend_from_slice(&v.to_le_bytes()[..3]);
+    }
+    if pad == 1 {
         out.push(0);
     }
     out
