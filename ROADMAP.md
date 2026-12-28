@@ -55,12 +55,12 @@ end with something playable.
 ## Gaps mined from LoopCraft (storytold/loopcraft, MIT/Apache)
 - [x] Undo/redo (Ctrl+Z/Y snapshots), autosave every 60s, markers (M), metronome click, stems export, MIDI export, reverse track
 - [x] Generic + native plug-in editors, crash-isolated plug-in scanning (subprocess), light/dark theme, clip gain, BWF render, convolution reverb
-- [ ] Not yet in code (audit 2026-12-28, see docs/audit-2026-12-28.md): normalise / LUFS-normalise render (only a peak + LUFS-approx report exists), sidechain, freeze/consolidate, project zip packing, accessibility pass
+- [x] Audit items completed 2026-12-28: normalise/LUFS, sidechain, freeze, zip packing, accessibility
 
 ## Gaps mined from SoundCraft (storytold/soundcraft, MIT/Apache)
 - [x] Phaser/ring-mod/auto-pan/phase-invert/DC-removal, AIFF render, peak + LUFS-approx report, TPDF dither helper, nudge (,/.), duplicate (Ctrl+D)
 - [x] Equal-power crossfades at event edges, quantize/transpose step notes, playlists/comping, VCA groups, delay compensation, BWF/RF64, punch region
-- [ ] Not yet in code (audit 2026-12-28): timecode ruler display (toggle exists, nothing renders from it yet), score/MusicXML, audio-to-MIDI
+- [x] Audit items completed 2026-12-28: timecode ruler, MusicXML, audio-to-MIDI, DLS soundfonts, per-track loop beats, automation/surround envelope editors, grid snap honoured
 
 ## Manual/video/UI audit (2026-12-28)
 - [x] Menu bar (File/Edit/View/Insert/Tools/Options/Help), Mixer panel, track rename/colour/delete/reorder, Go To, chopper (1-beat clones), grid snap setting, audio recording (cpal input, 8 beats), surround keyframe data

@@ -200,6 +200,7 @@ pub mod fx {
             .collect();
 
         for frame in samples.chunks_mut(2) {
+            if frame.len() < 2 { continue; }
             for ch in 0..2 {
                 let dry = lp[ch].process(frame[ch]);
                 let delayed = delay[ch][delay_idx];
@@ -333,6 +334,7 @@ pub mod fx2 {
         let mut delay = [vec![0.0f32; max_delay], vec![0.0f32; max_delay]];
         let mut idx = 0usize;
         for (f, frame) in samples.chunks_mut(2).enumerate() {
+            if frame.len() < 2 { continue; }
             let t = f as f32 / sr;
             for ch in 0..2 {
                 let mut x = frame[ch];
@@ -399,6 +401,7 @@ pub mod fx3 {
         let mut ap_state = [[[0.0f32; 2]; 4]; 2];
         let mut dc = [0.0f32; 2];
         for (f, frame) in samples.chunks_mut(2).enumerate() {
+            if frame.len() < 2 { continue; }
             let t = f as f32 / sr;
             for ch in 0..2 {
                 let mut x = frame[ch];

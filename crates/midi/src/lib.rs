@@ -78,15 +78,19 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                     let meta = *track.get(p)?;
                     p += 1;
                     let mlen = read_vlq(track, &mut p)? as usize;
+                    let end = p.checked_add(mlen)?;
+                    if end > track.len() { return None; }
                     if meta == 0x51 && mlen == 3 && out.tempo_bpm.is_none() {
                         let mpqn = ((track[p] as u32) << 16) | ((track[p + 1] as u32) << 8) | track[p + 2] as u32;
                         if mpqn > 0 { out.tempo_bpm = Some(60_000_000.0 / mpqn as f64); }
                     }
-                    p += mlen;
+                    p = end;
                 }
                 0xf0 | 0xf7 => {
                     let slen = read_vlq(track, &mut p)? as usize;
-                    p += slen;
+                    let end = p.checked_add(slen)?;
+                    if end > track.len() { return None; }
+                    p = end;
                 }
                 _ => return None,
             }
@@ -288,11 +292,15 @@ pub fn audio_to_notes(samples: &[f32], sample_rate: u32, bpm: f64) -> Vec<(f32, 
 
 /// Minimal MusicXML 3.1 score-partwise export.
 pub fn notes_to_musicxml(tracks: &[(String, Vec<(f32, f32, u8)>)], bpm: f64) -> String {
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            .replace('"', "&quot;").replace('\'', "&apos;")
+    }
     let steps = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"];
     let alters = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"3.1\">\n<part-list>\n");
     for (i, (name, _)) in tracks.iter().enumerate() {
-        xml += &format!("<score-part id=\"P{}\"><part-name>{}</part-name></score-part>\n", i + 1, name);
+        xml += &format!("<score-part id=\"P{}\"><part-name>{}</part-name></score-part>\n", i + 1, xml_escape(name));
     }
     xml += "</part-list>\n";
     for (i, (_name, notes)) in tracks.iter().enumerate() {

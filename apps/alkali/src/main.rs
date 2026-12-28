@@ -364,32 +364,31 @@ fn main() {
                 };
                 if name.to_lowercase().ends_with(".mid") {
                     let Some(midi) = alkali_midi::parse_smf(&wav_bytes) else { continue };
+                    let mut all_notes: Vec<alkali_midi::Note> = Vec::new();
                     for ev in &track.events {
-                        let notes: Vec<alkali_midi::Note> = midi.notes.iter()
+                        all_notes.extend(midi.notes.iter()
                             .filter(|n| n.start_beat < ev.length_beats)
                             .map(|n| alkali_midi::Note {
-                                start_beat: n.start_beat + ev.position_beats, ..*n })
-                            .collect();
-                        // Pick a DLS in the project folder matching the track role.
-                        let lower = name.to_lowercase();
-                        let role = if lower.contains("drum") { "drum" }
-                            else if lower.contains("bass") { "bass" } else { "" };
-                        let font = if role.is_empty() { None } else {
-                            std::fs::read_dir(dir).ok().and_then(|entries| {
-                                entries.filter_map(|e| e.ok()).find_map(|e| {
-                                    let fname = e.file_name().to_string_lossy().to_lowercase();
-                                    if fname.ends_with(".dls") && fname.contains(role) {
-                                        std::fs::read(e.path()).ok()
-                                    } else { None }
-                                })
-                            })
-                        };
-                        let audio = font.as_deref()
-                            .and_then(|bytes| alkali_midi::render_soundfont(
-                                &notes, bytes, proj.tempo_bpm, SR, total_beats))
-                            .unwrap_or_else(|| alkali_midi::render(&notes, proj.tempo_bpm, SR, total_beats));
-                        for (m, a) in mix.iter_mut().zip(audio.iter()) { *m += a * 0.7; }
+                                start_beat: n.start_beat + ev.position_beats, ..*n }));
                     }
+                    let lower = name.to_lowercase();
+                    let role = if lower.contains("drum") { "drum" }
+                        else if lower.contains("bass") { "bass" } else { "" };
+                    let font = if role.is_empty() { None } else {
+                        std::fs::read_dir(dir).ok().and_then(|entries| {
+                            entries.filter_map(|e| e.ok()).find_map(|e| {
+                                let fname = e.file_name().to_string_lossy().to_lowercase();
+                                if fname.ends_with(".dls") && fname.contains(role) {
+                                    std::fs::read(e.path()).ok()
+                                } else { None }
+                            })
+                        })
+                    };
+                    let audio = font.as_deref()
+                        .and_then(|bytes| alkali_midi::render_soundfont(
+                            &all_notes, bytes, proj.tempo_bpm, SR, total_beats))
+                        .unwrap_or_else(|| alkali_midi::render(&all_notes, proj.tempo_bpm, SR, total_beats));
+                    for (m, a) in mix.iter_mut().zip(audio.iter()) { *m += a * 0.7; }
                     continue;
                 }
                 let Ok(wav) = alkali_audiofile::read_wav(&wav_bytes) else { continue };
@@ -405,5 +404,212 @@ fn main() {
                 proj.tempo_bpm, total_beats * 60.0 / proj.tempo_bpm);
         }
         _ => println!("Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.wav>\n  alkali import-legacy <project-file>\n  alkali render-legacy <project-file> [out.wav]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alkali_audiofile::{LoopChunk, Wav};
+    use alkali_core::{LoopMeta, TrackType};
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    fn assert_finite(samples: &[f32], label: &str) {
+        assert!(samples.iter().all(|s| s.is_finite()), "{label} contains non-finite samples");
+    }
+
+    fn constant_track(frames: usize, value: f32) -> Wav {
+        Wav {
+            sample_rate: SR,
+            channels: 2,
+            samples: vec![value; frames * 2],
+            loop_meta: None,
+        }
+    }
+
+    fn short_track(source: Wav, frames: usize) -> Wav {
+        let mut wav = source;
+        wav.samples.truncate(frames * 2);
+        wav
+    }
+
+    #[test]
+    fn generated_loops_have_expected_shape_metadata_and_are_deterministic() {
+        let frames = loop_frames();
+        assert_eq!(frames, (LOOP_BEATS * 60.0 / BPM * SR as f64) as usize);
+
+        let builders: [(&str, fn() -> Wav, Option<u8>); 3] = [
+            ("drums", drums, None),
+            ("bass", bass, Some(45)),
+            ("chords", chords, Some(57)),
+        ];
+        for (name, build, root) in builders {
+            let first = build();
+            let second = build();
+            assert_eq!(first, second, "{name} must be deterministic");
+            assert_eq!(first.sample_rate, SR, "{name}");
+            assert_eq!(first.channels, 2, "{name}");
+            assert_eq!(first.samples.len(), frames * 2, "{name}");
+            assert_finite(&first.samples, name);
+
+            let meta = first.loop_meta.as_ref().expect("loop metadata");
+            assert_eq!(meta.meta.track_type, TrackType::Loop, "{name}");
+            assert_eq!(meta.meta.root_note, root, "{name}");
+            assert_eq!(meta.meta.beats, LOOP_BEATS, "{name}");
+            assert_eq!(meta.meta.tempo, BPM, "{name}");
+            assert_eq!(meta.meta.meter_num, 4, "{name}");
+            assert_eq!(meta.meta.meter_den, 4, "{name}");
+
+            let level = rms(&first.samples);
+            assert!(level > 0.01, "{name} rms too quiet: {level}");
+        }
+    }
+
+    #[test]
+    fn conform_leaves_one_shot_shape_and_upmixes_mono() {
+        let meta = LoopChunk::new(LoopMeta {
+            track_type: TrackType::OneShot,
+            root_note: Some(45),
+            beats: 4.0,
+            meter_num: 4,
+            meter_den: 4,
+            tempo: BPM,
+        });
+        let stereo = Wav {
+            sample_rate: SR,
+            channels: 2,
+            samples: vec![0.1, 0.2, -0.3, 0.4],
+            loop_meta: Some(meta),
+        };
+        let out = conform(&stereo, 90.0, 5.0);
+        assert_eq!(out.sample_rate, SR);
+        assert_eq!(out.channels, 2);
+        assert_eq!(out.samples, stereo.samples);
+        assert_eq!(out.loop_meta, stereo.loop_meta);
+
+        let mono = Wav {
+            sample_rate: SR,
+            channels: 1,
+            samples: vec![0.25, -0.5],
+            loop_meta: Some(meta),
+        };
+        let out = conform(&mono, 60.0, 3.0);
+        assert_eq!(out.sample_rate, SR);
+        assert_eq!(out.channels, 2);
+        assert_eq!(out.samples, vec![0.25, 0.25, -0.5, -0.5]);
+        assert_eq!(out.loop_meta, mono.loop_meta);
+    }
+
+    #[test]
+    fn conform_shifts_rooted_loop_tempo_and_key_with_stereo_output() {
+        let frames = SR as usize / 4;
+        let track = short_track(chords(), frames);
+        let natural = conform(&track, 90.0, 0.0);
+        let shifted = conform(&track, 90.0, 3.0);
+        let expected_frames = frames as f64 * BPM / 90.0;
+
+        assert_eq!(natural.sample_rate, SR);
+        assert_eq!(natural.channels, 2);
+        assert_eq!(shifted.channels, 2);
+        assert_finite(&natural.samples, "natural");
+        assert_finite(&shifted.samples, "shifted");
+        let ratio = natural.frames() as f64 / expected_frames;
+        assert!((ratio - 1.0).abs() < 0.05, "tempo ratio {ratio}");
+        let ratio = shifted.frames() as f64 / expected_frames;
+        assert!((ratio - 1.0).abs() < 0.05, "shifted tempo ratio {ratio}");
+        assert_ne!(natural.samples, shifted.samples, "rooted loop must pitch shift");
+
+        let mono = Wav {
+            sample_rate: SR,
+            channels: 1,
+            samples: track.samples.iter().step_by(2).cloned().collect(),
+            loop_meta: track.loop_meta,
+        };
+        let out = conform(&mono, 90.0, 0.0);
+        assert_eq!(out.channels, 2);
+        assert_eq!(out.samples.len() % 2, 0);
+        let ratio = out.frames() as f64 / expected_frames;
+        assert!((ratio - 1.0).abs() < 0.05, "mono loop ratio {ratio}");
+    }
+
+    #[test]
+    fn conform_stretches_rootless_drums_without_pitch_shift() {
+        let frames = SR as usize / 4;
+        let track = short_track(drums(), frames);
+        let plain = conform(&track, 90.0, 0.0);
+        let shifted = conform(&track, 90.0, 5.0);
+        assert_eq!(plain.samples, shifted.samples, "rootless loop must ignore key shift");
+        assert_eq!(plain.channels, 2);
+        assert_finite(&plain.samples, "plain");
+        assert_ne!(plain.samples.len(), track.samples.len());
+        let expected_frames = frames as f64 * BPM / 90.0;
+        let ratio = plain.frames() as f64 / expected_frames;
+        assert!((ratio - 1.0).abs() < 0.05, "stretch ratio {ratio}");
+    }
+
+    #[test]
+    fn paint_into_ignores_empty_track_and_clips_to_mix_bounds() {
+        let empty = Wav { sample_rate: SR, channels: 2, samples: Vec::new(), loop_meta: None };
+        let mut mix = vec![0.0f32; 100];
+        paint_into(&mut mix, &empty, 0.0, 4.0, 1.0, BPM);
+        assert!(mix.iter().all(|&s| s == 0.0));
+
+        let track = constant_track(1000, 0.5);
+        let mut clipped = vec![0.0f32; 50 * 2];
+        paint_into(&mut clipped, &track, 0.0, 10.0, 1.0, 60.0);
+        assert_eq!(clipped.len(), 100);
+        assert_finite(&clipped, "clipped");
+        assert!(clipped.iter().any(|&s| s > 0.0));
+        assert!(clipped.iter().all(|&s| s <= 0.5 + 1e-6));
+
+        let mut after_end = vec![0.25f32; 20 * 2];
+        paint_into(&mut after_end, &track, 100.0, 101.0, 1.0, 60.0);
+        assert!(after_end.iter().all(|&s| s == 0.25));
+    }
+
+    #[test]
+    fn paint_into_fades_edges_and_adds_rather_than_overwrites() {
+        let frames_per_beat = SR as usize;
+        let track = constant_track(1000, 1.0);
+        let mut mix = vec![0.0f32; frames_per_beat * 2];
+        paint_into(&mut mix, &track, 0.0, 1.0, 1.0, 60.0);
+
+        let first = mix[0];
+        let mid = mix[10_000 * 2];
+        let last = mix[(frames_per_beat - 1) * 2];
+        assert!((mid - 1.0).abs() < 1e-5, "mid gain {mid}");
+        assert!(first.abs() < mid, "first {first} should be faded");
+        assert!(last > 0.0 && last < mid, "last {last} should be faded");
+        assert_eq!(mix[10_000 * 2], mix[10_000 * 2 + 1]);
+
+        let mut additive = vec![0.25f32; 50_000 * 2];
+        let half = constant_track(1000, 0.5);
+        paint_into(&mut additive, &half, 0.0, 1.0, 1.0, 60.0);
+        let mid = additive[10_000 * 2];
+        assert!((mid - 0.75).abs() < 1e-5, "paint must add to existing mix: {mid}");
+        assert_eq!(additive[45_000 * 2], 0.25);
+    }
+
+    #[test]
+    fn paint_into_scales_event_length_with_bpm() {
+        let track = constant_track(16, 0.5);
+        let mut fast = vec![0.0f32; 50_000 * 2];
+        let mut slow = vec![0.0f32; 50_000 * 2];
+        paint_into(&mut fast, &track, 0.0, 1.0, 1.0, 120.0);
+        paint_into(&mut slow, &track, 0.0, 1.0, 1.0, 60.0);
+
+        assert_eq!(fast[30_000 * 2], 0.0);
+        assert!(slow[30_000 * 2] > 0.4);
+        let fast_nonzero = fast.chunks_exact(2).filter(|f| f[0] != 0.0).count();
+        let slow_nonzero = slow.chunks_exact(2).filter(|f| f[0] != 0.0).count();
+        assert!(
+            (slow_nonzero as f64 / fast_nonzero as f64 - 2.0).abs() < 0.02,
+            "{slow_nonzero} vs {fast_nonzero}"
+        );
+        let expected_fast = (SR as f64 * 60.0 / 120.0) as usize - 1;
+        assert!(fast_nonzero.abs_diff(expected_fast) <= 2);
     }
 }

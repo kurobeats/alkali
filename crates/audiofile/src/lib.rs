@@ -491,7 +491,7 @@ pub fn write_bwf(samples: &[f32], sample_rate: u32, description: &str) -> Vec<u8
     let mut bext = vec![0u8; 602];
     let desc = description.as_bytes();
     bext[..desc.len().min(256)].copy_from_slice(&desc[..desc.len().min(256)]);
-    bext[338..340].copy_from_slice(&1u16.to_le_bytes()); // version
+    bext[346..348].copy_from_slice(&1u16.to_le_bytes()); // version
     let mut out = Vec::new();
     out.extend_from_slice(&base[..pos]);
     out.extend_from_slice(b"bext");
@@ -512,7 +512,7 @@ pub fn write_rf64(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"ds64");
     out.extend(28u32.to_le_bytes());
-    out.extend((36 + 28 + 8 + 24 + 8 + data_len).to_le_bytes()); // riff size 64
+    out.extend((72 + data_len).to_le_bytes()); // riff size 64
     out.extend(data_len.to_le_bytes());
     out.extend(((samples.len() / 2) as u64).to_le_bytes()); // sample count
     out.extend(0u32.to_le_bytes()); // table length
