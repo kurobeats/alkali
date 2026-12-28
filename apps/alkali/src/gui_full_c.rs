@@ -1666,7 +1666,7 @@ pub(crate) fn soft_synth_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> Ve
                             ui.end_row();
                             for (program, name) in GM_PROGRAMS.iter().enumerate() {
                                 let program = program as u8;
-                                if program % 8 == 0 {
+                                if program.is_multiple_of(8) {
                                     ui.weak(gm_family(program));
                                     ui.end_row();
                                 }
