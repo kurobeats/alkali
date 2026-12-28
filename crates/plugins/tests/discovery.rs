@@ -15,6 +15,7 @@ fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 struct EnvGuard {
     home: Option<OsString>,
+    userprofile: Option<OsString>,
     clap_path: Option<OsString>,
 }
 
@@ -22,11 +23,18 @@ impl EnvGuard {
     fn set(home: Option<&Path>, clap_path: Option<&str>) -> Self {
         let previous = Self {
             home: std::env::var_os("HOME"),
+            userprofile: std::env::var_os("USERPROFILE"),
             clap_path: std::env::var_os("CLAP_PATH"),
         };
         match home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
+            Some(value) => {
+                std::env::set_var("HOME", value);
+                std::env::set_var("USERPROFILE", value);
+            }
+            None => {
+                std::env::remove_var("HOME");
+                std::env::remove_var("USERPROFILE");
+            }
         }
         match clap_path {
             Some(value) => std::env::set_var("CLAP_PATH", value),
@@ -41,6 +49,10 @@ impl Drop for EnvGuard {
         match &self.home {
             Some(value) => std::env::set_var("HOME", value),
             None => std::env::remove_var("HOME"),
+        }
+        match &self.userprofile {
+            Some(value) => std::env::set_var("USERPROFILE", value),
+            None => std::env::remove_var("USERPROFILE"),
         }
         match &self.clap_path {
             Some(value) => std::env::set_var("CLAP_PATH", value),

@@ -7,5 +7,7 @@ license.workspace = true
 [dependencies]
 clack-host = "0.2"
 clack-extensions = { version = "0.2", features = ["clack-host", "params", "gui", "latency"] }
-vst3-host = "0.9"
 x11rb = "0.13"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+vst3-host = "0.9"

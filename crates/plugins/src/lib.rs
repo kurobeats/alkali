@@ -285,6 +285,7 @@ pub fn list_params(path: &PathBuf, plugin_id: &str) -> Result<Vec<ParamInfo>, St
 }
 
 /// Discover VST3 plug-ins via vst3-host (MIT).
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub fn scan_vst3() -> Vec<String> {
     let mut host = match vst3_host::Vst3Host::new() {
         Ok(h) => h,
@@ -299,7 +300,14 @@ pub fn scan_vst3() -> Vec<String> {
     }
 }
 
+/// Discover VST3 plug-ins (unsupported on this platform).
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub fn scan_vst3() -> Vec<String> {
+    Vec::new()
+}
+
 /// Process interleaved stereo through a VST3 effect, offline.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub fn process_vst3_stereo(
     path: &PathBuf,
     samples: &[f32],
@@ -331,6 +339,16 @@ pub fn process_vst3_stereo(
         pos += n;
     }
     Ok(out)
+}
+
+/// Process VST3 (unsupported on this platform).
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub fn process_vst3_stereo(
+    _path: &PathBuf,
+    _samples: &[f32],
+    _sample_rate: u32,
+) -> Result<Vec<f32>, String> {
+    Err("VST3 hosting is not supported on this platform".into())
 }
 
 /// Plug-in latency in samples (for delay compensation).
