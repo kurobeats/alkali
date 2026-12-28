@@ -949,6 +949,146 @@ impl eframe::App for AlkaliApp {
                     let _ = std::fs::write("alkali-render-51.wav", &bytes);
                     self.status = format!("Rendered alkali-render-51.wav ({} KB, L R C LFE Ls Rs)", bytes.len() / 1024);
                 }
+
+                if ui.button("Stems").clicked() {
+                    let (_mix, stems) = self.render_mix_stems();
+                    let _ = std::fs::create_dir_all("alkali-stems");
+                    for (i, (_x, _y, stem)) in stems.iter().enumerate() {
+                        let name = self.tracks.get(i).map(|tr| tr.name.clone()).unwrap_or_default();
+                        let safe: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+                        let wav = Wav { sample_rate: SR, channels: 2, samples: stem.clone(), loop_meta: None };
+                        let _ = std::fs::write(format!("alkali-stems/{i:02}-{safe}.wav"), write_wav(&wav));
+                    }
+                    self.status = format!("Wrote {} stems to alkali-stems/", stems.len());
+                }
+                if ui.button("MIDI out").clicked() {
+                    let bytes = export_midi(&self.tracks, self.bpm);
+                    let _ = std::fs::write("alkali-render.mid", &bytes);
+                    self.status = format!("Wrote alkali-render.mid ({} bytes)", bytes.len());
+                }
+                if ui.button("MusicXML").clicked() {
+                    let tracks: Vec<(String, Vec<(f32, f32, u8)>)> = self.tracks.iter()
+                        .map(|tr| (tr.name.clone(),
+                            tr.step_notes.iter().map(|(b, p)| (*b, 0.5, *p)).collect()))
+                        .collect();
+                    let xml = alkali_midi::notes_to_musicxml(&tracks, self.bpm);
+                    let _ = std::fs::write("alkali-score.musicxml", xml);
+                    self.status = "Wrote alkali-score.musicxml".into();
+                }
+                if ui.button("Audio to MIDI").clicked() {
+                    let mix = self.render_mix();
+                    let notes = alkali_midi::audio_to_notes(&mix, SR, self.bpm);
+                    self.push_undo();
+                    if let Some(track) = self.tracks.get_mut(self.current_track) {
+                        track.step_notes = notes.iter().map(|(b, _l, p)| (*b, *p)).collect();
+                        track.kind = "midi".into();
+                    }
+                    self.status = format!("Detected {} notes into current track", notes.len());
+                }
+                if ui.button("Normalise peak").clicked() {
+                    let mut mix = self.render_mix();
+                    let peak = alkali_audiofile::peak_dbfs(&mix);
+                    let gain = 10f32.powf((-0.3 - peak) / 20.0);
+                    for s in &mut mix { *s *= gain; }
+                    let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
+                    let _ = std::fs::write("alkali-render-normalised.wav", write_wav(&wav));
+                    self.status = format!("Normalised to -0.3 dBFS (was {peak:.1})");
+                }
+                if ui.button("Normalise -14 LUFS").clicked() {
+                    let mut mix = self.render_mix();
+                    let lufs = alkali_audiofile::loudness_lufs_approx(&mix);
+                    let gain = 10f32.powf((-14.0 - lufs) / 20.0).min(4.0);
+                    for s in &mut mix { *s = (*s * gain).clamp(-0.99, 0.99); }
+                    let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
+                    let _ = std::fs::write("alkali-render-lufs.wav", write_wav(&wav));
+                    self.status = format!("Normalised toward -14 LUFS (was ~{lufs:.1})");
+                }
+                if ui.button("Freeze track").clicked() {
+                    let (_mix, stems) = self.render_mix_stems();
+                    if let Some((_x, _y, stem)) = stems.get(self.current_track) {
+                        let wav = Wav { sample_rate: SR, channels: 2, samples: stem.clone(), loop_meta: None };
+                        let path = format!("alkali-frozen-{}.wav", self.current_track);
+                        let _ = std::fs::write(&path, write_wav(&wav));
+                        self.push_undo();
+                        let track = &mut self.tracks[self.current_track];
+                        track.source = path.clone();
+                        track.kind = "oneshot".into();
+                        track.events = vec![(0.0, TOTAL_BEATS)];
+                        self.status = format!("Frozen to {path}");
+                    }
+                }
+                if ui.button("Select loop region").clicked() {
+                    self.time_selection = Some(self.loop_region);
+                    self.status = format!("Time selection {:.0}-{:.0} beats", self.loop_region.0, self.loop_region.1);
+                }
+                if ui.button("Pack project zip").clicked() {
+                    use std::io::Write;
+                    let result = (|| -> Result<usize, String> {
+                        let file = std::fs::File::create("alkali-project.zip").map_err(|e| e.to_string())?;
+                        let mut zip = zip::ZipWriter::new(file);
+                        let opts = zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated);
+                        zip.start_file("project.json", opts).map_err(|e| e.to_string())?;
+                        zip.write_all(self.snapshot().as_bytes()).map_err(|e| e.to_string())?;
+                        let mut count = 1;
+                        for track in &self.tracks {
+                            if std::path::Path::new(&track.source).exists() {
+                                let name = std::path::Path::new(&track.source).file_name()
+                                    .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                zip.start_file(format!("media/{name}"), opts).map_err(|e| e.to_string())?;
+                                let bytes = std::fs::read(&track.source).map_err(|e| e.to_string())?;
+                                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                                count += 1;
+                            }
+                        }
+                        zip.finish().map_err(|e| e.to_string())?;
+                        Ok(count)
+                    })();
+                    self.status = match result {
+                        Ok(n) => format!("Packed alkali-project.zip ({n} files)"),
+                        Err(e) => format!("Pack failed: {e}"),
+                    };
+                }
+                if ui.button("Publish HTML").clicked() {
+                    let mix = self.render_mix();
+                    let wav = Wav { sample_rate: SR, channels: 2, samples: mix, loop_meta: None };
+                    let _ = std::fs::write("alkali-publish.wav", write_wav(&wav));
+                    let html = format!("<!doctype html><title>Alkali render</title><h1>Alkali render</h1><p>{:.0} BPM, key {:+.0}</p><audio controls src=\"alkali-publish.wav\"></audio>", self.bpm, self.key_shift);
+                    let _ = std::fs::write("alkali-publish.html", html);
+                    self.status = "Wrote alkali-publish.html + .wav".into();
+                }
+                if ui.button("Burn CD").clicked() {
+                    let found = ["wodim", "cdrecord", "cdrdao", "xorriso"].iter()
+                        .find(|tool| std::process::Command::new("which").arg(tool).output()
+                            .map(|o| o.status.success()).unwrap_or(false));
+                    self.status = match found {
+                        Some(tool) => format!("CD tool found: {tool}. Render disc image first, then: {tool} -v dev=/dev/sr0 alkali-disc.bin"),
+                        None => "No CD burning tool found (install wodim/cdrdao/xorriso)".into(),
+                    };
+                }
+                if ui.button("Record 8 beats").clicked() {
+                    let seconds = (8.0 * 60.0 / self.bpm) as f32;
+                    match alkali_engine::record(seconds, SR) {
+                        Ok(samples) => {
+                            let wav = Wav { sample_rate: SR, channels: 2, samples, loop_meta: None };
+                            let _ = std::fs::write("alkali-recorded.wav", write_wav(&wav));
+                            self.status = "Recorded alkali-recorded.wav".into();
+                        }
+                        Err(e) => self.status = format!("Record: {e}"),
+                    }
+                }
+                if ui.button("MIDI clock").clicked() {
+                    match alkali_midi::send_clock(self.bpm, 64) {
+                        Ok(name) => self.status = format!("Sending MIDI clock to {name}"),
+                        Err(e) => self.status = format!("MIDI clock: {e}"),
+                    }
+                }
+                if ui.button("MTC out").clicked() {
+                    match alkali_midi::send_mtc(64) {
+                        Ok(name) => self.status = format!("Sending MTC to {name}"),
+                        Err(e) => self.status = format!("MTC: {e}"),
+                    }
+                }
                 if ui.button("Save").clicked() {
                     self.save();
                 }

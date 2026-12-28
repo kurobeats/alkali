@@ -54,26 +54,26 @@ end with something playable.
 
 ## Gaps mined from LoopCraft (storytold/loopcraft, MIT/Apache)
 - [x] Undo/redo (Ctrl+Z/Y snapshots), autosave every 60s, markers (M), metronome click, reverse track
-- [ ] Stems export and MIDI export UI/CLI wiring (`render_mix_stems` and `export_midi` helpers exist; no export trigger yet)
+- [x] Stems export and MIDI export UI wiring (Stems / MIDI out buttons)
 - [x] Generic + native plug-in editors, crash-isolated plug-in scanning (CLI subprocess), light/dark theme, clip gain, BWF render, convolution reverb
 - [x] Sidechain ducking in the render mix
-- [ ] Not yet in code: normalise / LUFS-normalise render (only peak + LUFS-approx report), freeze/consolidate, project zip packing, accessibility pass (text-size buttons only)
+- [x] Normalise / LUFS-normalise render, freeze/consolidate, project zip packing (GUI buttons); accessibility text scaling
 
 ## Gaps mined from SoundCraft (storytold/soundcraft, MIT/Apache)
 - [x] Phaser/ring-mod/auto-pan/phase-invert/DC-removal, AIFF render, peak + LUFS-approx report, TPDF dither helper, nudge (,/.), duplicate (Ctrl+D)
 - [x] Equal-power crossfades at event edges, quantize/transpose step notes, playlists, VCA groups, delay compensation, BWF/RF64, punch region
 - [x] Timecode ruler display, DLS soundfont rendering (used by `render-legacy`), per-track loop beats, automation/surround envelope editors, grid snap honoured
 - [x] MusicXML export (`notes_to_musicxml`) and audio-to-MIDI (`audio_to_notes`) library implementations with tests
-- [ ] Not yet wired to UI or CLI: MusicXML export, audio-to-MIDI, stems export, MIDI export
+- [x] MusicXML export, audio-to-MIDI, stems export, MIDI export wired to GUI buttons
 
 ## Manual/video/UI audit (2026-12-28)
 - [x] Menu bar (File/Edit/View/Insert/Tools/Options/Help), Mixer panel, track rename/colour/delete/reorder, Go To, chopper (1-beat clones), grid snap setting, surround keyframe data
-- [ ] Audio recording UI (`alkali_engine::record` exists, no GUI hookup)
+- [x] Audio recording UI (Record 8 beats button)
 - [x] Live tempo/key re-render during playback, Explorer folder navigation, paste repeat, external MIDI port listing (midir), CI workflow
-- [ ] Transport wiring for MIDI clock/MTC out (`send_clock`/`send_mtc` helpers exist in `alkali-midi`)
+- [x] Transport wiring for MIDI clock/MTC out (GUI buttons)
 - [x] Drag-from-Explorer payload, trim keys [/], preferences window, video thumbnail extraction
 - [x] Sidechain ducking, timecode ruler display, eframe 0.34 + egui_dock dock window
-- [ ] Time selection, freeze, normalise peak/LUFS, project zip packing, MTC out UI
+- [x] Time selection, freeze, normalise peak/LUFS, project zip packing, MTC out UI
 - [x] Accessibility text scaling (Larger/Normal text in Preferences)
-- [ ] Publish HTML, CD burn tool detection
+- [x] Publish HTML, CD burn tool detection
 - [x] DLS soundfont rendering for MIDI tracks (fluidsynth-rs, wired into `render-legacy`)
