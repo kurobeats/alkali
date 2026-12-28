@@ -14,7 +14,7 @@ pub struct PluginInfo {
 /// Standard CLAP search paths on Linux.
 pub fn search_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         paths.push(PathBuf::from(home).join(".clap"));
     }
     if let Some(extra) = std::env::var_os("CLAP_PATH") {
