@@ -62,6 +62,7 @@ pub struct ExtState {
     pub recent: Vec<String>,
     pub device: DeviceSettings,
     pub show_beatmapper: bool,
+    pub beat_step: usize,
     pub show_recording: bool,
     pub recovery_prompt: bool,
     recovery_checked: bool,
@@ -93,6 +94,7 @@ impl ExtState {
             recent: file.recent,
             device: file.device,
             show_beatmapper: false,
+            beat_step: 0,
             show_recording: false,
             recovery_prompt: false,
             recovery_checked: false,
@@ -633,7 +635,9 @@ impl AlkaliApp {
             });
         }
         if self.ext.show_beatmapper {
-            egui::Window::new("Beatmapper").show(ctx, |ui| self.beatmapper_ui(ui));
+            egui::Window::new("Beatmapper Wizard")
+                .default_size([560.0, 420.0])
+                .show(ctx, |ui| self.beatmapper_ui(ui));
         }
         if self.ext.show_recording {
             egui::Window::new("Recording").show(ctx, |ui| self.recording_ui(ui));
@@ -641,6 +645,46 @@ impl AlkaliApp {
     }
 
     fn beatmapper_ui(&mut self, ui: &mut egui::Ui) {
+        super::gui_dialogs::style_dialog_ui(ui);
+        ui.horizontal(|ui| {
+            for (i, label) in ["Start", "Step 1", "Step 2", "Step 3", "Finished"]
+                .iter()
+                .enumerate()
+            {
+                if ui
+                    .selectable_label(self.ext.beat_step == i, *label)
+                    .clicked()
+                {
+                    self.ext.beat_step = i;
+                }
+            }
+        });
+        ui.separator();
+        match self.ext.beat_step {
+            0 => {
+                ui.label("This file has no tempo information. The wizard will");
+                ui.label("determine its tempo so it plays in sync with the project.");
+                ui.checkbox(
+                    &mut self.explorer_auto_preview,
+                    "Automatically start the wizard for long files",
+                );
+            }
+            1 => {
+                ui.label("Step 1: verify the location of the first downbeat.");
+            }
+            2 => {
+                ui.label("Step 2: verify the length of one measure.");
+            }
+            3 => {
+                ui.label("Step 3: verify each measure against the grid.");
+            }
+            _ => {
+                ui.label("Finished! The file is now beat-mapped.");
+                ui.label("Choose tempo to match track (beat-mapped),");
+                ui.label("preserve pitch when tempo changes, and save");
+                ui.label("beat-mapping information with the file.");
+            }
+        }
         let Some(track) = self.tracks.get(self.current_track) else {
             ui.label("No track selected.");
             return;
@@ -781,6 +825,28 @@ impl AlkaliApp {
             if ui.button("Apply as beat-mapped").clicked() {
                 track.kind = "beatmapped".into();
                 self.status = "Track set to beat-mapped with edited markers".into();
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.ext.beat_step > 0, egui::Button::new("< Back"))
+                .clicked()
+            {
+                self.ext.beat_step -= 1;
+            }
+            if self.ext.beat_step < 4 {
+                if ui.button("Next >").clicked() {
+                    self.ext.beat_step += 1;
+                }
+            } else if ui.button("Finish").clicked() {
+                self.ext.show_beatmapper = false;
+                if let Some(track) = self.tracks.get_mut(self.current_track) {
+                    track.kind = "beatmapped".into();
+                }
+                self.status = "Beatmapper finished: track is beat-mapped".into();
+            }
+            if ui.button("Cancel").clicked() {
+                self.ext.show_beatmapper = false;
             }
         });
     }
