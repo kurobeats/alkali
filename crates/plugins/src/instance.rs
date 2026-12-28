@@ -19,7 +19,7 @@
 //! open), so prefer opening, configuring and only then moving an instance,
 //! and do not move it while an editor window is attached to it.
 
-use crate::{AlkaliHost, AlkaliHostShared, ParamInfo};
+use crate::{AlkaliHost, AlkaliHostMainThread, AlkaliHostShared, ParamInfo};
 use clack_host::events::event_types::{
     MidiEvent as ClapMidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent,
 };
@@ -303,8 +303,8 @@ impl PluginInstance {
         let host_info =
             HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
         let mut instance = ClapPluginInstance::<AlkaliHost>::new(
-            |_| AlkaliHostShared,
-            |_| (),
+            |_| AlkaliHostShared::default(),
+            AlkaliHostMainThread::from_shared,
             &entry,
             id.as_c_str(),
             &host_info,

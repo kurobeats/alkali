@@ -4,7 +4,9 @@ use clack_host::prelude::PluginInstance as ClapPluginInstance;
 use clack_host::prelude::*;
 use std::path::PathBuf;
 
+pub mod editor;
 pub mod instance;
+pub use editor::open_editor;
 pub use instance::{LivePluginInstrument, MidiEventAt, MidiKind, PluginInstance, PluginKind};
 
 #[derive(Clone, Debug)]
@@ -100,18 +102,203 @@ pub fn describe_bundle(path: &PathBuf) -> Result<Vec<PluginInfo>, String> {
     Ok(infos)
 }
 
-pub(crate) struct AlkaliHostShared;
+/// Thread-safe host handler. Carries the editor state shared with the
+/// main-thread handler and (for editor instances) the editor loop, which
+/// is where GUI resize/show/hide/closed requests and timer/fd
+/// registrations are serviced; see [`editor::EditorShared`]. Non-editor
+/// instances simply never have their requests serviced, which is fine:
+/// they have no window, and a timer/fd registration is still accepted and
+/// recorded rather than refused.
+#[derive(Default)]
+pub(crate) struct AlkaliHostShared {
+    pub(crate) editor: std::sync::Arc<std::sync::Mutex<editor::EditorShared>>,
+}
+
+impl AlkaliHostShared {
+    pub(crate) fn with_editor(
+        editor: std::sync::Arc<std::sync::Mutex<editor::EditorShared>>,
+    ) -> Self {
+        Self { editor }
+    }
+}
+
 impl<'a> SharedHandler<'a> for AlkaliHostShared {
     fn request_restart(&self) {}
     fn request_process(&self) {}
-    fn request_callback(&self) {}
+    fn request_callback(&self) {
+        if let Ok(mut state) = self.editor.lock() {
+            state.callback_requested = true;
+        }
+    }
+}
+
+impl clack_extensions::gui::HostGuiImpl for AlkaliHostShared {
+    fn resize_hints_changed(&self) {
+        if let Ok(mut state) = self.editor.lock() {
+            state.resize_hints_changed = true;
+        }
+    }
+
+    fn request_resize(
+        &self,
+        new_size: clack_extensions::gui::GuiSize,
+    ) -> Result<(), clack_host::host::HostError> {
+        // Acknowledged now, applied asynchronously by the editor loop on
+        // the editor's own thread (the CLAP GUI extension allows this).
+        match self.editor.lock() {
+            Ok(mut state) => {
+                state.resize_request = Some(new_size);
+                Ok(())
+            }
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
+
+    fn request_show(&self) -> Result<(), clack_host::host::HostError> {
+        match self.editor.lock() {
+            Ok(mut state) => {
+                state.show_requested = true;
+                Ok(())
+            }
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
+
+    fn request_hide(&self) -> Result<(), clack_host::host::HostError> {
+        match self.editor.lock() {
+            Ok(mut state) => {
+                state.hide_requested = true;
+                Ok(())
+            }
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
+
+    fn closed(&self, was_destroyed: bool) {
+        if let Ok(mut state) = self.editor.lock() {
+            state.closed = Some(was_destroyed);
+        }
+    }
+}
+
+/// Main-thread host handler. The timer and posix-fd host extensions are
+/// main-thread extensions in clack, so their registrations land here;
+/// they are recorded in the same [`editor::EditorShared`] the editor
+/// loop services.
+pub(crate) struct AlkaliHostMainThread {
+    editor: std::sync::Arc<std::sync::Mutex<editor::EditorShared>>,
+}
+
+impl AlkaliHostMainThread {
+    pub(crate) fn from_shared(shared: &AlkaliHostShared) -> Self {
+        Self {
+            editor: std::sync::Arc::clone(&shared.editor),
+        }
+    }
+}
+
+impl MainThreadHandler<'_> for AlkaliHostMainThread {}
+
+impl clack_extensions::timer::HostTimerImpl for AlkaliHostMainThread {
+    fn register_timer(
+        &self,
+        period_ms: u32,
+    ) -> Result<clack_extensions::timer::TimerId, clack_host::host::HostError> {
+        match self.editor.lock() {
+            Ok(mut state) => Ok(state.register_timer(period_ms, std::time::Instant::now())),
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
+
+    fn unregister_timer(
+        &self,
+        timer_id: clack_extensions::timer::TimerId,
+    ) -> Result<(), clack_host::host::HostError> {
+        match self.editor.lock() {
+            Ok(mut state) => {
+                state.unregister_timer(timer_id);
+                Ok(())
+            }
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
+}
+
+/// The posix-fd extension only exists on Unix (clack-extensions does not
+/// expose it on Windows, where plug-ins cannot register fds at all).
+#[cfg(unix)]
+impl clack_extensions::posix_fd::HostPosixFdImpl for AlkaliHostMainThread {
+    fn register_fd(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        flags: clack_extensions::posix_fd::FdFlags,
+    ) -> Result<(), clack_host::host::HostError> {
+        match self.editor.lock() {
+            Ok(mut state) => {
+                state.register_fd(fd, flags);
+                Ok(())
+            }
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
+
+    fn modify_fd(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        flags: clack_extensions::posix_fd::FdFlags,
+    ) -> Result<(), clack_host::host::HostError> {
+        match self.editor.lock() {
+            Ok(mut state) => {
+                state.modify_fd(fd, flags);
+                Ok(())
+            }
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
+
+    fn unregister_fd(
+        &self,
+        fd: std::os::unix::io::RawFd,
+    ) -> Result<(), clack_host::host::HostError> {
+        match self.editor.lock() {
+            Ok(mut state) => {
+                state.unregister_fd(fd);
+                Ok(())
+            }
+            Err(_) => Err(clack_host::host::HostError::Message(
+                "editor state lock poisoned",
+            )),
+        }
+    }
 }
 
 pub(crate) struct AlkaliHost;
 impl HostHandlers for AlkaliHost {
     type Shared<'a> = AlkaliHostShared;
-    type MainThread<'a> = ();
+    type MainThread<'a> = AlkaliHostMainThread;
     type AudioProcessor<'a> = ();
+
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Self::Shared<'_>) {
+        builder
+            .register::<clack_extensions::gui::HostGui>()
+            .register::<clack_extensions::timer::HostTimer>();
+        #[cfg(unix)]
+        builder.register::<clack_extensions::posix_fd::HostPosixFd>();
+    }
 }
 
 /// Process interleaved stereo audio through a CLAP effect plug-in,
@@ -143,8 +330,8 @@ pub fn process_stereo_automated(
         .ok_or_else(|| format!("plug-in {plugin_id} not in bundle"))?;
     let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
     let mut instance = ClapPluginInstance::<AlkaliHost>::new(
-        |_| AlkaliHostShared,
-        |_| (),
+        |_| AlkaliHostShared::default(),
+        AlkaliHostMainThread::from_shared,
         &entry,
         descriptor.id().ok_or("plug-in has no id")?,
         &host_info,
@@ -260,8 +447,8 @@ pub fn list_params(path: &PathBuf, plugin_id: &str) -> Result<Vec<ParamInfo>, St
         .ok_or("plug-in not in bundle")?;
     let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
     let mut instance = ClapPluginInstance::<AlkaliHost>::new(
-        |_| AlkaliHostShared,
-        |_| (),
+        |_| AlkaliHostShared::default(),
+        AlkaliHostMainThread::from_shared,
         &entry,
         descriptor.id().ok_or("no id")?,
         &host_info,
@@ -538,9 +725,13 @@ pub fn plugin_latency(path: &PathBuf, plugin_id: &str) -> u32 {
         return 0;
     };
     let Some(id) = descriptor.id() else { return 0 };
-    let Ok(mut instance) =
-        ClapPluginInstance::<AlkaliHost>::new(|_| AlkaliHostShared, |_| (), &entry, id, &host_info)
-    else {
+    let Ok(mut instance) = ClapPluginInstance::<AlkaliHost>::new(
+        |_| AlkaliHostShared::default(),
+        AlkaliHostMainThread::from_shared,
+        &entry,
+        id,
+        &host_info,
+    ) else {
         return 0;
     };
     let handle = instance.plugin_handle();
@@ -548,91 +739,6 @@ pub fn plugin_latency(path: &PathBuf, plugin_id: &str) -> u32 {
         .get_extension::<PluginLatency>()
         .map(|l| l.get(&handle))
         .unwrap_or(0)
-}
-
-/// Open a plug-in's native editor in its own X11 window (Linux).
-/// Returns a status string; the window lives on a background thread
-/// pumping X events. Floating (non-embedded) CLAP GUI where supported,
-/// otherwise embedded into our X11 window.
-pub fn open_editor(path: &PathBuf, plugin_id: &str) -> Result<String, String> {
-    use clack_extensions::gui::{GuiApiType, GuiConfiguration, PluginGui, Window};
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::*;
-    use x11rb::wrapper::ConnectionExt as _;
-
-    let entry = unsafe { PluginEntry::load(path) }.map_err(|e| e.to_string())?;
-    let factory = entry.get_plugin_factory().ok_or("no factory")?;
-    let descriptor = factory
-        .plugin_descriptors()
-        .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id))
-        .ok_or("plug-in not in bundle")?;
-    let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
-    let mut instance = ClapPluginInstance::<AlkaliHost>::new(
-        |_| AlkaliHostShared,
-        |_| (),
-        &entry,
-        descriptor.id().ok_or("no id")?,
-        &host_info,
-    )
-    .map_err(|e| e.to_string())?;
-    let handle = instance.plugin_handle();
-    let gui = handle
-        .get_extension::<PluginGui>()
-        .ok_or("plug-in has no GUI extension (use generic editor)")?;
-    let config = GuiConfiguration {
-        api_type: GuiApiType::X11,
-        is_floating: false,
-    };
-    if !gui.is_api_supported(&handle, config) {
-        return Err("plug-in GUI does not support X11 embedding".into());
-    }
-    gui.create(&handle, config).map_err(|e| format!("{e:?}"))?;
-    let (conn, screen_num) = x11rb::connect(None).map_err(|e| e.to_string())?;
-    let screen = &conn.setup().roots[screen_num];
-    let win = conn.generate_id().map_err(|e| e.to_string())?;
-    conn.create_window(
-        x11rb::COPY_DEPTH_FROM_PARENT,
-        win,
-        screen.root,
-        100,
-        100,
-        640,
-        480,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        screen.root_visual,
-        &CreateWindowAux::new()
-            .background_pixel(screen.black_pixel)
-            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
-    )
-    .map_err(|e| e.to_string())?
-    .check()
-    .map_err(|e| e.to_string())?;
-    conn.change_property8(
-        PropMode::REPLACE,
-        win,
-        AtomEnum::WM_NAME,
-        AtomEnum::STRING,
-        b"Alkali plug-in editor",
-    )
-    .map_err(|e| e.to_string())?;
-    conn.map_window(win).map_err(|e| e.to_string())?;
-    conn.flush().map_err(|e| e.to_string())?;
-    let window = Window::from_generic_ptr(GuiApiType::X11, win as usize as *mut std::ffi::c_void);
-    unsafe { gui.set_parent(&handle, window) }.map_err(|e| format!("{e:?}"))?;
-    gui.show(&handle).map_err(|e| format!("{e:?}"))?;
-    // Keep instance + connection alive on a thread pumping events.
-    // Instance must outlive the editor window; leak it for the session
-    // (closing Alkali reclaims it). Connection pumped on a thread.
-    std::mem::forget(instance);
-    std::thread::spawn(move || loop {
-        match conn.wait_for_event() {
-            Ok(x11rb::protocol::Event::DestroyNotify(_)) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    });
-    Ok("editor window opened".into())
 }
 
 #[cfg(test)]

@@ -214,9 +214,15 @@ dependencies = [
 name = "alkali-plugins"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "clack-extensions",
  "clack-host",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "vst3-host",
+ "winapi",
  "x11rb",
 ]
 
