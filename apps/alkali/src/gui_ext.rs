@@ -1366,8 +1366,10 @@ mod tests {
         std::fs::write(dir.join("media/loop.wav"), b"RIFF").unwrap();
         let json = r#"{"tracks":[{"source":"/old/place/loop.wav"},{"source":"chords"}]}"#;
         let out = rewrite_media_paths(json, &dir).unwrap();
-        assert!(out.contains("media/loop.wav") || out.contains("media\\loop.wav"));
-        assert!(out.contains("chords"));
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rewritten = value["tracks"][0]["source"].as_str().unwrap();
+        assert!(std::path::Path::new(rewritten).ends_with("media/loop.wav"));
+        assert_eq!(value["tracks"][1]["source"], "chords");
         // Full zip round-trip via pack helper in parent module.
         let zip_path = dir.join("packed.zip");
         {
