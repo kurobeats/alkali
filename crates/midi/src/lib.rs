@@ -710,6 +710,7 @@ pub fn route_events(
 pub struct MidiInputListener {
     port_name: String,
     rx: std::sync::mpsc::Receiver<MidiInputEvent>,
+    raw_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     // Kept alive for the connection; dropping it disconnects.
     _conn: midir::MidiInputConnection<()>,
 }
@@ -732,12 +733,18 @@ impl MidiInputListener {
             .ok_or("no matching MIDI input ports")?;
         let port_name = input.port_name(port).unwrap_or_default();
         let (tx, rx) = std::sync::mpsc::channel();
+        let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let conn = input
             .connect(
                 port,
                 "alkali-input",
                 move |_stamp, bytes, _| {
-                    if let Some(event) = parse_midi_message(bytes) {
+                    // System-common / real-time bytes (clock 0xF8, start
+                    // 0xFA, MTC quarter-frame 0xF1, SysEx, ...) are queued
+                    // raw for sync chase; channel messages are parsed.
+                    if bytes.first().is_some_and(|b| *b >= 0xf0) {
+                        let _ = raw_tx.send(bytes.to_vec());
+                    } else if let Some(event) = parse_midi_message(bytes) {
                         let _ = tx.send(event);
                     }
                 },
@@ -747,6 +754,7 @@ impl MidiInputListener {
         Ok(Self {
             port_name,
             rx,
+            raw_rx,
             _conn: conn,
         })
     }
@@ -758,5 +766,18 @@ impl MidiInputListener {
     /// Drain all queued events without blocking.
     pub fn poll_events(&self) -> Vec<MidiInputEvent> {
         self.rx.try_iter().collect()
+    }
+
+    /// Drain queued raw system messages (status >= 0xF0: MIDI clock,
+    /// start/stop/continue, MTC quarter-frames, SysEx) without blocking,
+    /// one Vec per received message.
+    pub fn poll_raw(&self) -> Vec<Vec<u8>> {
+        self.raw_rx.try_iter().collect()
+    }
+
+    /// As [`poll_raw`](Self::poll_raw), flattened into one byte stream
+    /// suitable for clock/MTC chase parsers.
+    pub fn poll_system_bytes(&self) -> Vec<u8> {
+        self.raw_rx.try_iter().flatten().collect()
     }
 }

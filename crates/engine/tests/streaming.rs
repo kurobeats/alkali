@@ -196,3 +196,18 @@ fn ring_filler_and_drainer_without_device() {
     );
     assert_eq!(big[4095], 0.0);
 }
+
+#[test]
+fn track_insert_processes_block() {
+    let mut mixer = BlockMixer::new(44_100);
+    let mut t = const_track(0.25, 128);
+    t.insert = Some(Box::new(|buf: &mut [f32]| {
+        for s in buf.iter_mut() {
+            *s *= 2.0;
+        }
+    }));
+    mixer.add_track(t);
+    let mut out = vec![0.0f32; 128 * 2];
+    mixer.process_block(&mut out, 0);
+    assert!(out.iter().all(|s| (*s - (0.5f32).tanh()).abs() < 1e-6));
+}

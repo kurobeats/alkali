@@ -1,7 +1,11 @@
 //! CLAP plug-in discovery and hosting via clack-host (MIT/Apache-2.0).
 
+use clack_host::prelude::PluginInstance as ClapPluginInstance;
 use clack_host::prelude::*;
 use std::path::PathBuf;
+
+pub mod instance;
+pub use instance::{LivePluginInstrument, MidiEventAt, MidiKind, PluginInstance, PluginKind};
 
 #[derive(Clone, Debug)]
 pub struct PluginInfo {
@@ -96,14 +100,14 @@ pub fn describe_bundle(path: &PathBuf) -> Result<Vec<PluginInfo>, String> {
     Ok(infos)
 }
 
-struct AlkaliHostShared;
+pub(crate) struct AlkaliHostShared;
 impl<'a> SharedHandler<'a> for AlkaliHostShared {
     fn request_restart(&self) {}
     fn request_process(&self) {}
     fn request_callback(&self) {}
 }
 
-struct AlkaliHost;
+pub(crate) struct AlkaliHost;
 impl HostHandlers for AlkaliHost {
     type Shared<'a> = AlkaliHostShared;
     type MainThread<'a> = ();
@@ -138,7 +142,7 @@ pub fn process_stereo_automated(
         .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id))
         .ok_or_else(|| format!("plug-in {plugin_id} not in bundle"))?;
     let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
-    let mut instance = PluginInstance::<AlkaliHost>::new(
+    let mut instance = ClapPluginInstance::<AlkaliHost>::new(
         |_| AlkaliHostShared,
         |_| (),
         &entry,
@@ -255,7 +259,7 @@ pub fn list_params(path: &PathBuf, plugin_id: &str) -> Result<Vec<ParamInfo>, St
         .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id))
         .ok_or("plug-in not in bundle")?;
     let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
-    let mut instance = PluginInstance::<AlkaliHost>::new(
+    let mut instance = ClapPluginInstance::<AlkaliHost>::new(
         |_| AlkaliHostShared,
         |_| (),
         &entry,
@@ -535,7 +539,7 @@ pub fn plugin_latency(path: &PathBuf, plugin_id: &str) -> u32 {
     };
     let Some(id) = descriptor.id() else { return 0 };
     let Ok(mut instance) =
-        PluginInstance::<AlkaliHost>::new(|_| AlkaliHostShared, |_| (), &entry, id, &host_info)
+        ClapPluginInstance::<AlkaliHost>::new(|_| AlkaliHostShared, |_| (), &entry, id, &host_info)
     else {
         return 0;
     };
@@ -563,7 +567,7 @@ pub fn open_editor(path: &PathBuf, plugin_id: &str) -> Result<String, String> {
         .find(|d| d.id().is_some_and(|id| id.to_string_lossy() == plugin_id))
         .ok_or("plug-in not in bundle")?;
     let host_info = HostInfo::new("Alkali", "Alkali", "", "0.1.0").map_err(|e| e.to_string())?;
-    let mut instance = PluginInstance::<AlkaliHost>::new(
+    let mut instance = ClapPluginInstance::<AlkaliHost>::new(
         |_| AlkaliHostShared,
         |_| (),
         &entry,

@@ -95,3 +95,15 @@ end with something playable.
 - [x] Accessibility text scaling (Larger/Normal text in Preferences)
 - [x] Publish HTML, CD burn tool detection
 - [x] DLS soundfont rendering for MIDI tracks (fluidsynth-rs, wired into `render-legacy`)
+
+## Depth batch (2026-12-28 evening)
+- [x] Streaming graph complete: stateful buses/sidechain/convolution/metronome/punch/tempo markers/key-env/plugin inserts; offline fallback eliminated (dry track only if a plugin fails to open)
+- [x] Live instrument audition (built-in synth + VST3/CLAP instrument), MIDI CC/bend capture, MTC/clock chase (cursor)
+- [x] Recording: input device, arm/monitor, punch/overdub, takes, latency offset (UI still blocks during take)
+- [x] Device settings: input/output/sample-rate/buffer selection, persisted
+- [x] Non-WAV import: FLAC/MP3/AIFF/Ogg/Opus/AAC/ALAC via symphonia/claxon/rusty-opus
+- [x] Native file dialogs (rfd), zip unpack + path rewrite, recent projects, templates, autosave recovery
+- [x] Time signatures 1..99 / 1..32, beatmapper editor, plugin state/presets, surround XY keyframes + LFE env
+- [x] release.yml aligned with CI (Linux+Windows)
+- [ ] Hardware acceptance: real audio/MIDI devices, real CLAP/VST3 plugins, Windows GUI
+- [ ] Video frame-accurate playback (ffmpeg thumbnails only); CD burning (detection only); VST2; native editor on Windows/macOS

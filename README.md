@@ -59,7 +59,8 @@ macOS.
 ## Files and rendering
 
 - Explorer with folder navigation, loop-metadata readout, and preview in
-  project tempo and key before you commit; drag files to the timeline
+  project tempo and key before you commit; drag files to the timeline;
+  native file dialogs and FLAC/MP3/Opus/AIFF/CAF decode via symphonia
 - Legacy project import: tempo, meter, tracks, events and media recovered
   from old project files, including MIDI tracks and their soundfonts
 - Render to 16/24-bit WAV, FLAC, MP3, Ogg Opus, AIFF, BWF, RF64, 5.1 WAV, stems,

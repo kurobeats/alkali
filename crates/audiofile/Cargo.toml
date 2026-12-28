@@ -10,3 +10,5 @@ alkali-core = { path = "../core" }
 flacenc = "0.5"
 rusty_mp3 = "1"
 rusty-opus = "1"
+symphonia = { version = "0.6", default-features = false, features = ["aiff", "mp3", "flac", "ogg", "vorbis", "wav", "isomp4", "aac", "alac", "pcm", "adpcm", "mkv"] }
+claxon = "0.4"

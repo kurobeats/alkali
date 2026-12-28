@@ -18,3 +18,5 @@ alkali-plugins = { path = "../../crates/plugins" }
 alkali-project = { path = "../../crates/project" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 egui_dock = "0.19"
+
+rfd = "0.15"

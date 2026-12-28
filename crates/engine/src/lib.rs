@@ -6,9 +6,16 @@ use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+pub mod devices;
+pub mod live;
+pub mod recording;
 pub mod streaming;
+pub use devices::{list_input_devices, list_output_devices, AudioSettings, DeviceInfo};
+pub use live::{LiveInstrument, LiveSynth};
+pub use recording::{RecordBuffer, Recorder, Take};
 pub use streaming::{
-    BlockMixer, ChainParams, FxChainState, MixTrack, RingDrainer, RingFiller, StreamingPlayer,
+    BlockMixer, ChainParams, FxChainState, MixBus, MixTrack, PitchShiftState, RingDrainer,
+    RingFiller, StreamingPlayer, TrackInsert,
 };
 
 pub struct Player {
@@ -803,11 +810,16 @@ pub mod fx3 {
 
 /// Direct convolution reverb with a generated exponential-decay noise IR.
 pub mod conv {
-    pub fn process(samples: &mut [f32], sample_rate: u32, mix: f32, decay_seconds: f32) {
-        if mix <= 0.001 {
-            return;
-        }
-        let ir_len = ((sample_rate as f32 * decay_seconds) as usize).min(sample_rate as usize);
+    /// Generate the sparse-tap IR exactly as the original offline
+    /// `process` did: deterministic xorshift noise, exponential decay,
+    /// length capped at one second.
+    fn make_ir(sample_rate: u32, decay_seconds: f32) -> Vec<f32> {
+        let decay = if decay_seconds.is_finite() {
+            decay_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let ir_len = ((sample_rate as f32 * decay) as usize).min(sample_rate as usize);
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut ir = vec![0.0f32; ir_len];
         for (i, v) in ir.iter_mut().enumerate() {
@@ -817,21 +829,113 @@ pub mod conv {
             let noise = (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
             *v = noise * (-3.0 * i as f32 / ir_len as f32).exp();
         }
-        let frames = samples.len() / 2;
-        let dry = samples.to_vec();
-        // Sparse direct convolution (every 4th IR tap) keeps it cheap.
-        for f in 0..frames {
-            let mut acc = [0.0f32; 2];
-            let mut tap = 0;
-            while tap < ir_len && tap <= f {
-                let src = f - tap;
-                acc[0] += dry[src * 2] * ir[tap];
-                acc[1] += dry[src * 2 + 1] * ir[tap];
-                tap += 4;
+        ir
+    }
+
+    /// Stateful convolution reverb: a stereo history ring (one second,
+    /// the maximum IR length) feeds the same sparse direct convolution
+    /// (every 4th tap) as [`process`], so processing in blocks matches
+    /// processing the whole buffer at once, sample for sample, when
+    /// starting from a fresh state with the same parameters.
+    ///
+    /// History is recorded even at `mix <= 0.001` (output is then the
+    /// dry signal), so raising the mix later already has material to
+    /// reverberate. Changing the decay regenerates the IR but keeps
+    /// the history.
+    pub struct ConvState {
+        sample_rate: u32,
+        mix: f32,
+        decay_seconds: f32,
+        ir: Vec<f32>,
+        /// Interleaved stereo ring, capacity = sample_rate frames.
+        history: Vec<f32>,
+        write_idx: usize,
+        frames_seen: u64,
+    }
+
+    impl ConvState {
+        pub fn new(sample_rate: u32, mix: f32, decay_seconds: f32) -> Self {
+            let sample_rate = sample_rate.max(1);
+            Self {
+                sample_rate,
+                mix: if mix.is_finite() { mix } else { 0.0 },
+                decay_seconds,
+                ir: make_ir(sample_rate, decay_seconds),
+                history: vec![0.0; sample_rate as usize * 2],
+                write_idx: 0,
+                frames_seen: 0,
             }
-            samples[f * 2] = dry[f * 2] * (1.0 - mix) + acc[0] * mix * 0.5;
-            samples[f * 2 + 1] = dry[f * 2 + 1] * (1.0 - mix) + acc[1] * mix * 0.5;
         }
+
+        pub fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        pub fn mix(&self) -> f32 {
+            self.mix
+        }
+        pub fn decay_seconds(&self) -> f32 {
+            self.decay_seconds
+        }
+
+        /// Update mix/decay; the IR is regenerated only when the decay
+        /// actually changes. History is preserved either way.
+        pub fn set_params(&mut self, mix: f32, decay_seconds: f32) {
+            self.mix = if mix.is_finite() { mix } else { 0.0 };
+            if decay_seconds != self.decay_seconds {
+                self.decay_seconds = decay_seconds;
+                self.ir = make_ir(self.sample_rate, decay_seconds);
+            }
+        }
+
+        pub fn set_sample_rate(&mut self, sample_rate: u32) {
+            if sample_rate == self.sample_rate || sample_rate == 0 {
+                return;
+            }
+            *self = Self::new(sample_rate, self.mix, self.decay_seconds);
+        }
+
+        pub fn reset(&mut self) {
+            self.history.fill(0.0);
+            self.write_idx = 0;
+            self.frames_seen = 0;
+        }
+
+        /// Process interleaved stereo in place. A trailing odd sample
+        /// is left untouched.
+        pub fn process(&mut self, samples: &mut [f32]) {
+            let capacity = self.history.len() / 2;
+            for frame in samples.chunks_mut(2) {
+                if frame.len() < 2 {
+                    continue;
+                }
+                let dry = [frame[0], frame[1]];
+                self.history[self.write_idx * 2] = dry[0];
+                self.history[self.write_idx * 2 + 1] = dry[1];
+                if self.mix > 0.001 {
+                    let mut acc = [0.0f32; 2];
+                    let mut tap = 0usize;
+                    // taps <= frames_seen mirrors the offline version's
+                    // `tap <= f` (no output before the input exists).
+                    while tap < self.ir.len() && (tap as u64) <= self.frames_seen {
+                        let src = (self.write_idx + capacity - tap % capacity) % capacity;
+                        acc[0] += self.history[src * 2] * self.ir[tap];
+                        acc[1] += self.history[src * 2 + 1] * self.ir[tap];
+                        tap += 4;
+                    }
+                    frame[0] = dry[0] * (1.0 - self.mix) + acc[0] * self.mix * 0.5;
+                    frame[1] = dry[1] * (1.0 - self.mix) + acc[1] * self.mix * 0.5;
+                }
+                self.write_idx = (self.write_idx + 1) % capacity;
+                self.frames_seen += 1;
+            }
+        }
+    }
+
+    pub fn process(samples: &mut [f32], sample_rate: u32, mix: f32, decay_seconds: f32) {
+        if mix <= 0.001 {
+            return;
+        }
+        ConvState::new(sample_rate, mix, decay_seconds).process(samples);
     }
     #[cfg(test)]
     mod tests {
@@ -843,6 +947,25 @@ pub mod conv {
             s[1] = 1.0;
             process(&mut s, 44_100, 0.5, 0.5);
             assert!(s[20_000].abs() > 0.0);
+        }
+
+        #[test]
+        fn conv_state_blocks_match_whole() {
+            let sr = 8_000;
+            let input: Vec<f32> = (0..4_000)
+                .flat_map(|i| {
+                    let v = (i as f32 * 0.021).sin() * 0.6;
+                    [v, v * 0.7]
+                })
+                .collect();
+            let mut whole = input.clone();
+            process(&mut whole, sr, 0.5, 0.3);
+            let mut blocked = input;
+            let mut state = ConvState::new(sr, 0.5, 0.3);
+            for chunk in blocked.chunks_mut(333 * 2) {
+                state.process(chunk);
+            }
+            assert_eq!(whole, blocked);
         }
     }
 }

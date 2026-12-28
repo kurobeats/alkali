@@ -9,6 +9,8 @@
 //! from build 237 settle what they mean.
 
 pub mod analysis;
+pub mod decode;
+pub use decode::{decode_audio, decode_audio_file, supported_import_extensions};
 
 use alkali_core::{LoopMeta, TrackType};
 

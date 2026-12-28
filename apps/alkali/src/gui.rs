@@ -8,10 +8,22 @@ use serde::{Deserialize, Serialize};
 use crate::{bass, chords, conform, drums, paint_event_into, SR};
 use alkali_audiofile::{read_wav, write_wav, write_wav24, Wav};
 
+#[path = "gui_ext.rs"]
+mod gui_ext;
+use gui_ext::is_explorer_media;
+
 const TOTAL_BEATS: f32 = 64.0;
 const LOOP_BEATS: f32 = 8.0;
 
-type Stem = (f32, f32, Vec<f32>, Vec<(f32, f32)>);
+type Stem = (
+    f32,
+    f32,
+    Vec<f32>,
+    Vec<(f32, f32)>,
+    Vec<(f32, f32)>,
+    Vec<(f32, f32)>,
+    f32,
+);
 
 #[derive(Clone, Copy, PartialEq)]
 enum EnvMode {
@@ -1079,6 +1091,35 @@ struct Track {
     /// Armed for live MIDI recording.
     #[serde(default)]
     armed: bool,
+    /// Surround Y keyframes (beat, -1 front..1 rear).
+    #[serde(default)]
+    surround_y_env: Vec<(f32, f32)>,
+    /// LFE send keyframes (beat, gain 0..1).
+    #[serde(default)]
+    lfe_env: Vec<(f32, f32)>,
+    #[serde(default = "default_lfe_gain")]
+    lfe_gain: f32,
+    /// Recorded MIDI CC events (beat, controller, value, channel).
+    #[serde(default)]
+    cc_events: Vec<(f32, u8, u8, u8)>,
+    /// Recorded pitch-bend events (beat, value 0..16383, channel).
+    #[serde(default)]
+    bend_events: Vec<(f32, u16, u8)>,
+    /// Plug-in state bytes, base64 (empty = none captured).
+    #[serde(default)]
+    plugin_state_b64: String,
+    /// Armed for audio recording.
+    #[serde(default)]
+    audio_armed: bool,
+    /// Input monitoring enabled.
+    #[serde(default)]
+    monitor: bool,
+    /// Recorded take file paths (most recent last).
+    #[serde(default)]
+    takes: Vec<String>,
+}
+fn default_lfe_gain() -> f32 {
+    0.8
 }
 fn default_midi_channel() -> i32 {
     -1
@@ -1243,12 +1284,15 @@ pub struct AlkaliApp {
     live_notes: Vec<(usize, u8, f32, u8)>,
     /// Beat playback started from (streaming position is relative).
     play_offset_beat: f32,
+    /// Effective tempo markers for the current playback (for playhead).
+    play_markers: Vec<(f32, f64)>,
     show_analysis: bool,
     noise_profile: Option<Vec<f32>>,
     spec_lo: f32,
     spec_hi: f32,
     gen_freq: f32,
     analysis_readout: String,
+    ext: gui_ext::ExtState,
 }
 
 impl Default for AlkaliApp {
@@ -1308,6 +1352,15 @@ impl Default for AlkaliApp {
                     loop_beats: 8.0,
                     midi_channel: -1,
                     armed: false,
+                    surround_y_env: vec![],
+                    lfe_env: vec![],
+                    lfe_gain: 0.8,
+                    cc_events: vec![],
+                    bend_events: vec![],
+                    plugin_state_b64: String::new(),
+                    audio_armed: false,
+                    monitor: false,
+                    takes: vec![],
                     color: [90, 140, 220],
                     muted: false,
                     solo: false,
@@ -1358,6 +1411,15 @@ impl Default for AlkaliApp {
                     loop_beats: 8.0,
                     midi_channel: -1,
                     armed: false,
+                    surround_y_env: vec![],
+                    lfe_env: vec![],
+                    lfe_gain: 0.8,
+                    cc_events: vec![],
+                    bend_events: vec![],
+                    plugin_state_b64: String::new(),
+                    audio_armed: false,
+                    monitor: false,
+                    takes: vec![],
                     color: [220, 120, 80],
                     muted: false,
                     solo: false,
@@ -1408,6 +1470,15 @@ impl Default for AlkaliApp {
                     loop_beats: 8.0,
                     midi_channel: -1,
                     armed: false,
+                    surround_y_env: vec![],
+                    lfe_env: vec![],
+                    lfe_gain: 0.8,
+                    cc_events: vec![],
+                    bend_events: vec![],
+                    plugin_state_b64: String::new(),
+                    audio_armed: false,
+                    monitor: false,
+                    takes: vec![],
                     color: [110, 200, 130],
                     muted: false,
                     solo: false,
@@ -1483,12 +1554,14 @@ impl Default for AlkaliApp {
             midi_listener: None,
             live_notes: vec![],
             play_offset_beat: 0.0,
+            play_markers: vec![],
             show_analysis: false,
             noise_profile: None,
             spec_lo: 50.0,
             spec_hi: 400.0,
             gen_freq: 440.0,
             analysis_readout: String::new(),
+            ext: gui_ext::ExtState::load(),
         }
     }
 }
@@ -1549,6 +1622,15 @@ fn blank_track(name: &str, kind: &str, color: [u8; 3]) -> Track {
         loop_beats: 8.0,
         midi_channel: -1,
         armed: false,
+        surround_y_env: vec![],
+        lfe_env: vec![],
+        lfe_gain: 0.8,
+        cc_events: vec![],
+        bend_events: vec![],
+        plugin_state_b64: String::new(),
+        audio_armed: false,
+        monitor: false,
+        takes: vec![],
     }
 }
 #[cfg(test)]
@@ -1634,6 +1716,40 @@ fn apply_fx_chain(track: &Track, stem: &mut Vec<f32>, bpm: f64) {
         },
     );
     alkali_engine::conv::process(stem, SR, track.fx_conv, 1.2);
+    if gui_ext::track_has_insert(track)
+        && (!track.plugin_state_b64.is_empty() || track.plugin_id.is_empty())
+    {
+        // Stateful instance path: restores saved state/params, applies
+        // parameter automation at block boundaries, latency-compensates.
+        if let Ok(mut instance) = gui_ext::open_track_plugin(track, SR) {
+            let fps = SR as f64 * 60.0 / bpm;
+            let mut points: Vec<(usize, f64)> = track
+                .auto_env
+                .iter()
+                .map(|(beat, v)| ((*beat as f64 * fps) as usize, *v as f64))
+                .collect();
+            points.sort_by_key(|p| p.0);
+            let latency = instance.latency() as usize;
+            let mut next = 0usize;
+            let mut frame = 0usize;
+            for chunk in stem.chunks_mut(1024) {
+                while next < points.len() && points[next].0 < frame + chunk.len() / 2 {
+                    let _ = instance.set_param(track.auto_param, points[next].1);
+                    next += 1;
+                }
+                if instance.process_block(chunk, &[]).is_err() {
+                    break;
+                }
+                frame += chunk.len() / 2;
+            }
+            if latency > 0 && latency * 2 < stem.len() {
+                stem.copy_within(latency * 2.., 0);
+                let tail = stem.len() - latency * 2;
+                stem[tail..].fill(0.0);
+            }
+            return;
+        }
+    }
     if !track.plugin_id.is_empty() {
         let fps = SR as f64 * 60.0 / bpm;
         let points: Vec<(usize, f64)> = track
@@ -1673,9 +1789,9 @@ impl AlkaliApp {
             Some(p) => {
                 // Streaming position counts device frames since start;
                 // sources are at SR, so scale back to project time.
-                let elapsed_beats =
-                    p.position_frames() as f64 / p.sample_rate.max(1) as f64 * self.bpm / 60.0;
-                let beat = self.play_offset_beat + elapsed_beats as f32;
+                let secs = beat_to_seconds(&self.play_markers, self.bpm, self.play_offset_beat)
+                    + p.position_frames() as f64 / p.sample_rate.max(1) as f64;
+                let beat = seconds_to_beat(&self.play_markers, self.bpm, secs);
                 if self.loop_enabled && beat >= self.loop_region.1 {
                     let len = (self.loop_region.1 - self.loop_region.0).max(0.01);
                     self.loop_region.0 + (beat - self.loop_region.0).rem_euclid(len)
@@ -1881,6 +1997,9 @@ impl AlkaliApp {
                     track.surround_y,
                     mix.iter().zip(before.iter()).map(|(a, b)| a - b).collect(),
                     track.surround_env.clone(),
+                    track.surround_y_env.clone(),
+                    track.lfe_env.clone(),
+                    track.lfe_gain,
                 ));
                 stem_tracks.push(track_idx);
                 continue;
@@ -1955,6 +2074,9 @@ impl AlkaliApp {
                 track.surround_y,
                 mix.iter().zip(before.iter()).map(|(a, b)| a - b).collect(),
                 track.surround_env.clone(),
+                track.surround_y_env.clone(),
+                track.lfe_env.clone(),
+                track.lfe_gain,
             ));
             stem_tracks.push(track_idx);
         }
@@ -1979,6 +2101,9 @@ impl AlkaliApp {
                 track.surround_y,
                 mix.iter().zip(before.iter()).map(|(a, b)| a - b).collect(),
                 track.surround_env.clone(),
+                track.surround_y_env.clone(),
+                track.lfe_env.clone(),
+                track.lfe_gain,
             ));
             stem_tracks.push(i);
         }
@@ -2097,100 +2222,224 @@ impl AlkaliApp {
     }
 
     fn play_from_beat(&mut self, start_beat: f32) {
-        // Streaming playback: producer thread renders blocks into a ring
-        // buffer; the device callback only drains it. When nothing needs
-        // master processing, per-track dry stems feed a BlockMixer so each
-        // track's FX runs statefully in real time. Tempo markers/env, key
-        // env, punch, metronome, sidechain, bus sends/tracks, convolution
-        // and effect plug-ins are master/offline processes, so those fall
-        // back to streaming the fully rendered mix as one source (still
-        // block-streamed, no pre-rendered buffer handed to the device).
-        let master_needed = !self.tempo_markers.is_empty()
-            || self.tempo_env.len() >= 2
-            || self.key_env.len() >= 2
-            || self.punch_enabled
-            || self.metronome
-            || self.tracks.iter().any(|t| {
-                t.sidechain_from >= 0
-                    || t.bus_send > 0.0
-                    || t.kind == "bus"
-                    || t.fx_conv > 0.0
-                    || !t.plugin_id.is_empty()
-            });
-        let frames_per_beat = SR as f64 * 60.0 / self.bpm;
-        let region = if self.loop_enabled {
-            Some((
-                (self.loop_region.0 as f64 * frames_per_beat) as usize,
-                (self.loop_region.1 as f64 * frames_per_beat) as usize,
-            ))
-        } else {
-            None
+        // Streaming playback, no offline fallback: per-track dry stems
+        // feed a BlockMixer whose graph handles stateful FX, convolution,
+        // plug-in inserts, sidechain ducking, named buses + shared reverb
+        // bus, metronome, punch gate, tempo markers/env and key envelope
+        // in the producer thread. Only a plug-in that fails to open falls
+        // back (that track plays dry, noted in the status line).
+        struct PlayTrack {
+            orig: usize,
+            samples: Vec<f32>,
+            params: alkali_engine::ChainParams,
+            bus_send: f32,
+            bus_target: Option<usize>,
+            sidechain_from: Option<usize>,
+            conv_mix: f32,
+            plugin: Option<Track>,
+        }
+        // Effective tempo map: tempo-env multiplier points become BPM
+        // markers; explicit markers appended after so they win ties.
+        let mut markers: Vec<(f32, f64)> = Vec::new();
+        if self.tempo_env.len() >= 2 {
+            for &(beat, mult) in &self.tempo_env {
+                markers.push((beat, self.bpm * mult.clamp(0.25, 4.0) as f64));
+            }
+        }
+        markers.extend(self.tempo_markers.iter().copied());
+        self.play_markers = markers.clone();
+        let frames_at = |beat: f32| -> usize {
+            (beat_to_seconds(&markers, self.bpm, beat) * SR as f64).max(0.0) as usize
         };
-        let start_frame = (start_beat as f64 * frames_per_beat).max(0.0) as usize;
-        // Sources at SR; the factory resamples to the device rate so
-        // pitch/tempo stay correct on 48 kHz devices.
-        let mut sources: Vec<(Vec<f32>, alkali_engine::ChainParams)> = Vec::new();
-        let mode = if master_needed {
-            sources.push((self.render_mix(), alkali_engine::ChainParams::default()));
-            "rendered mix"
-        } else {
-            let ((_mix, stems), stem_tracks) = self.render_mix_stems_fx(false);
-            for ((_, _, stem, _), &ti) in stems.iter().zip(stem_tracks.iter()) {
-                let params = self
+        let region = self
+            .loop_enabled
+            .then(|| (frames_at(self.loop_region.0), frames_at(self.loop_region.1)));
+        let punch = self
+            .punch_enabled
+            .then(|| (frames_at(self.loop_region.0), frames_at(self.loop_region.1)));
+        let start_frame = frames_at(start_beat);
+
+        let ((_mix, stems), stem_tracks) = self.render_mix_stems_fx(false);
+        let mut play_tracks: Vec<PlayTrack> = Vec::new();
+        for ((_, _, stem, _, _, _, _), &ti) in stems.iter().zip(stem_tracks.iter()) {
+            let Some(track) = self.tracks.get(ti) else {
+                continue;
+            };
+            if track.kind == "bus" || track.kind == "video" {
+                continue; // buses are graph nodes, not sources
+            }
+            let bus_target = (track.bus_target >= 0
+                && self
                     .tracks
-                    .get(ti)
-                    .map(|track| chain_params(track, self.bpm))
-                    .unwrap_or_default();
-                sources.push((stem.clone(), params));
-            }
-            "per-track stateful FX"
+                    .get(track.bus_target as usize)
+                    .is_some_and(|t| t.kind == "bus"))
+            .then_some(track.bus_target as usize);
+            play_tracks.push(PlayTrack {
+                orig: ti,
+                samples: stem.clone(),
+                params: chain_params(track, self.bpm),
+                bus_send: track.bus_send,
+                bus_target,
+                sidechain_from: (track.sidechain_from >= 0)
+                    .then_some(track.sidechain_from as usize),
+                conv_mix: track.fx_conv,
+                plugin: gui_ext::track_has_insert(track).then(|| track.clone()),
+            });
+        }
+        // Named buses from bus tracks (even if no stem was rendered).
+        let buses: Vec<(usize, String, alkali_engine::ChainParams, f32, bool)> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == "bus")
+            .map(|(i, t)| {
+                (
+                    i,
+                    t.name.clone(),
+                    chain_params(t, self.bpm),
+                    t.volume * self.vca_gains[(t.vca_group as usize).min(3)],
+                    t.muted,
+                )
+            })
+            .collect();
+        let bpm = self.bpm;
+        let metronome = self.metronome;
+        let beats_per_bar = ((self.time_sig_num * 4) / self.time_sig_den.max(1)).max(1);
+        let key_env = if self.key_env.len() >= 2 {
+            self.key_env.clone()
+        } else {
+            Vec::new()
         };
+        let plugin_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let plugin_error_factory = plugin_error.clone();
         self.play_offset_beat = start_beat;
-        let start = alkali_engine::StreamingPlayer::start_with(8192, move |device_rate| {
-            let ratio = device_rate as f64 / SR as f64;
-            let mut mixer = alkali_engine::BlockMixer::new(device_rate);
-            mixer.loop_region =
-                region.map(|(a, b)| ((a as f64 * ratio) as usize, (b as f64 * ratio) as usize));
-            for (samples, params) in sources {
-                let samples = if (ratio - 1.0).abs() > 0.001 {
-                    alkali_stretch::resample(&samples, 2, ratio)
-                } else {
-                    samples
-                };
-                let mut mt =
-                    alkali_engine::MixTrack::new(std::sync::Arc::from(samples.into_boxed_slice()));
-                // Gain/pan envelopes are baked into stems.
-                mt.gain = 1.0;
-                mt.pan = 0.0;
-                mt.bus_send = 0.0;
-                mt.fx = params;
-                mixer.add_track(mt);
-            }
-            let mut frame = (start_frame as f64 * ratio) as usize;
-            move |out: &mut [f32]| {
-                mixer.process_block(out, frame);
-                frame += out.len() / 2;
-            }
-        });
+        let settings = self.ext.device.to_engine();
+        let start = alkali_engine::StreamingPlayer::start_with_settings(
+            &settings,
+            8192,
+            move |device_rate| {
+                let ratio = device_rate as f64 / SR as f64;
+                let scale = |f: usize| (f as f64 * ratio) as usize;
+                let mut mixer = alkali_engine::BlockMixer::new(device_rate);
+                mixer.loop_region = region.map(|(a, b)| (scale(a), scale(b)));
+                mixer.punch_region = punch.map(|(a, b)| (scale(a), scale(b)));
+                mixer.bpm = bpm;
+                mixer.project_bpm = bpm;
+                mixer.tempo_markers = markers.iter().map(|&(b, m)| (b as f64, m)).collect();
+                mixer.key_env = key_env;
+                mixer.metronome = metronome;
+                mixer.beats_per_bar = beats_per_bar;
+                mixer.bus_return = 0.8;
+                mixer.master_gain = 0.95;
+                let mut bus_index: std::collections::HashMap<usize, usize> =
+                    std::collections::HashMap::new();
+                for (orig, name, params, gain, muted) in buses {
+                    let idx = mixer.add_bus(name, params, gain);
+                    mixer.buses[idx].mute = muted;
+                    bus_index.insert(orig, idx);
+                }
+                let mut track_index: std::collections::HashMap<usize, usize> =
+                    std::collections::HashMap::new();
+                for (i, pt) in play_tracks.iter().enumerate() {
+                    track_index.insert(pt.orig, i);
+                }
+                for pt in play_tracks {
+                    let samples = if (ratio - 1.0).abs() > 0.001 {
+                        alkali_stretch::resample(&pt.samples, 2, ratio)
+                    } else {
+                        pt.samples
+                    };
+                    let mut mt = alkali_engine::MixTrack::new(std::sync::Arc::from(
+                        samples.into_boxed_slice(),
+                    ));
+                    mt.gain = 1.0; // gain/pan envelopes baked into stems
+                    mt.pan = 0.0;
+                    mt.fx = pt.params;
+                    mt.conv_mix = pt.conv_mix;
+                    mt.conv_decay_seconds = 1.2;
+                    match pt.bus_target.and_then(|b| bus_index.get(&b).copied()) {
+                        Some(bi) => mt.bus_sends = vec![(bi, pt.bus_send)],
+                        None => mt.bus_send = pt.bus_send,
+                    }
+                    if let Some(src) = pt.sidechain_from.and_then(|s| track_index.get(&s).copied())
+                    {
+                        mt.sidechain_from = Some(src);
+                        mt.sidechain_amount = 0.9;
+                    }
+                    if let Some(track) = pt.plugin {
+                        match gui_ext::open_track_plugin(&track, device_rate) {
+                            Ok(mut instance) => {
+                                // Parameter automation: points in device
+                                // frames, applied as the counter crosses.
+                                let fps = device_rate as f64 * 60.0 / bpm;
+                                let mut points: Vec<(usize, f64)> = track
+                                    .auto_env
+                                    .iter()
+                                    .map(|(beat, v)| ((*beat as f64 * fps) as usize, *v as f64))
+                                    .collect();
+                                points.sort_by_key(|p| p.0);
+                                let auto_param = track.auto_param;
+                                let mut frame = scale(start_frame);
+                                let mut next = 0usize;
+                                mt.insert = Some(Box::new(move |buf: &mut [f32]| {
+                                    let frames = buf.len() / 2;
+                                    while next < points.len() && points[next].0 < frame + frames {
+                                        let _ = instance.set_param(auto_param, points[next].1);
+                                        next += 1;
+                                    }
+                                    let _ = instance.process_block(buf, &[]);
+                                    frame += frames;
+                                }));
+                            }
+                            Err(e) => {
+                                if let Ok(mut slot) = plugin_error_factory.lock() {
+                                    slot.get_or_insert(format!(
+                                        "plug-in {} failed ({e}), track dry",
+                                        track.plugin_path
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    mixer.add_track(mt);
+                }
+                let mut frame = scale(start_frame);
+                move |out: &mut [f32]| {
+                    mixer.process_block(out, frame);
+                    frame += out.len() / 2;
+                }
+            },
+        );
         match start {
             Ok(p) => {
                 self.player = Some(p);
-                self.status =
-                    format!("Playing, streaming ({mode}; Space/Esc stops, Q toggles loop)");
+                let note = plugin_error
+                    .lock()
+                    .ok()
+                    .and_then(|mut e| e.take())
+                    .map(|e| format!("; {e}"))
+                    .unwrap_or_default();
+                self.status = format!(
+                    "Playing, streaming (stateful graph{note}; Space/Esc stops, Q toggles loop)"
+                );
             }
             Err(e) => self.status = format!("Playback unavailable: {e}"),
         }
     }
 
     /// Drain live MIDI input, route by per-track channel (armed track is
-    /// the omni fallback), and record notes into MIDI tracks while
-    /// playing. Without playback, events only update the status line
-    /// (no live synth audition yet).
+    /// the omni fallback), record notes into MIDI tracks while playing,
+    /// audition through the track instrument/synth when stopped, and
+    /// chase external clock/MTC when sync chase is enabled.
     fn poll_midi_input(&mut self) {
-        let Some(listener) = &self.midi_listener else {
-            return;
+        let (system, events) = match &self.midi_listener {
+            Some(listener) => (listener.poll_system_bytes(), listener.poll_events()),
+            None => return,
         };
-        let events = listener.poll_events();
+        // Raw system bytes (clock/MTC) for sync chase.
+        if !system.is_empty() && self.ext.sync_chase {
+            self.chase_sync_bytes(&system);
+        }
         if events.is_empty() {
             return;
         }
@@ -2220,9 +2469,14 @@ impl AlkaliApp {
                         format!("MIDI in: note {pitch} vel {velocity} -> track {}", ti + 1);
                     if playing && self.tracks.get(ti).is_some_and(|t| t.kind == "midi") {
                         self.live_notes.push((ti, pitch, beat, velocity));
+                    } else if !playing {
+                        self.audition_note(ti, pitch, velocity);
                     }
                 }
                 E::NoteOff { pitch, .. } => {
+                    if !playing {
+                        self.audition_note_off(pitch);
+                    }
                     if let Some(pos) = self
                         .live_notes
                         .iter()
@@ -2244,9 +2498,26 @@ impl AlkaliApp {
                     }
                 }
                 E::ControlChange {
-                    controller, value, ..
+                    channel,
+                    controller,
+                    value,
                 } => {
                     self.status = format!("MIDI in: CC{controller} = {value}");
+                    self.audition_cc(controller, value);
+                    if playing {
+                        if let Some(track) = self.tracks.get_mut(ti) {
+                            track.cc_events.push((beat, controller, value, channel));
+                        }
+                    }
+                }
+                E::PitchBend { channel, value } => {
+                    self.status = format!("MIDI in: pitch bend {value}");
+                    self.audition_bend(value);
+                    if playing {
+                        if let Some(track) = self.tracks.get_mut(ti) {
+                            track.bend_events.push((beat, value, channel));
+                        }
+                    }
                 }
                 other => {
                     self.status = format!("MIDI in: {other:?}");
@@ -2309,13 +2580,14 @@ impl AlkaliApp {
         let frames = mix.len() / 2;
         let mut out = vec![0.0f32; frames * 6];
         let fps = SR as f64 * 60.0 / self.bpm;
-        for (x, y, stem, env) in &stems {
-            // Constant-power gains: front/rear from Y, left/right from X.
-            let front = ((1.0 - y) / 2.0).sqrt();
-            let rear = ((1.0 + y) / 2.0).sqrt();
+        for (x, y, stem, env, y_env, lfe_env, lfe_gain) in &stems {
             let mut lp = 0.0f32;
             for f in 0..frames {
                 let beat = (f as f64 / fps) as f32;
+                let py = env_at(y_env, beat, *y).clamp(-1.0, 1.0);
+                // Constant-power gains: front/rear from Y, left/right from X.
+                let front = ((1.0 - py) / 2.0).sqrt();
+                let rear = ((1.0 + py) / 2.0).sqrt();
                 let px = env_at(env, beat, *x).clamp(-1.0, 1.0);
                 let left = ((1.0 - px) / 2.0).sqrt();
                 let right = ((1.0 + px) / 2.0).sqrt();
@@ -2327,7 +2599,7 @@ impl AlkaliApp {
                 out[f * 6] += l * front * left * std::f32::consts::SQRT_2;
                 out[f * 6 + 1] += r * front * right * std::f32::consts::SQRT_2;
                 out[f * 6 + 2] += mono * centre;
-                out[f * 6 + 3] += lp * 0.8;
+                out[f * 6 + 3] += lp * env_at(lfe_env, beat, *lfe_gain).clamp(0.0, 1.5);
                 out[f * 6 + 4] += l * rear * left * std::f32::consts::SQRT_2;
                 out[f * 6 + 5] += r * rear * right * std::f32::consts::SQRT_2;
             }
@@ -3096,8 +3368,12 @@ impl AlkaliApp {
         self.end_beat = p.end_beat;
         self.key_root = p.key_root;
         self.key_major = p.key_major;
-        self.time_sig_num = p.time_sig_num.max(1);
-        self.time_sig_den = p.time_sig_den.max(1);
+        self.time_sig_num = p.time_sig_num.clamp(1, 99);
+        self.time_sig_den = if [1, 2, 4, 8, 16, 32].contains(&p.time_sig_den) {
+            p.time_sig_den
+        } else {
+            4
+        };
         self.markers = p.markers;
         self.tempo_env = p.tempo_env;
         self.tempo_markers = p.tempo_markers;
@@ -3122,14 +3398,31 @@ impl AlkaliApp {
         self.redo_stack.clear();
     }
 
+    /// Capture plug-in state blobs into tracks before saving/preset.
+    fn capture_plugin_states(&mut self) {
+        for track in &mut self.tracks {
+            if gui_ext::track_has_insert(track)
+                || (track.kind == "midi" && !track.plugin_path.is_empty())
+            {
+                if let Ok(Some(state)) = gui_ext::capture_plugin_state(track) {
+                    track.plugin_state_b64 = state;
+                }
+            }
+        }
+    }
+
     fn save(&mut self) {
+        self.capture_plugin_states();
         let project = self.project_state();
         let path = self.project_path.clone();
         match serde_json::to_string_pretty(&project)
             .map_err(|e| e.to_string())
             .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
         {
-            Ok(()) => self.status = format!("Saved {path}"),
+            Ok(()) => {
+                self.ext.note_recent(&path);
+                self.status = format!("Saved {path}");
+            }
             Err(e) => self.status = format!("Save failed: {e}"),
         }
     }
@@ -3143,6 +3436,7 @@ impl AlkaliApp {
             Ok(p) => {
                 self.apply_project(p);
                 self.selected = None;
+                self.ext.note_recent(&path);
                 self.status = format!("Loaded {path}");
             }
             Err(e) => self.status = format!("Load failed: {e}"),
@@ -3193,7 +3487,8 @@ fn load_source(source: &str) -> Option<Wav> {
         "chords" => Some(chords()),
         "drums" => Some(drums()),
         "bass" => Some(bass()),
-        path => std::fs::read(path).ok().and_then(|b| read_wav(&b).ok()),
+        path => alkali_audiofile::decode_audio_file(std::path::Path::new(path))
+            .or_else(|| std::fs::read(path).ok().and_then(|b| read_wav(&b).ok())),
     }
 }
 
@@ -3550,6 +3845,7 @@ impl eframe::App for AlkaliApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
         self.poll_midi_input();
+        self.ext_windows(ctx);
         if self.player.is_some()
             && ((self.bpm - self.last_bpm).abs() > 0.01
                 || (self.key_shift - self.last_key).abs() > 0.01)
@@ -3581,6 +3877,8 @@ impl eframe::App for AlkaliApp {
                         self.render();
                         ui.close();
                     }
+                    ui.separator();
+                    self.file_menu_ext(ui);
                 });
                 ui.menu_button("Edit", |ui| {
                     if ui.button("Undo (Ctrl+Z)").clicked() {
@@ -3662,6 +3960,7 @@ impl eframe::App for AlkaliApp {
                         }
                         ui.close();
                     }
+                    self.tools_menu_ext(ui);
                     if ui.button("Go To beat...").clicked() {
                         if let Ok(beat) = self.goto_beat.parse::<f32>() {
                             self.loop_region.0 = beat.clamp(0.0, TOTAL_BEATS);
@@ -3756,7 +4055,7 @@ impl eframe::App for AlkaliApp {
                         }
                     });
                 ui.label("Audio");
-                ui.label(format!("Sample rate {SR} Hz, cpal default device"));
+                self.device_settings_ui(ui);
                 ui.label("Project file");
                 ui.add(egui::TextEdit::singleline(&mut self.project_path).desired_width(260.0));
                 ui.label("Editing");
@@ -3858,6 +4157,7 @@ impl eframe::App for AlkaliApp {
                         }
                     }
                 }
+                self.plugin_state_ui(ui);
             });
         }
         if self.show_track_props {
@@ -3883,15 +4183,7 @@ impl eframe::App for AlkaliApp {
         }
         if self.show_surround {
             egui::Window::new("Surround panner").show(ctx, |ui| {
-                if let Some(track) = self.tracks.get_mut(self.current_track) {
-                    ui.label(&track.name);
-                    ui.add(
-                        egui::Slider::new(&mut track.surround_x, -1.0..=1.0).text("Left / right"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut track.surround_y, -1.0..=1.0).text("Front / rear"),
-                    );
-                }
+                self.surround_ui(ui);
             });
         }
         if self.show_synth {
@@ -4204,7 +4496,7 @@ impl eframe::App for AlkaliApp {
                 egui::ComboBox::from_id_salt("meter")
                     .selected_text(format!("{}/{}", self.time_sig_num, self.time_sig_den))
                     .show_ui(ui, |ui| {
-                        for n in 1u32..=16 {
+                        for n in 1u32..=99 {
                             ui.selectable_value(&mut self.time_sig_num, n, format!("{n}/{}", self.time_sig_den));
                         }
                     });
@@ -4339,7 +4631,7 @@ impl eframe::App for AlkaliApp {
                 if ui.button("Stems").clicked() {
                     let (_mix, stems) = self.render_mix_stems();
                     let _ = std::fs::create_dir_all("alkali-stems");
-                    for (i, (_x, _y, stem, _env)) in stems.iter().enumerate() {
+                    for (i, (_x, _y, stem, _env, _, _, _)) in stems.iter().enumerate() {
                         let name = self.tracks.get(i).map(|tr| tr.name.as_str()).unwrap_or("");
                         let wav = Wav { sample_rate: SR, channels: 2, samples: stem.clone(), loop_meta: None };
                         let _ = std::fs::write(format!("alkali-stems/{}", safe_stem_filename(i, name)), write_wav(&wav));
@@ -4383,7 +4675,7 @@ impl eframe::App for AlkaliApp {
                 }
                 if ui.button("Freeze track").clicked() {
                     let (_mix, stems) = self.render_mix_stems();
-                    if let Some((_x, _y, stem, _env)) = stems.get(self.current_track) {
+                    if let Some((_x, _y, stem, _env, _, _, _)) = stems.get(self.current_track) {
                         let wav = Wav { sample_rate: SR, channels: 2, samples: stem.clone(), loop_meta: None };
                         let path = frozen_track_filename(self.current_track);
                         let _ = std::fs::write(&path, write_wav(&wav));
@@ -5121,6 +5413,14 @@ impl eframe::App for AlkaliApp {
                 ui.heading("Explorer");
                 ui.label("Folder");
                 ui.text_edit_singleline(&mut self.explorer_dir);
+                if ui.button("Browse...").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.explorer_dir = dir.to_string_lossy().into_owned();
+                    }
+                }
+                if ui.button("Import audio...").clicked() {
+                    self.import_audio_dialog();
+                }
                 if ui.button("Scan CLAP plug-ins").clicked() {
                     let bundles = alkali_plugins::find_bundles();
                     let mut names = Vec::new();
@@ -5168,12 +5468,12 @@ impl eframe::App for AlkaliApp {
             });
             let mut entries: Vec<String> = std::fs::read_dir(&self.explorer_dir)
                 .map(|rd| rd.flatten().map(|e| e.path().to_string_lossy().into_owned())
-                    .filter(|p| { let l = p.to_lowercase(); l.ends_with(".wav") || l.ends_with(".mid") || l.ends_with(".midi") || l.ends_with(".acd") || is_video_path(p) }).collect())
+                    .filter(|p| is_explorer_media(p)).collect())
                 .unwrap_or_default();
             entries.sort();
             egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
                 if entries.is_empty() {
-                    ui.label("No .wav/.mid/video files here. Point Folder at your loops.");
+                    ui.label("No audio/MIDI/video files here. Point Folder at your loops.");
                 }
                 for path in &entries {
                     let name = std::path::Path::new(path).file_name()
@@ -5217,7 +5517,7 @@ impl eframe::App for AlkaliApp {
                                         events: vec![Event::new(0.0, len)], source: path.clone(), volume: 1.0,
                                         vol_env: vec![], pan_env: vec![], detected_bpm: midi.tempo_bpm,
                                         beat_map: vec![], fx_cutoff: 18_000.0, fx_delay_mix: 0.0,
-                                        fx_reverb_mix: 0.0, bus_send: 0.0, kind: "midi".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false,
+                                        fx_reverb_mix: 0.0, bus_send: 0.0, kind: "midi".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![],
                                     });
                                     self.status = format!("MIDI track added: {} notes", midi.notes.len());
                                 }
@@ -5252,7 +5552,7 @@ impl eframe::App for AlkaliApp {
                                                 root_note: track.root_note,
                                                 plugin_path: String::new(), plugin_id: String::new(),
                                                 surround_x: 0.0, surround_y: -1.0,
-                                                auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false,
+                                                auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![],
                                             });
                                             added += 1;
                                         }
@@ -5277,7 +5577,7 @@ impl eframe::App for AlkaliApp {
                                 std::sync::Arc::from(conformed.samples.into_boxed_slice()),
                             ));
                             self.play_offset_beat = 0.0;
-                            match alkali_engine::StreamingPlayer::start_mixer(mixer, 0) {
+                            match alkali_engine::StreamingPlayer::start_mixer_with_settings(&self.ext.device.to_engine(), mixer, 0) {
                                 Ok(p) => { self.player = Some(p); self.status = "Previewing loop (Space stops)".into(); }
                                 Err(e) => self.status = format!("Preview unavailable: {e}"),
                             }
@@ -5291,7 +5591,7 @@ impl eframe::App for AlkaliApp {
                                 .map(|m| m.meta.beats as f32).unwrap_or(LOOP_BEATS);
                             self.tracks.push(Track {
                                 name, color, muted: false, solo: false,
-                                events: vec![Event::new(0.0, beats)], source: path.clone(), volume: 1.0, vol_env: vec![], pan_env: vec![], detected_bpm: None, beat_map: vec![], fx_cutoff: 18_000.0, fx_delay_mix: 0.0, fx_reverb_mix: 0.0, bus_send: 0.0, kind: "loop".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: beats, midi_channel: -1, armed: false,
+                                events: vec![Event::new(0.0, beats)], source: path.clone(), volume: 1.0, vol_env: vec![], pan_env: vec![], detected_bpm: None, beat_map: vec![], fx_cutoff: 18_000.0, fx_delay_mix: 0.0, fx_reverb_mix: 0.0, bus_send: 0.0, kind: "loop".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: beats, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![],
                             });
                             self.status = "Track added — paint it in".into();
                         }
@@ -5307,7 +5607,7 @@ impl eframe::App for AlkaliApp {
                                         name, color, muted: false, solo: false,
                                         events: vec![Event::new(0.0, LOOP_BEATS)], source: path.clone(), volume: 1.0,
                                         vol_env: vec![], pan_env: vec![],
-                                        detected_bpm: Some(bpm), beat_map: beats, fx_cutoff: 18_000.0, fx_delay_mix: 0.0, fx_reverb_mix: 0.0, bus_send: 0.0, kind: "loop".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false,
+                                        detected_bpm: Some(bpm), beat_map: beats, fx_cutoff: 18_000.0, fx_delay_mix: 0.0, fx_reverb_mix: 0.0, bus_send: 0.0, kind: "loop".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![],
                                     });
                                     self.status = format!(
                                         "BeatMapped: {bpm:.1} BPM (confidence {sure:.2}), {n_beats} beats — will stretch to project tempo");
@@ -5346,7 +5646,7 @@ impl eframe::App for AlkaliApp {
             if let Some(payload) = egui::DragAndDrop::payload::<String>(ctx) {
                 if ctx.input(|i| i.pointer.any_released()) {
                     let path = (*payload).clone();
-                    if path.to_lowercase().ends_with(".wav") {
+                    if is_explorer_media(&path) && !is_video_path(&path) {
                         self.explorer_selected = Some(path.clone());
                         self.status = format!("Dropped {path} — use Add as track in Explorer");
                     }
@@ -5764,7 +6064,7 @@ fn export_midi(tracks: &[Track], bpm: f64) -> Vec<u8> {
                 }
             }
         }
-        if notes.is_empty() {
+        if notes.is_empty() && track.cc_events.is_empty() && track.bend_events.is_empty() {
             continue;
         }
         let mut events: Vec<(u32, [u8; 3])> = Vec::new();
@@ -5773,6 +6073,21 @@ fn export_midi(tracks: &[Track], bpm: f64) -> Vec<u8> {
             let len_ticks = ((length.max(0.05) * ppq as f64) as u32).max(1);
             events.push((start, [0x90, pitch, velocity.clamp(1, 127)]));
             events.push((start + len_ticks, [0x80, pitch, 0]));
+        }
+        for &(beat, controller, value, channel) in &track.cc_events {
+            let tick = (beat.max(0.0) as f64 * ppq as f64) as u32;
+            events.push((
+                tick,
+                [0xB0 | (channel & 0x0F), controller & 0x7F, value & 0x7F],
+            ));
+        }
+        for &(beat, value, channel) in &track.bend_events {
+            let tick = (beat.max(0.0) as f64 * ppq as f64) as u32;
+            let v = value.min(16383);
+            events.push((
+                tick,
+                [0xE0 | (channel & 0x0F), (v & 0x7F) as u8, (v >> 7) as u8],
+            ));
         }
         events.sort_by_key(|e| e.0);
         let mut chunk = Vec::new();
