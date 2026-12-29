@@ -56,7 +56,7 @@ jobs:
           install -m 0755 %{SOURCE0} %{buildroot}/usr/bin/alkali
           install -m 0644 %{SOURCE1} %{buildroot}/usr/share/applications/alkali.desktop
           for s in 16 24 32 48 64 128 256 512; do
-            mkdir -p %{buildroot}/usr/share/icons/hicolor/${s}x${s}/apps
+            mkdir -p %{buildroot}/usr/share/icons/hicolor/\${s}x\${s}/apps
           done
           install -m 0644 %{SOURCE2} %{buildroot}/usr/share/icons/hicolor/16x16/apps/alkali.png
           install -m 0644 %{SOURCE3} %{buildroot}/usr/share/icons/hicolor/24x24/apps/alkali.png
