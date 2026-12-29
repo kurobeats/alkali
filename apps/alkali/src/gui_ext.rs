@@ -1400,47 +1400,19 @@ pub(crate) fn set_track_chopper_slices(track: &mut Track, source: &str, slices: 
 
 /// Beat extent covered by a track's events (and step notes on MIDI
 /// tracks): first start .. last end. `None` for an empty track.
-pub(crate) fn track_extent(track: &Track) -> Option<(f32, f32)> {
-    let mut extent: Option<(f32, f32)> = None;
-    let mut grow = |start: f32, end: f32| {
-        if start.is_finite() && end.is_finite() && end > start {
-            extent = Some(match extent {
-                Some((s, e)) => (s.min(start), e.max(end)),
-                None => (start, end),
-            });
-        }
-    };
-    for ev in &track.events {
-        grow(ev.start, ev.end());
-    }
-    for note in &track.step_notes {
-        grow(note.beat, note.beat + note.length);
-    }
-    extent
-}
-
-/// Beat span an envelope line may be drawn over: the points' own
-/// range clipped to the track extent and to the visible view, so
-/// lines never run across empty timeline beyond the track's events.
-/// `None` when nothing should be drawn.
+/// Beat span an envelope line may be drawn over: the points' own range
+/// clipped to the visible view. Reference captures show lines extending
+/// across empty timeline, so this is not clipped to the track's events.
 pub(crate) fn envelope_draw_span(
     points: &[EnvPoint],
-    extent: Option<(f32, f32)>,
     view_start: f32,
     view_end: f32,
 ) -> Option<(f32, f32)> {
-    let (extent_start, extent_end) = extent?;
     let first = points.first()?.0;
     let last = points.last()?.0;
-    let start = first.max(extent_start).max(view_start);
-    let end = last.min(extent_end).min(view_end);
+    let start = first.max(view_start);
+    let end = last.min(view_end);
     (end > start).then_some((start, end))
-}
-
-/// Whether `beat` lies inside the track extent (envelope points and
-/// line hits outside it are not drawn, so they are not hit either).
-pub(crate) fn beat_in_extent(beat: f32, extent: Option<(f32, f32)>) -> bool {
-    extent.is_some_and(|(s, e)| beat >= s && beat <= e)
 }
 
 /// Parallelogram/trapezoid points for a bottom dock tab: the top
@@ -1752,30 +1724,14 @@ mod tests {
     }
 
     #[test]
-    fn envelope_span_clipped_to_track_extent_and_view() {
-        let mut track = blank_track("T", "loop", [1, 2, 3]);
-        track.events = vec![Event::new(8.0, 16.0), Event::new(28.0, 4.0)];
-        let extent = track_extent(&track);
-        assert_eq!(extent, Some((8.0, 32.0)));
+    fn envelope_span_clipped_to_view_not_track_events() {
         let points = vec![EnvPoint::new(0.0, 1.0), EnvPoint::new(64.0, 1.0)];
-        assert_eq!(
-            envelope_draw_span(&points, extent, 0.0, 64.0),
-            Some((8.0, 32.0))
-        );
-        assert_eq!(
-            envelope_draw_span(&points, extent, 16.0, 24.0),
-            Some((16.0, 24.0))
-        );
-        // Empty track / points wholly outside the extent: no line.
-        assert_eq!(envelope_draw_span(&points, None, 0.0, 64.0), None);
+        assert_eq!(envelope_draw_span(&points, 0.0, 64.0), Some((0.0, 64.0)));
+        assert_eq!(envelope_draw_span(&points, 16.0, 24.0), Some((16.0, 24.0)));
+        assert_eq!(envelope_draw_span(&[], 0.0, 64.0), None);
         let outside = vec![EnvPoint::new(40.0, 1.0), EnvPoint::new(48.0, 1.0)];
-        assert_eq!(envelope_draw_span(&outside, extent, 0.0, 64.0), None);
-        assert!(beat_in_extent(8.0, extent));
-        assert!(!beat_in_extent(40.0, extent));
-        // MIDI step notes give an extent without events.
-        let mut midi = blank_track("M", "midi", [1, 2, 3]);
-        midi.step_notes = vec![StepNote::new(4.0, 60)];
-        assert_eq!(track_extent(&midi), Some((4.0, 4.5)));
+        assert_eq!(envelope_draw_span(&outside, 0.0, 32.0), None);
+        assert_eq!(envelope_draw_span(&outside, 40.0, 48.0), Some((40.0, 48.0)));
     }
 
     #[test]

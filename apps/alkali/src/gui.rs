@@ -11003,6 +11003,11 @@ impl AlkaliApp {
                 },
             ];
             for (ti, track) in self.tracks.iter().enumerate() {
+                // Reference Event List is MIDI-only (conductor rows plus
+                // note/controller/bend events); audio tracks are excluded.
+                if track.kind != "midi" {
+                    continue;
+                }
                 let channel = (track.midi_channel.clamp(0, 15) + 1).to_string();
                 for note in &track.step_notes {
                     rows.push(EventListRow {
@@ -14902,9 +14907,6 @@ impl eframe::App for AlkaliApp {
                         || (self.env_mode == EnvMode::None && !track.vol_env.is_empty());
                     let show_pan = self.env_mode == EnvMode::Pan
                         || (self.env_mode == EnvMode::None && !track.pan_env.is_empty());
-                    // Envelope lines/points clip to the track's
-                    // event extent, never across empty timeline.
-                    let extent = gui_ext::track_extent(track);
                     let draw_env = |points: &[EnvPoint],
                                     vmin: f32,
                                     vmax: f32,
@@ -14918,7 +14920,7 @@ impl eframe::App for AlkaliApp {
                             |v: f32| y + row_h - 4.0 - (v - vmin) / (vmax - vmin) * (row_h - 8.0);
                         let view_end = view_start + grid_w / px_per_beat;
                         if let Some((start_b, end_b)) =
-                            gui_ext::envelope_draw_span(points, extent, view_start, view_end)
+                            gui_ext::envelope_draw_span(points, view_start, view_end)
                         {
                             let steps = (((end_b - start_b) * px_per_beat) as i32).clamp(1, 1024);
                             let mut prev = egui::pos2(
@@ -14940,9 +14942,6 @@ impl eframe::App for AlkaliApp {
                         }
                         for point in points {
                             let (b, value) = (point.0, point.1);
-                            if !gui_ext::beat_in_extent(b, extent) {
-                                continue;
-                            }
                             let cx = grid_x + (b - view_start) * px_per_beat;
                             if cx < grid_x || cx > rect.right() {
                                 continue;
@@ -15343,21 +15342,19 @@ impl eframe::App for AlkaliApp {
                         let env_hit = |app: &Self| -> Option<(u8, usize, f32)> {
                             // (mode code, point idx or MAX, distance px)
                             let track = app.tracks.get(ti)?;
-                            let extent = gui_ext::track_extent(track);
                             let mut best: Option<(u8, usize, f32)> = None;
                             let mut consider = |code: u8,
                                                 points: &[EnvPoint],
                                                 vmin: f32,
                                                 vmax: f32,
                                                 vdef: f32| {
+                                if points.is_empty() {
+                                    return;
+                                }
                                 let y_of = |v: f32| {
                                     y + row_h - 4.0 - (v - vmin) / (vmax - vmin) * (row_h - 8.0)
                                 };
                                 for (idx, pt) in points.iter().enumerate() {
-                                    // Only drawn geometry is hit.
-                                    if !gui_ext::beat_in_extent(pt.0, extent) {
-                                        continue;
-                                    }
                                     let px = grid_x + (pt.0 - view_start) * px_per_beat;
                                     let py = y_of(pt.1);
                                     let d = ((pos.x - px).powi(2) + (pos.y - py).powi(2)).sqrt();
@@ -15365,7 +15362,7 @@ impl eframe::App for AlkaliApp {
                                         best = Some((code, idx, d));
                                     }
                                 }
-                                if gui_ext::beat_in_extent(raw_beat, extent) {
+                                if raw_beat >= points[0].0 && raw_beat <= points[points.len() - 1].0 {
                                     let line_y =
                                         y_of(env_at(points, raw_beat.clamp(0.0, limit), vdef));
                                     let d = (pos.y - line_y).abs();
@@ -15411,14 +15408,6 @@ impl eframe::App for AlkaliApp {
                             if response.dragged() {
                                 if let Some((dti, code, idx)) = self.env_drag {
                                     if dti == ti {
-                                        // Keep the point on the events
-                                        // (drawn/hit extent).
-                                        let beat_at = match gui_ext::track_extent(
-                                            &self.tracks[ti],
-                                        ) {
-                                            Some((a, b)) => beat_at.clamp(a, b),
-                                            None => beat_at,
-                                        };
                                         let value = match code {
                                             0 => frac * 1.5,
                                             2 => frac,
@@ -15485,14 +15474,6 @@ impl eframe::App for AlkaliApp {
                                         2 => frac,
                                         _ => frac * 2.0 - 1.0,
                                     };
-                                    if !gui_ext::beat_in_extent(
-                                        beat_at,
-                                        gui_ext::track_extent(&self.tracks[ti]),
-                                    ) {
-                                        self.status =
-                                            "Envelope points live on the track's events"
-                                                .into();
-                                    } else {
                                     self.push_undo();
                                     let curve =
                                         self.dialog_state.prefs.default_fade_curve.clone();
@@ -15511,7 +15492,6 @@ impl eframe::App for AlkaliApp {
                                     self.status = format!(
                                         "Envelope point added at beat {beat_at:.2}, value {value:.2}"
                                     );
-                                    }
                                 }
                             }
                         } else {

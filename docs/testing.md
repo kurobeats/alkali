@@ -6,8 +6,8 @@ hardware or third-party tools.
 
 ## Test layout and current counts
 
-The workspace has **494 `#[test]` functions** in the current tree (counted
-2026-12-29; 493 run by default and 1 slow Hybrid golden test is `#[ignore]`d)
+The workspace has **548 `#[test]` functions** in the current tree (counted
+2026-12-29; 529 run by default and 19 slow tests are `#[ignore]`d)
 split between unit tests beside the source and integration tests under each
 crate's `tests/` directory. Recount with
 `grep -rn '#\[test\]' crates apps --include='*.rs' | wc -l` or
@@ -19,13 +19,13 @@ crate's `tests/` directory. Recount with
 | `alkali-audiofile` | `lib.rs` (4), `decode.rs` (7) | `analysis.rs` (10), `dsp.rs` (3), `encoders.rs` (9), `fuzz.rs` (3), `wav.rs` (16), `wav24.rs` (5) | 57 |
 | `alkali-stretch` | 7 | `crates/stretch/tests/stretch_integration.rs` (26) | 33 |
 | `alkali-engine` | 19 | `engine_integration.rs` (26), `new_features.rs` (13), `streaming.rs` (11) | 69 |
-| `alkali-midi` | 5 | `audio.rs` (5), `fuzz.rs` (3), `input.rs` (4), `musicxml.rs` (8), `ports.rs` (1), `render.rs` (9), `smf.rs` (18), `soundfont.rs` (2) | 55 |
-| `alkali-plugins` | `lib.rs` (1), `editor.rs` (6) | `discovery.rs` (5), `errors.rs` (6), `instrument.rs` (4), `instance.rs` (12) | 34 |
+| `alkali-midi` | 5 | `audio.rs` (5), `fuzz.rs` (3), `input.rs` (4), `musicxml.rs` (8), `ports.rs` (1), `render.rs` (10), `smf.rs` (18), `soundfont.rs` (2) | 56 |
+| `alkali-plugins` | `lib.rs` (1), `editor.rs` (6) | `discovery.rs` (5), `errors.rs` (6), `instrument.rs` (5), `instance.rs` (12) | 35 |
 | `alkali-project` | 1 | `fuzz.rs` (3), `legacy_contracts.rs` (35) | 39 |
 | `alkali-ui` | 0 | none | 0 |
-| `alkali` (app) | `main.rs` (7), `gui.rs` (60), `gui_dialogs.rs` (11), `gui_explorer_full.rs` (5), `gui_ext.rs` (5), `gui_full_c.rs` (21), `gui_parity.rs` (16), `gui_piano_step.rs` (11), `gui_prefs_wire.rs` (7), `gui_theme.rs` (2) | `cli.rs` (22), `mcp.rs` (14), `golden.rs` (2) | 183 |
+| `alkali` (app) | `main.rs` (7), `gui.rs` (64), `gui_dialogs.rs` (12), `gui_explorer_full.rs` (5), `gui_ext.rs` (10), `gui_full_c.rs` (21), `gui_parity.rs` (16), `gui_piano_step.rs` (12), `gui_prefs_wire.rs` (7), `gui_theme.rs` (2), `click_audit_tests.rs` (41) | `cli.rs` (22), `mcp.rs` (14), `golden.rs` (2) | 235 |
 | `xtask` | 0 | none | 0 |
-| **Total** | **200** | **294** | **494** |
+| **Total** | **252** | **296** | **548** |
 
 What the suites cover:
 
