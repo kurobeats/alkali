@@ -1489,6 +1489,9 @@ pub struct AlkaliApp {
     time_selection: Option<(f32, f32)>,
     dock_state: egui_dock::DockState<String>,
     show_dock: bool,
+    /// Whether the optional dock tabs (Track Props / Surround / Soft Synth)
+    /// have been opened; keeps the default dock strip to Chopper/Explorer.
+    dock_open: [bool; 3],
     key_bindings: KeyBindings,
     rebind_action: Option<String>,
     cursor_beat: f32,
@@ -1923,6 +1926,7 @@ impl Default for AlkaliApp {
                 "Notes".into(),
             ]),
             show_dock: false,
+            dock_open: [false; 3],
             key_bindings: KeyBindings::default(),
             rebind_action: None,
             cursor_beat: 0.0,
@@ -3513,9 +3517,24 @@ impl AlkaliApp {
             "window.mixer" => self.show_mixer = !self.show_mixer,
             "window.video" => self.show_video = !self.show_video,
             "window.plugin" => self.show_plugin = !self.show_plugin,
-            "window.track_props" => self.show_track_props = !self.show_track_props,
-            "window.surround" => self.show_surround = !self.show_surround,
-            "window.synth" => self.show_synth = !self.show_synth,
+            "window.track_props" => {
+                self.show_track_props = !self.show_track_props;
+                if self.show_track_props {
+                    self.dock_open[0] = true;
+                }
+            }
+            "window.surround" => {
+                self.show_surround = !self.show_surround;
+                if self.show_surround {
+                    self.dock_open[1] = true;
+                }
+            }
+            "window.synth" => {
+                self.show_synth = !self.show_synth;
+                if self.show_synth {
+                    self.dock_open[2] = true;
+                }
+            }
             "transport.play_stop" => self.toggle_play(),
             "transport.stop" => {
                 if self.player.is_some() {
@@ -4396,6 +4415,10 @@ impl AlkaliApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| media.clone());
+            let name = std::path::Path::new(&base)
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| base.clone());
             let resolved = dir.join(&base);
             let source = if resolved.exists() {
                 resolved.to_string_lossy().into_owned()
@@ -4403,7 +4426,8 @@ impl AlkaliApp {
                 media.clone()
             };
             let kind = if track.one_shot { "oneshot" } else { "loop" };
-            let mut t = blank_track(&base, kind, [200, 160, 90]);
+            let color = TRACK_COLORS[self.tracks.len() % TRACK_COLORS.len()];
+            let mut t = blank_track(&name, kind, color);
             t.source = source;
             t.events = track
                 .events
@@ -4503,26 +4527,111 @@ fn write_loop_metadata(
     std::fs::write(source, write_wav(&wav)).map_err(|e| e.to_string())
 }
 
-/// Free space on the filesystem holding `folder`, via `df -kP`.
-fn free_space_string(folder: &str) -> String {
+/// Free memory in MiB (Linux `/proc/meminfo`, Windows `GlobalMemoryStatusEx`).
+fn free_memory_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        return std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("MemAvailable:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .map(|kb| kb / 1024);
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        return (ok != 0).then_some(status.avail_phys / (1024 * 1024));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Free space on the filesystem holding `folder`, in MiB.
+fn free_disk_mb(folder: &str) -> Option<u64> {
     let folder = if folder.trim().is_empty() {
         "."
     } else {
         folder
     };
-    let output = std::process::Command::new("df")
-        .args(["-kP", folder])
-        .output();
-    if let Ok(output) = output {
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new("df")
+            .args(["-kP", folder])
+            .output()
+            .ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
-        if let Some(line) = text.lines().nth(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if let Some(avail_kb) = fields.get(3).and_then(|v| v.parse::<u64>().ok()) {
-                return format!("{:.1} GB free", avail_kb as f64 / 1_048_576.0);
-            }
-        }
+        let line = text.lines().nth(1)?;
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        return fields
+            .get(3)
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|kb| kb / 1024);
     }
-    String::new()
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            #[allow(non_snake_case)]
+            fn GetDiskFreeSpaceExW(
+                directory: *const u16,
+                free_bytes_available: *mut u64,
+                total_bytes: *mut u64,
+                total_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let path: Vec<u16> = std::ffi::OsStr::new(folder)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut available = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(path.as_ptr(), &mut available, &mut total, &mut total_free)
+        };
+        return (ok != 0).then_some(available / (1024 * 1024));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Free space on the filesystem holding `folder`, formatted for dialogs.
+fn free_space_string(folder: &str) -> String {
+    free_disk_mb(folder)
+        .map(|mb| format!("{:.1} GB free", mb as f64 / 1024.0))
+        .unwrap_or_default()
 }
 
 fn load_source(source: &str) -> Option<Wav> {
@@ -5516,9 +5625,27 @@ impl AlkaliApp {
                 ui.toggle_value(&mut self.show_mixer, "Mixer    Alt+3");
                 ui.toggle_value(&mut self.show_video, "Video    Alt+4");
                 ui.toggle_value(&mut self.show_plugin, "Audio Plug-In    Alt+5");
-                ui.toggle_value(&mut self.show_track_props, "Track Properties    Alt+6");
-                ui.toggle_value(&mut self.show_surround, "Surround Panner    Alt+7");
-                ui.toggle_value(&mut self.show_synth, "Soft Synth Properties    Alt+8");
+                if ui
+                    .toggle_value(&mut self.show_track_props, "Track Properties    Alt+6")
+                    .changed()
+                    && self.show_track_props
+                {
+                    self.dock_open[0] = true;
+                }
+                if ui
+                    .toggle_value(&mut self.show_surround, "Surround Panner    Alt+7")
+                    .changed()
+                    && self.show_surround
+                {
+                    self.dock_open[1] = true;
+                }
+                if ui
+                    .toggle_value(&mut self.show_synth, "Soft Synth Properties    Alt+8")
+                    .changed()
+                    && self.show_synth
+                {
+                    self.dock_open[2] = true;
+                }
                 let has_video = self.tracks.iter().any(|t| t.kind == "video");
                 if menu_item(ui, "Show Video Track", "", has_video) {
                     self.show_video_track = !self.show_video_track;
@@ -5632,6 +5759,7 @@ impl AlkaliApp {
                 }
                 if menu_item(ui, "Soft Synth...", "", true) {
                     self.show_synth = true;
+                    self.dock_open[2] = true;
                 }
                 if menu_item(ui, "Time...", "", true) {
                     self.show_insert_time = true;
@@ -6337,33 +6465,10 @@ impl AlkaliApp {
             if avail > 180.0 {
                 ui.add_space(avail - 170.0);
             }
-            // Free memory from /proc/meminfo; disk free cached once via df.
-            let mem_mb = std::fs::read_to_string("/proc/meminfo")
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find(|l| l.starts_with("MemAvailable:"))
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .and_then(|v| v.parse::<u64>().ok())
-                })
-                .map(|kb| kb / 1024)
-                .unwrap_or(0);
-            static DISK_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let disk_mb = *DISK_MB.get_or_init(|| {
-                std::process::Command::new("df")
-                    .args(["-k", "."])
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .nth(1)
-                            .and_then(|l| l.split_whitespace().nth(3).map(str::to_string))
-                            .and_then(|v| v.parse::<u64>().ok())
-                    })
-                    .map(|kb| kb / 1024)
-                    .unwrap_or(0)
-            });
+            // Free memory / disk cached once for the status readout.
+            let mem_mb = free_memory_mb();
+            static DISK_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let disk_mb = *DISK_MB.get_or_init(|| free_disk_mb("."));
             let fmt_mb = |mb: u64| {
                 let s = mb.to_string();
                 let mut out = String::new();
@@ -6379,11 +6484,14 @@ impl AlkaliApp {
                 .fill(egui::Color32::from_rgb(255, 0, 0))
                 .inner_margin(egui::Margin::symmetric(10, 1))
                 .show(ui, |ui| {
-                    ui.colored_label(
-                        egui::Color32::WHITE,
-                        format!("{}/-{} MB", fmt_mb(mem_mb), fmt_mb(disk_mb)),
-                    )
-                    .on_hover_text("Free memory / free disk space");
+                    let text = match (mem_mb, disk_mb) {
+                        (Some(mem), Some(disk)) => {
+                            format!("{}/-{} MB", fmt_mb(mem), fmt_mb(disk))
+                        }
+                        _ => "mem/disk n/a".to_string(),
+                    };
+                    ui.colored_label(egui::Color32::WHITE, text)
+                        .on_hover_text("Free memory / free disk space");
                 });
         });
     }
@@ -8748,7 +8856,10 @@ impl AlkaliApp {
                         );
                     }
                     12 => self.open_beat_map_wizard_track(ti),
-                    _ => self.show_track_props = true,
+                    _ => {
+                        self.show_track_props = true;
+                        self.dock_open[0] = true;
+                    }
                 }
             }
             CtxKind::Event => {
@@ -9409,13 +9520,20 @@ impl AlkaliApp {
                             },
                         );
                         ui.horizontal(|ui| {
-                            for (tab, label) in [
+                            let mut tabs = vec![
                                 (DockTab::Chopper, "Chopper"),
                                 (DockTab::Explorer, "Explorer"),
-                                (DockTab::TrackProps, "Track Props"),
-                                (DockTab::Surround, "Surround"),
-                                (DockTab::Synth, "Soft Synth"),
-                            ] {
+                            ];
+                            if self.dock_open[0] || self.dock_tab == DockTab::TrackProps {
+                                tabs.push((DockTab::TrackProps, "Track Properties"));
+                            }
+                            if self.dock_open[1] || self.dock_tab == DockTab::Surround {
+                                tabs.push((DockTab::Surround, "Surround Panner"));
+                            }
+                            if self.dock_open[2] || self.dock_tab == DockTab::Synth {
+                                tabs.push((DockTab::Synth, "Soft Synth Properties"));
+                            }
+                            for (tab, label) in tabs {
                                 let sel = self.dock_tab == tab;
                                 let btn = egui::Button::selectable(
                                     sel,
@@ -9454,6 +9572,9 @@ impl AlkaliApp {
                         let body_h = (avail.y - 26.0).max(120.0);
                         egui::ScrollArea::horizontal()
                             .id_salt("mixer-strips")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -11847,6 +11968,7 @@ impl eframe::App for AlkaliApp {
                     {
                         self.current_track = ti;
                         self.show_track_props = true;
+                        self.dock_open[0] = true;
                     } else if chip_resp.clicked() {
                         self.current_track = ti;
                     }
@@ -12912,9 +13034,18 @@ pub fn run() -> eframe::Result<()> {
                 }
                 Some("record") => app.show_record_dialog = true,
                 Some("plugin") => app.show_plugin_chooser = true,
-                Some("synth") => app.show_synth = true,
-                Some("surround") => app.show_surround = true,
-                Some("trackprops") => app.show_track_props = true,
+                Some("synth") => {
+                    app.show_synth = true;
+                    app.dock_open[2] = true;
+                }
+                Some("surround") => {
+                    app.show_surround = true;
+                    app.dock_open[1] = true;
+                }
+                Some("trackprops") => {
+                    app.show_track_props = true;
+                    app.dock_open[0] = true;
+                }
                 Some("step") => app.show_step_record = true,
                 _ => {}
             }
