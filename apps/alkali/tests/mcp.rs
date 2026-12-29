@@ -204,7 +204,10 @@ fn initialize_reports_protocol_capabilities_and_server_info() {
     assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
     assert!(resp["result"]["capabilities"]["tools"].is_object());
     assert_eq!(resp["result"]["serverInfo"]["name"], "alkali");
-    assert_eq!(resp["result"]["serverInfo"]["version"], "0.1.0");
+    assert_eq!(
+        resp["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert!(resp["result"]["instructions"]
         .as_str()
         .is_some_and(|s| s.contains("Alkali")));
