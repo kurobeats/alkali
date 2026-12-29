@@ -3593,6 +3593,10 @@ const CLICKABLE_PATTERNS: &[(&str, &str, u8)] = &[
 fn extract_inventory() -> BTreeMap<(String, String, String), usize> {
     let mut inventory: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for (file, source) in GUI_SOURCES {
+        // Normalize CRLF checkouts (Windows) so multiline literal
+        // decoding matches the audited table on every platform.
+        let normalized = source.replace("\r\n", "\n");
+        let source = normalized.as_str();
         let src = match source.find("\nmod tests {") {
             Some(end) => &source[..end],
             None => source,
