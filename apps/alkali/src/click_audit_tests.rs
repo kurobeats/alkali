@@ -4334,3 +4334,28 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui_prefs_wire.rs", "text_edit", "prompt.name", 1),
     ("gui_prefs_wire.rs", "window", "<dynamic>", 1),
 ];
+
+#[test]
+fn click_audit_dock_panel_does_not_grow_across_frames() {
+    // Regression: dock content must fit the resizable panel exactly.
+    // Before the fix, the 20px tab row + item spacing exceeded the
+    // available height, so PanelState stored a taller rect each frame;
+    // continuous repaint during playback collapsed timeline/transport.
+    let mut app = seeded();
+    app.show_explorer = true;
+    app.show_mixer = true;
+    app.show_status_bar = true;
+    app.show_toolbar = true;
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    let initial = app.timeline_rect.expect("timeline rendered").height();
+    assert!(initial > 40.0, "timeline height {initial}");
+    for _ in 0..40 {
+        rig.run(&mut app, Vec::new());
+    }
+    let after = app.timeline_rect.expect("timeline rendered").height();
+    assert!(
+        (after - initial).abs() <= 0.5,
+        "timeline height drifted {initial} -> {after}"
+    );
+}

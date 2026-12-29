@@ -11451,6 +11451,10 @@ impl AlkaliApp {
 
     fn dock_ui(&mut self, ui: &mut egui::Ui) {
         ui.set_min_height(404.0);
+        // Keep dock content exactly within the panel height: egui stores
+        // the content rect as the resizable panel height, so any vertical
+        // overflow feeds back and grows the dock every frame.
+        ui.spacing_mut().item_spacing.y = 0.0;
         let avail = ui.available_size();
         let bus_idx: Vec<usize> = self
             .tracks
@@ -11553,7 +11557,7 @@ impl AlkaliApp {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         let strip_count = 2 + bus_idx.len();
-                        ui.horizontal(|ui| {
+                        let header = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             if tool_btn(ui, ph::X, "Hide Mixer (Alt+3)", false, true, 14.0) {
                                 self.show_mixer = false;
@@ -11576,7 +11580,9 @@ impl AlkaliApp {
                                 self.show_analysis = !self.show_analysis;
                             }
                         });
-                        let body_h = (avail.y - 26.0).max(120.0);
+                        let scroll_alloc = ui.spacing().scroll.allocated_width();
+                        let body_h =
+                            (avail.y - header.response.rect.height() - scroll_alloc).max(120.0);
                         egui::ScrollArea::horizontal()
                             .id_salt("mixer-strips")
                             .scroll_bar_visibility(
