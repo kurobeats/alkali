@@ -1886,14 +1886,15 @@ fn click_audit_toolbar_groups_and_disabled_states() {
 #[test]
 fn click_audit_transport_strip_exact() {
     // Transport glyphs live in the transport strip above the dock;
-    // take the lowest occurrence on screen (toolbar glyphs are top).
+    // take the lowest occurrence in that band (toolbar glyphs are
+    // top, mixer record-arm glyphs are in the dock below).
     let click_glyph = |app: &mut AlkaliApp, glyph: &str| -> bool {
         let mut rig = Rig::new();
         rig.settle(app);
         let pos = rig
             .texts
             .iter()
-            .filter(|(t, pos, _)| t.trim() == glyph && pos.y > 400.0)
+            .filter(|(t, pos, _)| t.trim() == glyph && pos.y > 400.0 && pos.y < 620.0)
             .map(|(_, pos, size)| *pos + *size / 2.0)
             .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
         match pos {
@@ -4066,10 +4067,8 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui.rs", "interact", "header-ctx", 1),
     ("gui.rs", "interact", "hfader", 1),
     ("gui.rs", "interact", "mixer-fader", 1),
-    ("gui.rs", "interact", "mixer-mute", 1),
     ("gui.rs", "interact", "mixer-name", 1),
     ("gui.rs", "interact", "mixer-pan", 1),
-    ("gui.rs", "interact", "mixer-solo", 1),
     ("gui.rs", "interact", "ruler", 1),
     ("gui.rs", "interact", "tname", 1),
     ("gui.rs", "interact", "transport-bpm", 1),
@@ -4568,7 +4567,14 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     // push-buttons are custom-painted (no egui Button), and
     // tool_square call sites are inventoried explicitly.
     ("gui.rs", "indent_btn", "Bus assignment — click to choose send target", 1),
-    ("gui.rs", "indent_btn", "Mute (Z)", 2),
+    ("gui.rs", "indent_btn", "Mute (Z)", 3),
+    // Kdenlive-style mixer restyle: arm/effects buttons, solo
+    // tooltip, clip-dot and meter-hover interacts.
+    ("gui.rs", "indent_btn", "Effects (tracks/buses only)", 1),
+    ("gui.rs", "indent_btn", "Record arm (tracks only)", 1),
+    ("gui.rs", "indent_btn", "Solo (X) — Shift+click for additive", 1),
+    ("gui.rs", "interact", "mixer-clip", 1),
+    ("gui.rs", "interact", "mixer-hover", 1),
     ("gui.rs", "indent_btn", "Solo (X)", 2),
     ("gui.rs", "indent_btn", "Track FX…", 1),
     ("gui.rs", "indent_btn", "minmax", 1),

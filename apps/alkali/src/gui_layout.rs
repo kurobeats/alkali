@@ -20,9 +20,15 @@ pub const ROW_MAX_H: f32 = 160.0;
 pub const ROW_DEFAULT_H: f32 = 46.0;
 /// Width of every draggable splitter grab strip.
 pub const SPLITTER_W: f32 = 6.0;
-/// Minimum mixer strip pitch; strips flex wider than this to fill
-/// the mixer and scroll horizontally once they would go narrower.
-pub const MIXER_STRIP_MIN_W: f32 = 86.0;
+/// Minimum mixer strip pitch (Kdenlive-style dense strips);
+/// strips flex wider than this to fill the mixer and scroll
+/// horizontally once they would go narrower. 72px still fits
+/// the button row, balance slider, fader and both meters with
+/// padding, so neither meter ever clips.
+pub const MIXER_STRIP_MIN_W: f32 = 72.0;
+/// Strips never stretch past this (Kdenlive channels stay dense;
+/// extra mixer width is empty space / more visible strips).
+pub const MIXER_STRIP_MAX_W: f32 = 96.0;
 pub const PIANO_DEFAULT_H: f32 = 320.0;
 pub const PIANO_MIN_H: f32 = 180.0;
 pub const PIANO_MAX_H: f32 = 520.0;
@@ -102,7 +108,7 @@ pub fn mixer_strip_width(mixer_w: f32, strip_count: usize) -> f32 {
     if strip_count == 0 {
         return MIXER_STRIP_MIN_W;
     }
-    (mixer_w / strip_count as f32).max(MIXER_STRIP_MIN_W)
+    (mixer_w / strip_count as f32).clamp(MIXER_STRIP_MIN_W, MIXER_STRIP_MAX_W)
 }
 
 /// Explorer panes: `(tree_w, file_w)` inside `avail_w`, with the
@@ -289,10 +295,11 @@ mod tests {
     #[test]
     fn mixer_strips_flex_then_scroll() {
         // Few strips in a wide mixer: fill the width.
-        assert_eq!(mixer_strip_width(430.0, 5), 86.0);
-        assert!(mixer_strip_width(600.0, 5) > 86.0);
-        assert_eq!(mixer_strip_width(600.0, 5) * 5.0, 600.0);
-        // Many strips: floor at the reference pitch (scrolls).
+        assert_eq!(mixer_strip_width(360.0, 5), 72.0);
+        assert_eq!(mixer_strip_width(450.0, 5), 90.0);
+        // Very wide mixer: strips cap instead of stretching.
+        assert_eq!(mixer_strip_width(900.0, 5), MIXER_STRIP_MAX_W);
+        // Many strips: floor at the dense pitch (scrolls).
         assert_eq!(mixer_strip_width(212.0, 10), MIXER_STRIP_MIN_W);
         assert_eq!(mixer_strip_width(212.0, 0), MIXER_STRIP_MIN_W);
     }

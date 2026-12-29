@@ -6,8 +6,8 @@ hardware or third-party tools.
 
 ## Test layout and current counts
 
-The workspace has **570 `#[test]` functions** in the current tree (counted
-2026-12-29; 551 run by default and 19 slow tests are `#[ignore]`d)
+The workspace has **571 `#[test]` functions** in the current tree (counted
+2026-12-29; 552 run by default and 19 slow tests are `#[ignore]`d)
 split between unit tests beside the source and integration tests under each
 crate's `tests/` directory. Recount with
 `grep -rn '#\[test\]' crates apps --include='*.rs' | wc -l` or
@@ -23,9 +23,9 @@ crate's `tests/` directory. Recount with
 | `alkali-plugins` | `lib.rs` (1), `editor.rs` (6) | `discovery.rs` (5), `errors.rs` (6), `instrument.rs` (5), `instance.rs` (12) | 35 |
 | `alkali-project` | 1 | `fuzz.rs` (3), `legacy_contracts.rs` (37) | 41 |
 | `alkali-ui` | 0 | none | 0 |
-| `alkali` (app) | `main.rs` (7), `gui.rs` (65), `gui_dialogs.rs` (12), `gui_explorer_full.rs` (5), `gui_ext.rs` (11), `gui_full_c.rs` (21), `gui_layout.rs` (8), `gui_parity.rs` (16), `gui_piano_step.rs` (12), `gui_prefs_wire.rs` (7), `gui_theme.rs` (4), `gui_brand.rs` (1), `click_audit_tests.rs` (47) | `cli.rs` (23), `mcp.rs` (14), `golden.rs` (2) | 255 |
+| `alkali` (app) | `main.rs` (7), `gui.rs` (66), `gui_dialogs.rs` (12), `gui_explorer_full.rs` (5), `gui_ext.rs` (11), `gui_full_c.rs` (21), `gui_layout.rs` (8), `gui_parity.rs` (16), `gui_piano_step.rs` (12), `gui_prefs_wire.rs` (7), `gui_theme.rs` (4), `gui_brand.rs` (1), `click_audit_tests.rs` (47) | `cli.rs` (23), `mcp.rs` (14), `golden.rs` (2) | 256 |
 | `xtask` | 0 | none | 0 |
-| **Total** | **271** | **299** | **570** |
+| **Total** | **272** | **299** | **571** |
 
 What the suites cover:
 
