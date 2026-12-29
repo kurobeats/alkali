@@ -4331,7 +4331,10 @@ impl AlkaliApp {
         else {
             return;
         };
-        let path = path.to_string_lossy().into_owned();
+        self.open_project_path(path.to_string_lossy().into_owned());
+    }
+
+    fn open_project_path(&mut self, path: String) {
         if path.to_lowercase().ends_with(".acd") {
             self.load_legacy_project(&path, true);
         } else {
@@ -4362,7 +4365,10 @@ impl AlkaliApp {
             } else {
                 4
             };
-            self.project_path = path.to_string();
+            self.project_path = std::path::Path::new(path)
+                .with_extension("json")
+                .to_string_lossy()
+                .into_owned();
             self.ext.note_recent(path);
         }
         let dir = std::path::Path::new(path)
@@ -5375,8 +5381,7 @@ impl AlkaliApp {
                     ui.separator();
                     for (i, path) in recent.iter().take(5).enumerate() {
                         if menu_item(ui, &format!("{} {}", i + 1, path), "", true) {
-                            self.project_path = path.clone();
-                            self.load();
+                            self.open_project_path(path.clone());
                         }
                     }
                 }
@@ -14263,7 +14268,8 @@ mod tests {
         app.load_legacy_project(path, true);
         assert!(!app.tracks.is_empty());
         assert!(app.bpm > 100.0);
-        assert_eq!(app.project_path, path);
+        assert!(app.project_path.ends_with(".json"));
+        assert_ne!(app.project_path, path);
         assert!(app.status.starts_with("Imported "));
     }
 }
