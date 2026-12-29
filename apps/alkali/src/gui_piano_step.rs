@@ -226,11 +226,11 @@ pub struct PianoLayout {
 }
 
 /// Width of the piano-keys column.
-pub const PIANO_KEYS_WIDTH: f32 = 64.0;
+pub const PIANO_KEYS_WIDTH: f32 = 110.0;
 /// Height of the ruler strip above the grid.
 pub const PIANO_RULER_HEIGHT: f32 = 16.0;
 /// Height of the velocity lane.
-pub const PIANO_VELOCITY_HEIGHT: f32 = 56.0;
+pub const PIANO_VELOCITY_HEIGHT: f32 = 70.0;
 
 /// Split `rect` into keys / ruler / grid / velocity regions for a
 /// state with `row_count` visible pitch rows.

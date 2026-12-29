@@ -1744,7 +1744,7 @@ impl Default for AlkaliApp {
                     synth_program: 0,
                     surround_center: 0.7,
                     surround_smoothness: 1.0,
-                    color: [90, 140, 220],
+                    color: [89, 115, 168],
                     muted: false,
                     solo: false,
                     events: vec![Event::new(0.0, 32.0)],
@@ -1811,7 +1811,7 @@ impl Default for AlkaliApp {
                     synth_program: 0,
                     surround_center: 0.7,
                     surround_smoothness: 1.0,
-                    color: [220, 120, 80],
+                    color: [124, 52, 65],
                     muted: false,
                     solo: false,
                     events: vec![Event::new(8.0, 24.0)],
@@ -1878,7 +1878,7 @@ impl Default for AlkaliApp {
                     synth_program: 0,
                     surround_center: 0.7,
                     surround_smoothness: 1.0,
-                    color: [110, 200, 130],
+                    color: [51, 137, 124],
                     muted: false,
                     solo: false,
                     events: vec![Event::new(16.0, 16.0)],
@@ -1891,7 +1891,10 @@ impl Default for AlkaliApp {
             loop_enabled: true,
             loop_region: (0.0, 32.0),
             current_track: 0,
-            explorer_dir: ".".into(),
+            explorer_dir: gui_parity::explorer_roots()
+                .first()
+                .map(|(_, p)| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".into()),
             explorer_selected: None,
             peaks: std::collections::HashMap::new(),
             env_mode: EnvMode::None,
@@ -4666,19 +4669,51 @@ fn beat_map(wav: &Wav) -> Option<(f64, f32, Vec<f32>)> {
 }
 
 fn describe(wav: &Wav) -> String {
+    // Reference info line, e.g. "Audio: Loop, 4 beats at 127.9 BPM,
+    // Root note: None, 44,100 Hz, 16 Bit, Stereo, Uncompressed".
+    let rate = {
+        let s = wav.sample_rate.to_string();
+        let mut out = String::new();
+        for (i, c) in s.chars().enumerate() {
+            if i > 0 && (s.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let channels = match wav.channels {
+        1 => "Mono",
+        2 => "Stereo",
+        _ => "Multichannel",
+    };
     match &wav.loop_meta {
-        Some(a) => format!(
-            "Audio, {:?}, {:.0} beats at {:.1} BPM, root note {}",
-            a.meta.track_type,
-            a.meta.beats,
-            a.meta.tempo,
-            a.meta
+        Some(a) => {
+            let kind = match a.meta.track_type {
+                alkali_core::TrackType::Loop => "Loop",
+                alkali_core::TrackType::OneShot => "One-shot",
+                alkali_core::TrackType::BeatMapped => "Beatmapped",
+                alkali_core::TrackType::Midi => "MIDI",
+                alkali_core::TrackType::Bus => "Bus",
+                alkali_core::TrackType::Video => "Video",
+            };
+            let root = a
+                .meta
                 .root_note
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "none".into())
-        ),
+                .map(|n| {
+                    let names = [
+                        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                    ];
+                    format!("{}{}", names[(n % 12) as usize], n / 12 - 1)
+                })
+                .unwrap_or_else(|| "None".into());
+            format!(
+                "Audio: {kind}, {:.0} beats at {:.1} BPM, Root note: {root}, {rate} Hz, 16 Bit, {channels}, Uncompressed",
+                a.meta.beats, a.meta.tempo
+            )
+        }
         None => format!(
-            "Audio, no loop-metadata chunk, {:.2}s",
+            "Audio: {:.2} seconds, {rate} Hz, 16 Bit, {channels}, Uncompressed",
             wav.duration_seconds()
         ),
     }
@@ -5081,7 +5116,8 @@ fn strip_gains(
     (preview, master)
 }
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
-    let mut btn = egui::Button::new(label);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut btn = egui::Button::new(format!("      {label}")).min_size(egui::vec2(0.0, 20.0));
     if !shortcut.is_empty() {
         btn = btn.shortcut_text(shortcut);
     }
@@ -5100,16 +5136,22 @@ fn menu_item_marked(
     marked: bool,
     radio: bool,
 ) -> bool {
-    let mark = if marked {
-        if radio {
-            "\u{2022} "
-        } else {
-            "\u{2713} "
-        }
+    // Check/radio sits in the same 22px gutter menu_item reserves.
+    let label = if marked {
+        format!("{}   {label}", if radio { "\u{2022}" } else { "\u{2713}" })
     } else {
-        "   "
+        format!("      {label}")
     };
-    menu_item(ui, &format!("{mark}{label}"), shortcut, true)
+    let mut btn = egui::Button::new(label).min_size(egui::vec2(0.0, 20.0));
+    if !shortcut.is_empty() {
+        btn = btn.shortcut_text(shortcut);
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let clicked = ui.add(btn).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
 }
 fn tool_btn(
     ui: &mut egui::Ui,
@@ -5119,11 +5161,63 @@ fn tool_btn(
     enabled: bool,
     width: f32,
 ) -> bool {
-    let btn = egui::Button::selectable(selected, egui::RichText::new(glyph).size(15.0))
-        .min_size(egui::vec2(width, 22.0));
+    let mut btn = egui::Button::selectable(selected, egui::RichText::new(glyph).size(16.0))
+        .min_size(egui::vec2(width, 22.0))
+        .frame(selected);
+    if selected {
+        btn = btn
+            .fill(egui::Color32::from_rgb(204, 232, 255))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140)));
+    }
     ui.add_enabled(enabled, btn)
         .on_hover_text(tooltip)
         .clicked()
+}
+
+fn bold_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("bold".into()))
+}
+fn sunken(painter: &egui::Painter, rect: egui::Rect, fill: egui::Color32) {
+    painter.rect_filled(rect, 0.0, fill);
+    let dark = egui::Color32::from_rgb(105, 105, 105);
+    let mid = egui::Color32::from_rgb(160, 160, 160);
+    let light = egui::Color32::WHITE;
+    painter.line_segment(
+        [rect.left_top(), rect.right_top()],
+        egui::Stroke::new(1.0_f32, mid),
+    );
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        egui::Stroke::new(1.0_f32, mid),
+    );
+    painter.line_segment(
+        [
+            rect.left_top() + egui::vec2(1.0, 1.0),
+            rect.right_top() + egui::vec2(-1.0, 1.0),
+        ],
+        egui::Stroke::new(1.0_f32, dark),
+    );
+    painter.line_segment(
+        [
+            rect.left_top() + egui::vec2(1.0, 1.0),
+            rect.left_bottom() + egui::vec2(1.0, -1.0),
+        ],
+        egui::Stroke::new(1.0_f32, dark),
+    );
+    painter.line_segment(
+        [
+            rect.left_bottom() + egui::vec2(0.0, -1.0),
+            rect.right_bottom() + egui::vec2(0.0, -1.0),
+        ],
+        egui::Stroke::new(1.0_f32, light),
+    );
+    painter.line_segment(
+        [
+            rect.right_top() + egui::vec2(-1.0, 0.0),
+            rect.right_bottom() + egui::vec2(-1.0, 0.0),
+        ],
+        egui::Stroke::new(1.0_f32, light),
+    );
 }
 
 impl AlkaliApp {
@@ -5143,7 +5237,7 @@ impl AlkaliApp {
             v.code_bg_color = egui::Color32::WHITE;
             v.override_text_color = Some(egui::Color32::BLACK);
             v.weak_text_color = Some(egui::Color32::from_gray(90));
-            v.selection.bg_fill = sel;
+            v.selection.bg_fill = egui::Color32::from_rgb(0, 120, 215);
             v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
             v.window_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160));
             v.widgets.noninteractive.bg_fill = panel;
@@ -5151,7 +5245,7 @@ impl AlkaliApp {
             v.widgets.noninteractive.bg_stroke =
                 egui::Stroke::new(1.0_f32, egui::Color32::from_gray(192));
             v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-            v.widgets.inactive.bg_fill = egui::Color32::from_gray(190); // slider rail / groove
+            v.widgets.inactive.bg_fill = panel; // flat classic buttons; grooves drawn manually
             v.widgets.inactive.weak_bg_fill = panel;
             v.widgets.inactive.bg_stroke =
                 egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160));
@@ -5205,8 +5299,8 @@ impl AlkaliApp {
                 TextStyle::Monospace,
                 FontId::new(11.0, FontFamily::Monospace),
             );
-            style.spacing.item_spacing = egui::vec2(4.0, 2.0);
-            style.spacing.button_padding = egui::vec2(4.0, 1.0);
+            style.spacing.item_spacing = egui::vec2(4.0, 1.0);
+            style.spacing.button_padding = egui::vec2(6.0, 1.0);
             style.spacing.interact_size = egui::vec2(20.0, 16.0);
             style.spacing.slider_width = 100.0;
             style.spacing.slider_rail_height = 4.0;
@@ -5460,6 +5554,7 @@ impl AlkaliApp {
                 if menu_item(ui, "Open...", "Ctrl+O", true) {
                     self.act(ctx, "file.open");
                 }
+                ui.separator();
                 if menu_item(ui, "Save", "Ctrl+S", true) {
                     self.save();
                 }
@@ -5473,25 +5568,31 @@ impl AlkaliApp {
                         self.save();
                     }
                 }
-                ui.separator();
                 if menu_item(ui, "Export Loops...", "", true) {
                     self.export_loops();
                 }
                 if menu_item(ui, "Render As...", "", true) {
                     self.show_render_as = true;
                 }
+                ui.separator();
                 if menu_item(ui, "Extract Audio from CD...", "", true) {
                     self.rip_cd();
                 }
                 if menu_item(ui, "Get Media from the Web...", "", true) {
                     ctx.open_url(egui::OpenUrl::new_tab("https://freesound.org"));
                 }
+                ui.separator();
                 if menu_item(ui, "Publish Setup...", "", true) {
                     self.show_publish_setup = true;
                 }
                 if menu_item(ui, "Publish...", "", true) {
                     self.publish_project();
                 }
+                ui.separator();
+                // Alkali extras live below the reference items.
+                ui.menu_button("More", |ui| {
+                    self.file_menu_ext(ui);
+                });
                 ui.separator();
                 if menu_item(ui, "Properties...", "Alt+Enter", true) {
                     self.show_project_props = true;
@@ -5508,8 +5609,6 @@ impl AlkaliApp {
                         }
                     }
                 }
-                ui.separator();
-                self.file_menu_ext(ui);
             });
             ui.menu_button("Edit", |ui| {
                 let undo_label = match self.undo_action_label() {
@@ -5539,6 +5638,7 @@ impl AlkaliApp {
                 if menu_item(ui, "Delete", "Delete", self.selected.is_some()) {
                     self.act(ctx, "edit.delete");
                 }
+                ui.separator();
                 if menu_item(ui, "Select All", "Ctrl+A", true) {
                     let all: Vec<(usize, usize)> = self
                         .tracks
@@ -5576,6 +5676,7 @@ impl AlkaliApp {
                 if menu_item(ui, "Fit to Time...", "", self.selected.is_some()) {
                     self.show_fit_to_time = true;
                 }
+                ui.separator();
                 ui.menu_button("Editing Tool", |ui| {
                     for (tool, label, sc) in [
                         (Tool::Draw, "Draw", "Ctrl+D"),
@@ -5585,10 +5686,11 @@ impl AlkaliApp {
                         (Tool::Envelope, "Envelope", ""),
                         (Tool::TimeSelection, "Time Selection", ""),
                     ] {
-                        if menu_item(ui, label, sc, true) {
+                        if menu_item_marked(ui, label, sc, self.tool == tool, false) {
                             self.set_tool(tool);
                         }
                     }
+                    ui.separator();
                     if menu_item(ui, "Next Tool", "D", true) {
                         self.act(ctx, "tool.cycle");
                     }
@@ -5610,8 +5712,13 @@ impl AlkaliApp {
                 }
             });
             ui.menu_button("View", |ui| {
-                ui.toggle_value(&mut self.show_toolbar, "Toolbar");
-                ui.toggle_value(&mut self.show_status_bar, "Status Bar");
+                if menu_item_marked(ui, "Toolbar", "", self.show_toolbar, false) {
+                    self.show_toolbar = !self.show_toolbar;
+                }
+                if menu_item_marked(ui, "Status Bar", "", self.show_status_bar, false) {
+                    self.show_status_bar = !self.show_status_bar;
+                }
+                ui.separator();
                 if menu_item(ui, "Focus to Track View", "Alt+0", true) {
                     self.act(ctx, "window.track_view");
                 }
@@ -5716,14 +5823,14 @@ impl AlkaliApp {
                     self.collapsed_tracks = vec![true; self.tracks.len()];
                 }
                 ui.separator();
-                ui.toggle_value(&mut self.show_event_list, "Event List");
-                ui.toggle_value(&mut self.show_step_record, "Step Record");
-                ui.toggle_value(&mut self.show_plugin_chooser, "Plug-In Chooser");
+                ui.menu_button("More", |ui| {
+                    ui.toggle_value(&mut self.show_event_list, "Event List");
+                    ui.toggle_value(&mut self.show_step_record, "Step Record");
+                    ui.toggle_value(&mut self.show_plugin_chooser, "Plug-In Chooser");
+                    ui.toggle_value(&mut self.show_analysis, "Analysis");
+                });
             });
             ui.menu_button("Insert", |ui| {
-                if menu_item(ui, "Track", "", true) {
-                    self.add_default_track();
-                }
                 if menu_item(ui, "Marker", "M", true) {
                     self.act(ctx, "marker.add");
                 }
@@ -5739,6 +5846,7 @@ impl AlkaliApp {
                 if menu_item(ui, "Command...", "C", true) {
                     self.act(ctx, "marker.command");
                 }
+                ui.separator();
                 if menu_item(ui, "MIDI Track", "Ctrl+Alt+Q", true) {
                     self.push_undo();
                     let mut t = blank_track("MIDI track", "midi", [124, 118, 52]);
@@ -5763,9 +5871,15 @@ impl AlkaliApp {
                     self.show_synth = true;
                     self.dock_open[2] = true;
                 }
-                if menu_item(ui, "Time...", "", true) {
+                if menu_item(ui, "Time...", "", self.selected.is_some()) {
                     self.show_insert_time = true;
                 }
+                ui.separator();
+                ui.menu_button("More", |ui| {
+                    if menu_item(ui, "Track", "", true) {
+                        self.add_default_track();
+                    }
+                });
                 ui.menu_button("Envelopes", |ui| {
                     if menu_item(ui, "Volume", "Shift+V", true) {
                         self.act(ctx, "env.volume_toggle");
@@ -5799,65 +5913,68 @@ impl AlkaliApp {
                 if menu_item(ui, "Burn Track-at-Once Audio CD...", "", true) {
                     self.burn_cd();
                 }
+                ui.separator();
                 if menu_item(ui, "Reset All MIDI Ports", "Ctrl+Alt+F7", true) {
                     self.midi_listener = None;
                     self.status = "MIDI ports reset".into();
                 }
                 ui.separator();
-                ui.menu_button("Analysis / restoration", |ui| {
-                    ui.toggle_value(&mut self.show_analysis, "Show analysis window");
-                });
-                if ui
-                    .button(if self.midi_listener.is_some() {
-                        "MIDI in: on (click to close)"
-                    } else {
-                        "MIDI in: open first input"
-                    })
-                    .clicked()
-                {
-                    if self.midi_listener.is_some() {
-                        self.midi_listener = None;
-                        self.status = "MIDI input closed".into();
-                    } else {
-                        match alkali_midi::MidiInputListener::open(None) {
-                            Ok(l) => {
-                                self.status = format!("MIDI input open: {}", l.port_name());
-                                self.midi_listener = Some(l);
-                            }
-                            Err(e) => self.status = format!("MIDI input: {e}"),
-                        }
-                    }
-                    ui.close();
-                }
-                ui.menu_button("Edit Selected Media With", |ui| {
-                    let media = self.explorer_selected.clone().or_else(|| {
-                        self.tracks
-                            .get(self.current_track)
-                            .map(|t| t.source.clone())
-                            .filter(|s| !s.is_empty())
+                ui.menu_button("More", |ui| {
+                    ui.menu_button("Analysis / restoration", |ui| {
+                        ui.toggle_value(&mut self.show_analysis, "Show analysis window");
                     });
-                    let apps = self.editing_apps_all();
-                    if apps.is_empty() {
-                        ui.weak("No editing apps configured or detected");
-                        ui.weak("Preferences > Editing");
-                    }
-                    for (name, program) in apps {
-                        if menu_item(ui, &name, "", media.is_some()) {
-                            if let Some(path) = &media {
-                                self.launch_editor(&name, &program, path);
+                    if ui
+                        .button(if self.midi_listener.is_some() {
+                            "MIDI in: on (click to close)"
+                        } else {
+                            "MIDI in: open first input"
+                        })
+                        .clicked()
+                    {
+                        if self.midi_listener.is_some() {
+                            self.midi_listener = None;
+                            self.status = "MIDI input closed".into();
+                        } else {
+                            match alkali_midi::MidiInputListener::open(None) {
+                                Ok(l) => {
+                                    self.status = format!("MIDI input open: {}", l.port_name());
+                                    self.midi_listener = Some(l);
+                                }
+                                Err(e) => self.status = format!("MIDI input: {e}"),
                             }
                         }
+                        ui.close();
                     }
-                });
-                ui.menu_button("More tools", |ui| {
-                    self.tools_menu_ext(ui);
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .max_height(640.0)
-                        .show(ui, |ui| {
-                            ui.set_width(560.0);
-                            self.tools_dump_ui(ui);
+                    ui.menu_button("Edit Selected Media With", |ui| {
+                        let media = self.explorer_selected.clone().or_else(|| {
+                            self.tracks
+                                .get(self.current_track)
+                                .map(|t| t.source.clone())
+                                .filter(|s| !s.is_empty())
                         });
+                        let apps = self.editing_apps_all();
+                        if apps.is_empty() {
+                            ui.weak("No editing apps configured or detected");
+                            ui.weak("Preferences > Editing");
+                        }
+                        for (name, program) in apps {
+                            if menu_item(ui, &name, "", media.is_some()) {
+                                if let Some(path) = &media {
+                                    self.launch_editor(&name, &program, path);
+                                }
+                            }
+                        }
+                    });
+                    ui.menu_button("More tools", |ui| {
+                        self.tools_menu_ext(ui);
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(640.0)
+                            .show(ui, |ui| {
+                                ui.set_width(560.0);
+                                self.tools_dump_ui(ui);
+                            });
+                    });
                 });
             });
             ui.menu_button("Options", |ui| {
@@ -5923,6 +6040,7 @@ impl AlkaliApp {
                         }
                     }
                 });
+                ui.separator();
                 ui.toggle_value(&mut self.ripple, "Ripple Edits    Ctrl+L");
                 ui.toggle_value(&mut self.lock_envelopes, "Lock Envelopes to Events");
                 if menu_item(ui, "Loop Playback", "Q", true) {
@@ -5930,6 +6048,7 @@ impl AlkaliApp {
                 }
                 ui.toggle_value(&mut self.realtime_midi, "Enable Real-Time MIDI    Alt+F7");
                 ui.toggle_value(&mut self.show_timecode, "Timecode");
+                ui.separator();
                 if menu_item(ui, "Customize Toolbar...", "", true) {
                     self.show_customize_toolbar = true;
                 }
@@ -5947,11 +6066,18 @@ impl AlkaliApp {
                 if menu_item(ui, "Keyboard Shortcuts", "", true) {
                     self.show_shortcuts = true;
                 }
+                ui.separator();
                 if menu_item(ui, "Alkali on the Web", "", true) {
                     ctx.open_url(egui::OpenUrl::new_tab(
                         "https://github.com/kurobeats/alkali",
                     ));
                 }
+                if menu_item(ui, "Community on the Web", "", true) {
+                    ctx.open_url(egui::OpenUrl::new_tab(
+                        "https://github.com/kurobeats/alkali/discussions",
+                    ));
+                }
+                ui.separator();
                 if menu_item(ui, "About Alkali", "", true) {
                     self.show_about = true;
                 }
@@ -5980,7 +6106,7 @@ impl AlkaliApp {
             ui.spacing_mut().item_spacing.x = 2.0;
             let groups = self.toolbar_groups;
             if groups[0] {
-                if tool_btn(ui, ph::FILE_PLUS, "New (Ctrl+N)", false, true, 22.0) {
+                if tool_btn(ui, ph::FILE_PLUS, "New (Ctrl+N)", false, true, 24.0) {
                     self.act(ctx, "file.new");
                 }
                 if tool_btn(
@@ -5993,10 +6119,10 @@ impl AlkaliApp {
                 ) {
                     self.act(ctx, "file.open");
                 }
-                if tool_btn(ui, ph::FLOPPY_DISK, "Save (Ctrl+S)", false, true, 22.0) {
+                if tool_btn(ui, ph::FLOPPY_DISK, "Save (Ctrl+S)", false, true, 24.0) {
                     self.save();
                 }
-                if tool_btn(ui, ph::EXPORT, "Publish\u{2026}", false, true, 22.0) {
+                if tool_btn(ui, ph::EXPORT, "Publish\u{2026}", false, true, 24.0) {
                     self.publish_project();
                 }
                 ui.separator();
@@ -6141,7 +6267,7 @@ impl AlkaliApp {
                     (Tool::Envelope, ph::CHART_LINE, "Envelope Tool"),
                     (Tool::TimeSelection, ph::SELECTION, "Time Selection Tool"),
                 ] {
-                    if tool_btn(ui, glyph, tip, self.tool == tool, true, 22.0) {
+                    if tool_btn(ui, glyph, tip, self.tool == tool, true, 24.0) {
                         self.set_tool(tool);
                     }
                 }
@@ -6154,7 +6280,7 @@ impl AlkaliApp {
                     "Get Media from the Web\u{2026}",
                     false,
                     true,
-                    76.0,
+                    92.0,
                 ) {
                     ctx.open_url(egui::OpenUrl::new_tab("https://freesound.org"));
                 }
@@ -6164,7 +6290,7 @@ impl AlkaliApp {
                     "News",
                     false,
                     true,
-                    56.0,
+                    72.0,
                 ) {
                     ctx.open_url(egui::OpenUrl::new_tab(
                         "https://github.com/kurobeats/alkali/releases",
@@ -6198,15 +6324,23 @@ impl AlkaliApp {
                     .max_rect(left_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            left.add_space(92.0);
+            left.add_space(96.0);
             left.vertical(|ui| {
-                ui.add(
-                    egui::DragValue::new(&mut self.bpm)
-                        .range(self.tempo_min_bpm as f64..=self.tempo_max_bpm as f64)
-                        .speed(0.1)
-                        .fixed_decimals(3),
-                )
-                .on_hover_text("Tempo (BPM)");
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let (trect, tresp) =
+                    ui.allocate_exact_size(egui::vec2(52.0, 14.0), egui::Sense::drag());
+                ui.painter().text(
+                    trect.left_top(),
+                    egui::Align2::LEFT_TOP,
+                    format!("{:.3}", self.bpm),
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::BLACK,
+                );
+                if tresp.dragged() {
+                    self.bpm = (self.bpm + tresp.drag_delta().x as f64 * 0.1)
+                        .clamp(self.tempo_min_bpm as f64, self.tempo_max_bpm as f64);
+                }
+                tresp.on_hover_text("Tempo (BPM) - drag to change");
                 ui.label("BPM");
             });
             left.add_space(10.0);
@@ -6221,7 +6355,8 @@ impl AlkaliApp {
                 "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
             ];
             left.label(format!(
-                "= {}",
+                "{} = {}",
+                ph::MUSIC_NOTE,
                 names[self.key_root.rem_euclid(12) as usize]
             ))
             .on_hover_text("Project key");
@@ -6282,24 +6417,10 @@ impl AlkaliApp {
                     }
                 }
                 resp.on_hover_text("Horizontal scroll");
-                if tool_btn(
-                    ui,
-                    ph::MAGNIFYING_GLASS_PLUS,
-                    "Zoom in time",
-                    false,
-                    true,
-                    18.0,
-                ) {
+                if tool_btn(ui, ph::PLUS, "Zoom in time", false, true, 18.0) {
                     self.act(ctx, "view.zoom_in");
                 }
-                if tool_btn(
-                    ui,
-                    ph::MAGNIFYING_GLASS_MINUS,
-                    "Zoom out time",
-                    false,
-                    true,
-                    18.0,
-                ) {
+                if tool_btn(ui, ph::MINUS, "Zoom out time", false, true, 18.0) {
                     self.act(ctx, "view.zoom_out");
                 }
                 if tool_btn(
@@ -6316,7 +6437,7 @@ impl AlkaliApp {
             });
             right.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if tool_btn(ui, ph::RECORD, "Record", false, true, 26.0) {
+                if tool_btn(ui, ph::RECORD, "Record", false, true, 24.0) {
                     self.act(ctx, "transport.record");
                 }
                 if tool_btn(
@@ -6325,7 +6446,7 @@ impl AlkaliApp {
                     "Loop Playback (Q)",
                     self.loop_enabled,
                     true,
-                    26.0,
+                    24.0,
                 ) {
                     self.act(ctx, "transport.loop_play");
                 }
@@ -6335,7 +6456,7 @@ impl AlkaliApp {
                     "Play from Start (Shift+Space)",
                     false,
                     true,
-                    26.0,
+                    24.0,
                 ) {
                     self.act(ctx, "transport.play_from_start");
                 }
@@ -6345,7 +6466,7 @@ impl AlkaliApp {
                     "Play (Space)",
                     self.player.is_some(),
                     true,
-                    26.0,
+                    24.0,
                 ) {
                     self.act(ctx, "transport.play_stop");
                 }
@@ -6355,7 +6476,7 @@ impl AlkaliApp {
                     "Pause (Enter)",
                     self.paused_beat.is_some(),
                     true,
-                    26.0,
+                    24.0,
                 ) {
                     self.act(ctx, "transport.pause");
                 }
@@ -6371,30 +6492,10 @@ impl AlkaliApp {
                     "Go to End (Ctrl+End)",
                     false,
                     true,
-                    26.0,
+                    24.0,
                 ) {
                     self.act(ctx, "transport.go_end");
                 }
-                let pos = if self.show_timecode {
-                    self.ruler_readout_c(self.playhead_beat())
-                } else {
-                    fmt_pos(self.playhead_beat(), self.time_sig_num, self.time_sig_den)
-                };
-                let used = 8.0 * 29.0 + 110.0;
-                if right_w > used + 120.0 {
-                    ui.add_space(right_w - used - 110.0);
-                }
-                egui::Frame::new()
-                    .fill(if self.light_theme {
-                        egui::Color32::WHITE
-                    } else {
-                        egui::Color32::from_gray(30)
-                    })
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)))
-                    .inner_margin(egui::Margin::symmetric(8, 2))
-                    .show(ui, |ui| {
-                        ui.monospace(pos);
-                    });
             });
         });
     }
@@ -6462,7 +6563,9 @@ impl AlkaliApp {
 
     fn status_bar_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(&self.status);
+            // Reference status bar is blank at left; keep the message
+            // available on hover of the memory segment only.
+            let _ = &self.status;
             let avail = ui.available_width();
             if avail > 180.0 {
                 ui.add_space(avail - 170.0);
@@ -6513,11 +6616,11 @@ impl AlkaliApp {
         let h = ui.available_height();
         let mut secondary = false;
         ui.allocate_ui_with_layout(
-            egui::vec2(88.0, h),
+            egui::vec2(92.0, h),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 let name_resp = ui.add(
-                    egui::Label::new(egui::RichText::new(name).strong())
+                    egui::Label::new(egui::RichText::new(name).size(11.0))
                         .sense(egui::Sense::click()),
                 );
                 if name_resp.secondary_clicked() {
@@ -6528,11 +6631,11 @@ impl AlkaliApp {
                         *muted,
                         egui::RichText::new(ph::SPEAKER_X).size(13.0),
                     )
-                    .min_size(egui::vec2(18.0, 16.0));
+                    .min_size(egui::vec2(14.0, 14.0));
                     if ui.add(m).on_hover_text("Mute (Z)").clicked() {
                         *muted = !*muted;
                     }
-                    let s = egui::Button::selectable(*solo, "!").min_size(egui::vec2(16.0, 16.0));
+                    let s = egui::Button::selectable(*solo, "!").min_size(egui::vec2(14.0, 14.0));
                     if ui.add(s).on_hover_text("Solo (X)").clicked() {
                         *solo = !*solo;
                     }
@@ -6542,9 +6645,9 @@ impl AlkaliApp {
                     ui.allocate_exact_size(egui::vec2(84.0, meter_h), egui::Sense::hover());
                 let top = rect.top() + 12.0;
                 let bottom = rect.bottom() - 4.0;
-                for (i, x) in [rect.left() + 30.0, rect.left() + 60.0].iter().enumerate() {
+                for (i, x) in [rect.left() + 32.0, rect.left() + 64.0].iter().enumerate() {
                     let bar =
-                        egui::Rect::from_min_max(egui::pos2(*x, top), egui::pos2(x + 7.0, bottom));
+                        egui::Rect::from_min_max(egui::pos2(*x, top), egui::pos2(x + 9.0, bottom));
                     let peak = if i == 0 { level.0 } else { level.1 };
                     let hold = if i == 0 {
                         meter.peak_hold.0
@@ -6570,27 +6673,31 @@ impl AlkaliApp {
                 } else {
                     egui::Color32::WHITE
                 };
-                for db in [3, 6, 12, 18, 24, 30, 36, 42, 48, 57] {
+                for db in [
+                    3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57,
+                ] {
                     let y = top + (bottom - top) * (db as f32 / 60.0);
                     painter.text(
-                        egui::pos2(rect.left() + 48.0, y - 4.0),
+                        egui::pos2(rect.left() + 52.0, y - 4.0),
                         egui::Align2::CENTER_TOP,
                         format!("{db}"),
                         egui::FontId::proportional(8.0),
                         text_col,
                     );
                 }
-                painter.text(
-                    egui::pos2(rect.left() + 26.0, rect.top()),
-                    egui::Align2::LEFT_TOP,
-                    "-Inf.",
-                    egui::FontId::proportional(9.0),
-                    text_col,
-                );
+                for x in [rect.left() + 28.0, rect.left() + 60.0] {
+                    painter.text(
+                        egui::pos2(x, rect.top()),
+                        egui::Align2::LEFT_TOP,
+                        "-Inf.",
+                        egui::FontId::proportional(9.0),
+                        text_col,
+                    );
+                }
                 let mut fader_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + 2.0, top),
+                            egui::pos2(rect.left() + 8.0, top),
                             egui::pos2(rect.left() + 28.0, bottom),
                         ))
                         .layout(egui::Layout::top_down(egui::Align::Center)),
@@ -6602,8 +6709,10 @@ impl AlkaliApp {
                         .show_value(false),
                 );
                 ui.horizontal(|ui| {
+                    ui.add_space(34.0);
                     ui.label(db_label(*volume));
-                    ui.label("dB");
+                    ui.add_space(14.0);
+                    ui.label(db_label(*volume));
                 });
             },
         );
@@ -6651,15 +6760,6 @@ impl AlkaliApp {
         if let Some(action) = action {
             self.handle_chopper_action(action, prev_slices);
         }
-        ui.label(match self.selected {
-            Some((sti, ei)) => format!(
-                "Track {} event {} — click a slice to audition, Enter inserts at cursor, \
-                 Chop splits the event, Ctrl+Z undoes slice edits",
-                sti + 1,
-                ei + 1
-            ),
-            None => "Select an event to chop it; Insert places a slice at the cursor.".into(),
-        });
     }
 
     fn open_event_props(&mut self, ti: usize, ei: usize) {
@@ -8517,7 +8617,14 @@ impl AlkaliApp {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 gui_dialogs::dialog_frame().show(ui, |ui| {
-                    ui.set_width(240.0);
+                    ui.set_width(match kind {
+                        CtxKind::Envelope => 170.0,
+                        CtxKind::Ruler => 278.0,
+                        CtxKind::Mixer => 266.0,
+                        CtxKind::Explorer => 261.0,
+                        CtxKind::Track => 256.0,
+                        CtxKind::Event => 248.0,
+                    });
                     if kind == CtxKind::Envelope {
                         env_action = gui_ext::gui_full_c::envelope_point_menu_ui(
                             ui,
@@ -9133,7 +9240,7 @@ impl AlkaliApp {
             egui::Window::new("Event List")
                 .open(&mut open)
                 .default_pos([420.0, 140.0])
-                .default_size([760.0, 440.0])
+                .default_size([1246.0, 649.0])
                 .show(ctx, |ui| {
                     gui_dialogs::style_dialog_ui(ui);
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -9216,7 +9323,7 @@ impl AlkaliApp {
             egui::Window::new("MIDI Step Recording")
                 .open(&mut open)
                 .default_pos([560.0, 180.0])
-                .default_size([640.0, 500.0])
+                .default_size([485.0, 410.0])
                 .show(ctx, |ui| {
                     gui_dialogs::style_dialog_ui(ui);
                     action = gui_piano_step::show_step_record(
@@ -9488,13 +9595,6 @@ impl AlkaliApp {
             .filter(|(_, t)| t.kind == "bus")
             .map(|(i, _)| i)
             .collect();
-        let track_idx: Vec<usize> = self
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.kind != "bus" && t.kind != "video")
-            .map(|(i, _)| i)
-            .collect();
         self.bus_meters
             .resize(bus_idx.len(), gui_parity::MeterState::default());
         self.track_meters
@@ -9509,7 +9609,7 @@ impl AlkaliApp {
                     egui::vec2((avail.x - mixer_w - 4.0).max(300.0), avail.y),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let body_h = (avail.y - 24.0).max(60.0);
+                        let body_h = (avail.y - 20.0).max(60.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(ui.available_width(), body_h),
                             egui::Layout::top_down(egui::Align::Min),
@@ -9539,19 +9639,18 @@ impl AlkaliApp {
                                 let sel = self.dock_tab == tab;
                                 let btn = egui::Button::selectable(
                                     sel,
-                                    egui::RichText::new(label).strong().size(11.0),
+                                    egui::RichText::new(label).size(11.0).strong(),
                                 )
+                                .min_size(egui::vec2(0.0, 18.0))
                                 .fill(if sel {
                                     egui::Color32::WHITE
                                 } else {
                                     egui::Color32::from_rgb(240, 240, 240)
-                                });
+                                })
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)));
                                 if ui.add(btn).clicked() {
                                     self.dock_tab = tab;
                                 }
-                            }
-                            if self.show_mixer {
-                                ui.label(egui::RichText::new("Mixer").size(11.0));
                             }
                         });
                     },
@@ -9564,11 +9663,25 @@ impl AlkaliApp {
                     egui::vec2(mixer_w, avail.y),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let strip_count = 2 + track_idx.len() + bus_idx.len();
+                        let strip_count = 2 + bus_idx.len();
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(format!("Mixer: {strip_count}")).strong());
-                            if tool_btn(ui, ph::X, "Hide Mixer (Alt+3)", false, true, 18.0) {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if tool_btn(ui, ph::X, "Hide Mixer (Alt+3)", false, true, 14.0) {
                                 self.show_mixer = false;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("Mixer: {strip_count}"))
+                                    .strong()
+                                    .size(11.0),
+                            );
+                            ui.add_space(8.0);
+                            for (glyph, tip) in [
+                                (ph::FADERS, "Mixer options"),
+                                (ph::SPEAKER_HIGH, "Output"),
+                                (ph::PIANO_KEYS, "Soft synth"),
+                                (ph::CHART_BAR, "Meters"),
+                            ] {
+                                let _ = tool_btn(ui, glyph, tip, false, true, 18.0);
                             }
                         });
                         let body_h = (avail.y - 26.0).max(120.0);
@@ -9599,29 +9712,6 @@ impl AlkaliApp {
                                                 i.pointer.latest_pos().unwrap_or_default()
                                             }),
                                         ));
-                                    }
-                                    for &ti in &track_idx {
-                                        let name = self.tracks[ti].name.clone();
-                                        let level =
-                                            self.track_peaks.get(ti).copied().unwrap_or((0.0, 0.0));
-                                        let tr = &mut self.tracks[ti];
-                                        if Self::mixer_strip_ui(
-                                            ui,
-                                            &name,
-                                            &mut tr.volume,
-                                            &mut tr.muted,
-                                            &mut tr.solo,
-                                            light,
-                                            level,
-                                            &mut self.track_meters[ti],
-                                        ) {
-                                            ctx_at = Some((
-                                                ti,
-                                                ui.input(|i| {
-                                                    i.pointer.latest_pos().unwrap_or_default()
-                                                }),
-                                            ));
-                                        }
                                     }
                                     for (bi, &ti) in bus_idx.iter().enumerate() {
                                         let name = self.tracks[ti].name.clone();
@@ -9677,88 +9767,233 @@ impl AlkaliApp {
 
 impl AlkaliApp {
     fn explorer_ui(&mut self, ui: &mut egui::Ui) {
+        // Reference Explorer (12-explorer.png): 23px sunken path combo
+        // with icon buttons at right, 180px folder tree + file list in
+        // sunken white panes, 16px rows, info line underneath. No
+        // extra buttons or helper text.
         let avail = ui.available_size();
-        // Path combo row + preview buttons.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if tool_btn(ui, ph::X, "Hide Explorer (Alt+1)", false, true, 18.0) {
-                self.show_explorer = false;
+        let light = self.light_theme;
+        let ink = if light {
+            egui::Color32::BLACK
+        } else {
+            egui::Color32::WHITE
+        };
+        let pane_fill = if light {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_gray(28)
+        };
+        let sel_fill = egui::Color32::from_rgb(0, 120, 215);
+        let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        // --- Path combo row (y 0..23) ---
+        let btn_w = 22.0;
+        let combo_w = (avail.x - 16.0 - 7.0 * (btn_w + 2.0)).max(200.0);
+        let combo = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 16.0, rect.top()),
+            egui::vec2(combo_w, 23.0),
+        );
+        sunken(&painter, combo, pane_fill);
+        let folder_name = std::path::Path::new(&self.explorer_dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| self.explorer_dir.clone());
+        // Yellow folder icon in the combo.
+        let fi = egui::Rect::from_min_size(
+            egui::pos2(combo.left() + 4.0, combo.top() + 6.0),
+            egui::vec2(14.0, 11.0),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(fi.left_top(), egui::vec2(6.0, 3.0)),
+            0.0,
+            egui::Color32::from_rgb(245, 178, 3),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(fi.left(), fi.top() + 2.0), fi.right_bottom()),
+            0.0,
+            egui::Color32::from_rgb(255, 202, 40),
+        );
+        painter.rect_stroke(
+            fi,
+            0.0,
+            egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(160, 110, 0)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            egui::pos2(combo.left() + 22.0, combo.top() + 5.0),
+            egui::Align2::LEFT_TOP,
+            &folder_name,
+            egui::FontId::proportional(11.0),
+            ink,
+        );
+        // Combo dropdown arrow (right end, raised button look).
+        let dd = egui::Rect::from_min_size(
+            egui::pos2(combo.right() - 17.0, combo.top() + 2.0),
+            egui::vec2(15.0, 19.0),
+        );
+        painter.rect_filled(dd, 0.0, egui::Color32::from_rgb(240, 240, 240));
+        painter.rect_stroke(
+            dd,
+            0.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            dd.center(),
+            egui::Align2::CENTER_CENTER,
+            ph::CARET_DOWN,
+            egui::FontId::proportional(9.0),
+            ink,
+        );
+        let dd_resp = ui.interact(dd, ui.id().with("explorer-combo"), egui::Sense::click());
+        if dd_resp.clicked() {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_directory(&self.explorer_dir)
+                .pick_folder()
+            {
+                self.explorer_dir = dir.to_string_lossy().into_owned();
             }
-            let w = (avail.x - 360.0).max(200.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.explorer_dir)
-                    .desired_width(w)
-                    .hint_text("Folder"),
+        }
+        dd_resp.on_hover_text(&self.explorer_dir);
+        // Close (x) at far left of the dock header, as captured.
+        let close_rect = egui::Rect::from_min_size(rect.left_top(), egui::vec2(14.0, 14.0));
+        painter.text(
+            close_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "\u{00d7}",
+            egui::FontId::proportional(11.0),
+            ink,
+        );
+        if ui
+            .interact(
+                close_rect,
+                ui.id().with("explorer-close"),
+                egui::Sense::click(),
             )
-            .on_hover_text("Explorer folder");
-            if tool_btn(ui, ph::ARROW_UP, "Up one folder", false, true, 22.0) {
-                if let Some(parent) = std::path::Path::new(&self.explorer_dir).parent() {
-                    self.explorer_dir = parent.to_string_lossy().into_owned();
-                }
+            .on_hover_text("Hide Explorer (Alt+1)")
+            .clicked()
+        {
+            self.show_explorer = false;
+        }
+        // Icon buttons right of combo: Up, Browse, (greyed), Start
+        // Preview, Stop Preview, Auto Preview, View.
+        let mut bx = combo.right() + 6.0;
+        let mut icon_btn = |ui: &mut egui::Ui,
+                            glyph: &str,
+                            tip: &str,
+                            selected: bool,
+                            enabled: bool,
+                            col: egui::Color32|
+         -> bool {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(bx, rect.top() + 1.0),
+                egui::vec2(btn_w, 21.0),
+            );
+            bx += btn_w + 2.0;
+            if selected {
+                painter.rect_filled(r, 0.0, egui::Color32::from_rgb(204, 232, 255));
+                painter.rect_stroke(
+                    r,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0, 120, 215)),
+                    egui::StrokeKind::Inside,
+                );
             }
-            if tool_btn(ui, ph::FOLDER_OPEN, "Browse...", false, true, 22.0) {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.explorer_dir = dir.to_string_lossy().into_owned();
-                }
-            }
-            if tool_btn(
-                ui,
-                ph::PLAY,
-                "Start Preview",
-                false,
-                self.explorer_selected.is_some(),
-                22.0,
-            ) {
-                if let Some(path) = self.explorer_selected.clone() {
-                    self.preview_media(&path);
-                }
-            }
-            if tool_btn(ui, ph::STOP, "Stop Preview", false, true, 22.0) {
-                self.player = None;
-            }
-            if tool_btn(
-                ui,
-                ph::ARROWS_CLOCKWISE,
-                "Auto Preview",
-                self.explorer_auto_preview,
-                true,
-                22.0,
-            ) {
-                self.explorer_auto_preview = !self.explorer_auto_preview;
-            }
-            if ui.button("Import audio...").clicked() {
-                self.import_audio_dialog();
-            }
-            if ui.button("Scan CLAP").clicked() {
-                let bundles = alkali_plugins::find_bundles();
-                let mut names: Vec<String> = Vec::new();
-                let mut first: Option<alkali_plugins::PluginInfo> = None;
-                for bundle in &bundles {
-                    match alkali_plugins::describe_bundle(bundle) {
-                        Ok(infos) => {
-                            if first.is_none() {
-                                first = infos.first().cloned();
-                            }
-                            names
-                                .extend(infos.iter().map(|i| format!("{} ({})", i.name, i.vendor)));
-                        }
-                        Err(e) => names.push(format!("{}: {e}", bundle.display())),
-                    }
-                }
-                if let (Some(info), true) = (&first, self.current_track < self.tracks.len()) {
-                    self.tracks[self.current_track].plugin_path =
-                        info.path.to_string_lossy().into_owned();
-                    self.tracks[self.current_track].plugin_id = info.id.clone();
-                }
-                self.status = if names.is_empty() {
-                    "No CLAP plug-ins found in ~/.clap or /usr/lib/clap".into()
+            painter.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(14.0),
+                if enabled {
+                    col
                 } else {
-                    format!("CLAP: {}", names.join(", "))
-                };
+                    egui::Color32::from_gray(170)
+                },
+            );
+            ui.interact(r, ui.id().with(("explorer-btn", tip)), egui::Sense::click())
+                .on_hover_text(tip)
+                .clicked()
+                && enabled
+        };
+        if icon_btn(
+            ui,
+            ph::ARROW_BEND_UP_LEFT,
+            "Up one folder",
+            false,
+            true,
+            ink,
+        ) {
+            if let Some(parent) = std::path::Path::new(&self.explorer_dir).parent() {
+                self.explorer_dir = parent.to_string_lossy().into_owned();
             }
-        });
-        // Folder tree (left, ~190px) + file list (right, white).
-        let body_h = (avail.y - 58.0).max(60.0);
+        }
+        if icon_btn(ui, ph::FOLDER_OPEN, "Browse...", false, true, ink) {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_directory(&self.explorer_dir)
+                .pick_folder()
+            {
+                self.explorer_dir = dir.to_string_lossy().into_owned();
+            }
+        }
+        // Greyed button present in the capture between Browse and Play.
+        let _ = icon_btn(
+            ui,
+            ph::STAR,
+            "Add Folder to My Favorites",
+            false,
+            false,
+            ink,
+        );
+        if icon_btn(
+            ui,
+            ph::PLAY,
+            "Start Preview",
+            false,
+            self.explorer_selected.is_some(),
+            egui::Color32::from_rgb(0, 160, 60),
+        ) {
+            if let Some(path) = self.explorer_selected.clone() {
+                self.preview_media(&path);
+            }
+        }
+        if icon_btn(ui, ph::STOP, "Stop Preview", false, true, ink) {
+            self.player = None;
+        }
+        if icon_btn(
+            ui,
+            ph::CURSOR_CLICK,
+            "Auto Preview",
+            self.explorer_auto_preview,
+            true,
+            ink,
+        ) {
+            self.explorer_auto_preview = !self.explorer_auto_preview;
+        }
+        if icon_btn(ui, ph::SQUARES_FOUR, "View", false, true, ink) {
+            self.status = "Explorer view: list".into();
+        }
+        // --- Panes ---
+        let panes_top = rect.top() + 28.0;
+        let info_h = 18.0;
+        let panes_h = (avail.y - 28.0 - info_h - 2.0).max(60.0);
+        let tree_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 16.0, panes_top),
+            egui::vec2(180.0, panes_h),
+        );
+        let file_rect = egui::Rect::from_min_size(
+            egui::pos2(tree_rect.right() + 8.0, panes_top),
+            egui::vec2(
+                (rect.right() - tree_rect.right() - 12.0).max(200.0),
+                panes_h,
+            ),
+        );
+        sunken(&painter, tree_rect, pane_fill);
+        sunken(&painter, file_rect, pane_fill);
+        let row_h = 16.0;
+        // Folder tree: roots with +/- boxes and dotted connectors;
+        // the current folder's subfolders nest under it.
+        let roots = gui_parity::explorer_roots();
         let mut dirs: Vec<String> = std::fs::read_dir(&self.explorer_dir)
             .map(|rd| {
                 rd.flatten()
@@ -9768,6 +10003,179 @@ impl AlkaliApp {
             })
             .unwrap_or_default();
         dirs.sort();
+        // (depth, label, path, has_children, expanded, icon glyph, icon colour)
+        let mut tree_rows: Vec<(
+            usize,
+            String,
+            String,
+            bool,
+            bool,
+            &'static str,
+            egui::Color32,
+        )> = Vec::new();
+        for (label, path) in &roots {
+            let p = path.to_string_lossy().into_owned();
+            let is_current_root = self.explorer_dir == p
+                || std::path::Path::new(&self.explorer_dir).starts_with(path);
+            tree_rows.push((
+                0,
+                label.clone(),
+                p.clone(),
+                true,
+                is_current_root,
+                match label.as_str() {
+                    "Desktop" => ph::DESKTOP,
+                    "This PC" => ph::MONITOR,
+                    "My Documents" => ph::FILE_TEXT,
+                    "Network" => ph::GLOBE_HEMISPHERE_WEST,
+                    _ => ph::STAR,
+                },
+                egui::Color32::from_rgb(70, 110, 160),
+            ));
+            if is_current_root && self.explorer_dir != p {
+                tree_rows.push((
+                    1,
+                    folder_name.clone(),
+                    self.explorer_dir.clone(),
+                    !dirs.is_empty(),
+                    true,
+                    ph::FOLDER,
+                    egui::Color32::from_rgb(245, 178, 3),
+                ));
+            }
+            if is_current_root {
+                for dir in &dirs {
+                    let name = std::path::Path::new(dir)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    tree_rows.push((
+                        if self.explorer_dir == p { 1 } else { 2 },
+                        name,
+                        dir.clone(),
+                        true,
+                        false,
+                        ph::FOLDER,
+                        egui::Color32::from_rgb(245, 178, 3),
+                    ));
+                }
+            }
+        }
+        for fav in self.explorer_favorites.clone() {
+            let name = std::path::Path::new(&fav)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| fav.clone());
+            tree_rows.push((
+                1,
+                name,
+                fav,
+                false,
+                false,
+                ph::FOLDER,
+                egui::Color32::from_rgb(245, 178, 3),
+            ));
+        }
+        let tree_painter = painter.with_clip_rect(tree_rect.shrink(2.0));
+        for (i, (depth, label, path, has_children, expanded, glyph, col)) in
+            tree_rows.iter().enumerate()
+        {
+            let y = tree_rect.top() + 3.0 + i as f32 * row_h;
+            if y + row_h > tree_rect.bottom() - 2.0 {
+                break;
+            }
+            let indent = 20.0 + *depth as f32 * 18.0;
+            // Dotted connector lines.
+            if *depth > 0 {
+                let cx = tree_rect.left() + indent - 9.0;
+                let mut yy = y - row_h / 2.0;
+                while yy < y + row_h / 2.0 {
+                    tree_painter.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(cx, yy), egui::vec2(1.0, 1.0)),
+                        0.0,
+                        egui::Color32::from_gray(160),
+                    );
+                    yy += 2.0;
+                }
+                let mut xx = cx;
+                while xx < tree_rect.left() + indent + 2.0 {
+                    tree_painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(xx, y + row_h / 2.0),
+                            egui::vec2(1.0, 1.0),
+                        ),
+                        0.0,
+                        egui::Color32::from_gray(160),
+                    );
+                    xx += 2.0;
+                }
+            }
+            if *has_children {
+                let bxr = egui::Rect::from_min_size(
+                    egui::pos2(tree_rect.left() + indent - 13.0, y + 3.5),
+                    egui::vec2(9.0, 9.0),
+                );
+                tree_painter.rect_filled(bxr, 0.0, egui::Color32::WHITE);
+                tree_painter.rect_stroke(
+                    bxr,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140)),
+                    egui::StrokeKind::Inside,
+                );
+                tree_painter.text(
+                    bxr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if *expanded { "\u{2212}" } else { "+" },
+                    egui::FontId::proportional(8.0),
+                    ink,
+                );
+            }
+            tree_painter.text(
+                egui::pos2(tree_rect.left() + indent + 7.0, y + 8.0),
+                egui::Align2::CENTER_CENTER,
+                *glyph,
+                egui::FontId::proportional(13.0),
+                *col,
+            );
+            let selected = &self.explorer_dir == path;
+            let label_w = tree_painter
+                .layout_no_wrap(label.clone(), egui::FontId::proportional(11.0), ink)
+                .size()
+                .x;
+            if selected {
+                tree_painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(tree_rect.left() + indent + 15.0, y),
+                        egui::vec2(label_w + 4.0, row_h),
+                    ),
+                    0.0,
+                    sel_fill,
+                );
+            }
+            tree_painter.text(
+                egui::pos2(tree_rect.left() + indent + 17.0, y + 2.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(11.0),
+                if selected { egui::Color32::WHITE } else { ink },
+            );
+            let row_rect = egui::Rect::from_min_size(
+                egui::pos2(tree_rect.left() + 2.0, y),
+                egui::vec2(tree_rect.width() - 4.0, row_h),
+            );
+            if ui
+                .interact(
+                    row_rect,
+                    ui.id().with(("tree-row", i)),
+                    egui::Sense::click(),
+                )
+                .clicked()
+            {
+                self.explorer_dir = path.clone();
+            }
+        }
+        // File list: media in current folder (folders shown when the
+        // folder has no media, as in the Desktop capture).
         let mut entries: Vec<String> = std::fs::read_dir(&self.explorer_dir)
             .map(|rd| {
                 rd.flatten()
@@ -9777,291 +10185,186 @@ impl AlkaliApp {
             })
             .unwrap_or_default();
         entries.sort();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            egui::Frame::new()
-                .fill(if self.light_theme {
-                    egui::Color32::WHITE
-                } else {
-                    egui::Color32::from_gray(28)
-                })
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(186.0, body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_min_size(egui::vec2(186.0, body_h));
-                            egui::ScrollArea::vertical()
-                                .id_salt("explorer-tree")
-                                .max_height(body_h)
-                                .show(ui, |ui| {
-                                    let root = std::path::Path::new(&self.explorer_dir)
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| self.explorer_dir.clone());
-                                    for (label, path) in gui_parity::explorer_roots() {
-                                        if ui.selectable_label(self.explorer_dir == path.to_string_lossy(), &label).clicked() {
-                                            self.explorer_dir = path.to_string_lossy().into_owned();
-                                        }
-                                    }
-                                    for fav in self.explorer_favorites.clone() {
-                                        if ui.selectable_label(false, format!("★ {fav}")).clicked() {
-                                            self.explorer_dir = fav.clone();
-                                        }
-                                    }
-                                    ui.separator();
-                                    ui.label(format!("v {root}"));
-                                    if ui.selectable_label(false, "  ..").clicked() {
-                                        if let Some(parent) =
-                                            std::path::Path::new(&self.explorer_dir).parent()
-                                        {
-                                            self.explorer_dir =
-                                                parent.to_string_lossy().into_owned();
-                                        }
-                                    }
-                                    for dir in &dirs {
-                                        let name = std::path::Path::new(dir)
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_default();
-                                        if ui
-                                            .selectable_label(false, format!("  > {name}"))
-                                            .clicked()
-                                        {
-                                            self.explorer_dir = dir.clone();
-                                        }
-                                    }
-                                });
-                        },
-                    );
-                });
-            egui::Frame::new()
-                .fill(if self.light_theme {
-                    egui::Color32::WHITE
-                } else {
-                    egui::Color32::from_gray(28)
-                })
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2((avail.x - 198.0).max(200.0), body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_min_size(egui::vec2((avail.x - 198.0).max(200.0), body_h));
-                            egui::ScrollArea::vertical()
-                                .id_salt("explorer-files")
-                                .max_height(body_h)
-                                .show(ui, |ui| {
-                                    if entries.is_empty() {
-                                        ui.label(
-                                            "No audio/MIDI/video files here. Point Folder at your loops.",
-                                        );
-                                    }
-                                    for path in &entries {
-                                        let name = std::path::Path::new(path)
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| path.clone());
-                                        let resp = ui.selectable_label(
-                                            self.explorer_selected.as_deref() == Some(path)
-                                                || self.explorer_multi.contains(path),
-                                            format!("\u{25ce} {name}"),
-                                        );
-                                        resp.dnd_set_drag_payload(path.clone());
-                                        if resp.hovered() {
-                                            self.explorer_hover = Some(path.clone());
-                                            // Right-drag start: releasing
-                                            // over the timeline opens the
-                                            // drop-type menu.
-                                            if ui.input(|i| {
-                                                i.pointer.button_pressed(
-                                                    egui::PointerButton::Secondary,
-                                                )
-                                            }) {
-                                                if let Some(pos) =
-                                                    ui.input(|i| i.pointer.latest_pos())
-                                                {
-                                                    self.explorer_right_drag =
-                                                        Some((path.clone(), pos));
-                                                    self.explorer_selected =
-                                                        Some(path.clone());
-                                                }
-                                            }
-                                        }
-                                        if resp.secondary_clicked() {
-                                            self.explorer_selected = Some(path.clone());
-                                            if let Some(pos) = resp.interact_pointer_pos() {
-                                                self.ctx_menu = Some((CtxKind::Explorer, pos, 0, 0));
-                                            }
-                                        }
-                                        if resp.clicked() {
-                                            let mods = ui.input(|i| i.modifiers);
-                                            if mods.ctrl || mods.command {
-                                                if self.explorer_multi.contains(path) {
-                                                    self.explorer_multi.retain(|p| p != path);
-                                                } else {
-                                                    self.explorer_multi.push(path.clone());
-                                                }
-                                                self.explorer_selected = Some(path.clone());
-                                                if self.explorer_auto_preview {
-                                                    let paths = self.explorer_multi.clone();
-                                                    self.preview_media_multi(&paths);
-                                                }
-                                            } else if mods.shift {
-                                                // Range from current selection to here.
-                                                let anchor = self
-                                                    .explorer_selected
-                                                    .as_ref()
-                                                    .and_then(|sel| entries.iter().position(|e| e == sel))
-                                                    .unwrap_or(0);
-                                                let here = entries
-                                                    .iter()
-                                                    .position(|e| e == path)
-                                                    .unwrap_or(anchor);
-                                                let (lo, hi) =
-                                                    (anchor.min(here), anchor.max(here));
-                                                self.explorer_multi =
-                                                    entries[lo..=hi].to_vec();
-                                                self.explorer_selected = Some(path.clone());
-                                                if self.explorer_auto_preview {
-                                                    let paths = self.explorer_multi.clone();
-                                                    self.preview_media_multi(&paths);
-                                                }
-                                            } else {
-                                                self.explorer_multi = vec![path.clone()];
-                                                self.explorer_selected = Some(path.clone());
-                                                if self.explorer_auto_preview {
-                                                    self.preview_media(path);
-                                                }
-                                            }
-                                        }
-                                        if resp.double_clicked() {
-                                            self.explorer_selected = Some(path.clone());
-                                            self.add_media_track(path);
-                                        }
-                                    }
-                                });
-                        },
-                    );
-                });
-        });
-        if let Some(hover) = self.explorer_hover.clone() {
-            if Some(&hover) != self.explorer_selected.as_ref() {
-                if let Some(wav) = load_source(&hover) {
-                    ui.label(describe(&wav));
+        let show_folders = entries.is_empty();
+        let file_painter = painter.with_clip_rect(file_rect.shrink(2.0));
+        if show_folders {
+            for (i, (label, path)) in roots.iter().enumerate() {
+                let y = file_rect.top() + 3.0 + i as f32 * row_h;
+                if y + row_h > file_rect.bottom() - 2.0 {
+                    break;
+                }
+                file_painter.text(
+                    egui::pos2(file_rect.left() + 11.0, y + 8.0),
+                    egui::Align2::CENTER_CENTER,
+                    match label.as_str() {
+                        "This PC" => ph::MONITOR,
+                        "My Documents" => ph::FILE_TEXT,
+                        "Network" => ph::GLOBE_HEMISPHERE_WEST,
+                        "My Favorites" => ph::STAR,
+                        _ => ph::DESKTOP,
+                    },
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::from_rgb(70, 110, 160),
+                );
+                file_painter.text(
+                    egui::pos2(file_rect.left() + 21.0, y + 2.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    ink,
+                );
+                let row_rect = egui::Rect::from_min_size(
+                    egui::pos2(file_rect.left() + 2.0, y),
+                    egui::vec2(file_rect.width() - 4.0, row_h),
+                );
+                let resp = ui.interact(
+                    row_rect,
+                    ui.id().with(("file-root", i)),
+                    egui::Sense::click(),
+                );
+                if resp.double_clicked() || resp.clicked() {
+                    self.explorer_dir = path.to_string_lossy().into_owned();
                 }
             }
         }
-        // Info line + selected-file actions.
-        if let Some(path) = self.explorer_selected.clone() {
-            if is_video_path(&path) {
-                ui.horizontal(|ui| {
-                    ui.label("Video file (muted in mix, thumbnails on timeline)");
-                    if ui.button("Add video track").clicked() {
-                        let name = std::path::Path::new(&path)
-                            .file_stem()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Video".into());
-                        self.push_undo();
-                        let mut track = blank_track(&name, "video", [90, 140, 220]);
-                        track.source = path.clone();
-                        track.events = vec![Event::new(0.0, self.project_beats())];
-                        self.tracks.push(track);
-                        self.video_path = path.clone();
-                        self.status = "Video track added".into();
+        for (i, path) in entries.iter().enumerate() {
+            let y = file_rect.top() + 3.0 + i as f32 * row_h;
+            if y + row_h > file_rect.bottom() - 2.0 {
+                break;
+            }
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let stem = std::path::Path::new(path)
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone());
+            let lower = path.to_lowercase();
+            let is_midi = lower.ends_with(".mid") || lower.ends_with(".midi");
+            let selected = self.explorer_selected.as_deref() == Some(path.as_str())
+                || self.explorer_multi.contains(path);
+            // Small type icon: loop disc / MIDI keyboard.
+            file_painter.text(
+                egui::pos2(file_rect.left() + 11.0, y + 8.0),
+                egui::Align2::CENTER_CENTER,
+                if is_midi { ph::PIANO_KEYS } else { ph::RECORD },
+                egui::FontId::proportional(12.0),
+                if is_midi {
+                    egui::Color32::from_rgb(60, 100, 170)
+                } else {
+                    egui::Color32::from_rgb(150, 60, 60)
+                },
+            );
+            let label_w = file_painter
+                .layout_no_wrap(stem.clone(), egui::FontId::proportional(11.0), ink)
+                .size()
+                .x;
+            if selected {
+                file_painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(file_rect.left() + 19.0, y),
+                        egui::vec2(label_w + 4.0, row_h),
+                    ),
+                    0.0,
+                    sel_fill,
+                );
+            }
+            file_painter.text(
+                egui::pos2(file_rect.left() + 21.0, y + 2.0),
+                egui::Align2::LEFT_TOP,
+                &stem,
+                egui::FontId::proportional(11.0),
+                if selected { egui::Color32::WHITE } else { ink },
+            );
+            let row_rect = egui::Rect::from_min_size(
+                egui::pos2(file_rect.left() + 2.0, y),
+                egui::vec2(file_rect.width() - 4.0, row_h),
+            );
+            let resp = ui.interact(
+                row_rect,
+                ui.id().with(("file-row", i)),
+                egui::Sense::click_and_drag(),
+            );
+            resp.dnd_set_drag_payload(path.clone());
+            if resp.hovered() {
+                self.explorer_hover = Some(path.clone());
+                if ui.input(|inp| inp.pointer.button_pressed(egui::PointerButton::Secondary)) {
+                    if let Some(pos) = ui.input(|inp| inp.pointer.latest_pos()) {
+                        self.explorer_right_drag = Some((path.clone(), pos));
+                        self.explorer_selected = Some(path.clone());
                     }
-                });
-            } else if let Some(wav) = load_source(&path) {
-                ui.horizontal(|ui| {
-                    ui.label(describe(&wav));
-                    if (path.to_lowercase().ends_with(".mid") || path.to_lowercase().ends_with(".midi"))
-                        && ui.button("Add MIDI track").clicked() {
-                            if let Some(midi) = std::fs::read(&path).ok().and_then(|b| alkali_midi::parse_smf(&b)) {
-                                let name = std::path::Path::new(&path).file_stem()
-                                    .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "MIDI".into());
-                                let len = (midi.beats.ceil() as f32).clamp(4.0, TOTAL_BEATS);
-                                self.tracks.push(Track {
-                                    name, color: [240, 220, 120], muted: false, solo: false,
-                                    events: vec![Event::new(0.0, len)], source: path.clone(), volume: 0.5,
-                                    vol_env: vec![], pan_env: vec![], detected_bpm: midi.tempo_bpm,
-                                    beat_map: vec![], fx_cutoff: 18_000.0, fx_delay_mix: 0.0,
-                                    fx_reverb_mix: 0.0, bus_send: 0.0, kind: "midi".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, pitch_shift: 0.0, quick_fade: true, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![], plugin_chain_json: String::new(), synth_bank_msb: 0, synth_bank_lsb: 0, synth_program: 0, surround_center: 0.7, surround_smoothness: 1.0,
-                                });
-                                self.status = format!("MIDI track added: {} notes", midi.notes.len());
-                            }
-                        }
-                    if path.to_lowercase().ends_with(".acd")
-                        && ui.button("Import legacy project").clicked()
-                    {
-                        self.load_legacy_project(&path, false);
+                }
+            }
+            if resp.secondary_clicked() {
+                self.explorer_selected = Some(path.clone());
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    self.ctx_menu = Some((CtxKind::Explorer, pos, 0, 0));
+                }
+            }
+            if resp.clicked() {
+                let mods = ui.input(|inp| inp.modifiers);
+                if mods.ctrl || mods.command {
+                    if self.explorer_multi.contains(path) {
+                        self.explorer_multi.retain(|p| p != path);
+                    } else {
+                        self.explorer_multi.push(path.clone());
                     }
-                    let preview_clicked = ui.button("Preview in tempo/key").clicked();
-                    if preview_clicked && self.explorer_multi.len() > 1 {
+                    self.explorer_selected = Some(path.clone());
+                    if self.explorer_auto_preview {
                         let paths = self.explorer_multi.clone();
                         self.preview_media_multi(&paths);
-                    } else if preview_clicked {
-                        let root = wav.loop_meta.as_ref().and_then(|m| m.meta.root_note);
-                        let mut shift = self.key_shift;
-                        if let Some(root) = root {
-                            let diff = (self.key_root - root as i32).rem_euclid(12);
-                            shift += (if diff > 6 { diff - 12 } else { diff }) as f64;
-                        }
-                        let conformed = conform(&wav, self.bpm, shift);
-                        let frames = conformed.frames();
-                        let mut mixer = alkali_engine::BlockMixer::new(SR);
-                        mixer.loop_region = Some((0, frames));
-                        mixer.add_track(alkali_engine::MixTrack::new(
-                            std::sync::Arc::from(conformed.samples.into_boxed_slice()),
-                        ));
-                        self.play_offset_beat = 0.0;
-                        match alkali_engine::StreamingPlayer::start_mixer_with_settings_ring(&self.ext.device.to_engine(), self.ring_frames(), mixer, 0) {
-                            Ok(p) => { self.player = Some(p); self.player_is_preview = true; self.status = "Previewing loop (Space stops)".into(); }
-                            Err(e) => self.status = format!("Preview unavailable: {e}"),
-                        }
                     }
-                    if ui.button("Add as track").clicked() {
-                        let name = std::path::Path::new(&path).file_stem()
-                            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Loop".into());
-                        let colors = [[220,170,80],[190,110,220],[90,200,200],[220,110,150]];
-                        let color = colors[self.tracks.len() % colors.len()];
-                        let beats = wav.loop_meta.as_ref()
-                            .map(|m| m.meta.beats as f32).unwrap_or(LOOP_BEATS);
-                        let kind = self.dialog_state.prefs.classify_import(wav.duration_seconds() as f32).kind_str().to_string();
-                        self.tracks.push(Track {
-                            name, color, muted: false, solo: false,
-                            events: vec![Event::new(0.0, beats)], source: path.clone(), volume: 0.5, vol_env: vec![], pan_env: vec![], detected_bpm: None, beat_map: vec![], fx_cutoff: 18_000.0, fx_delay_mix: 0.0, fx_reverb_mix: 0.0, bus_send: 0.0, kind, root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, pitch_shift: 0.0, quick_fade: true, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: beats, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![], plugin_chain_json: String::new(), synth_bank_msb: 0, synth_bank_lsb: 0, synth_program: 0, surround_center: 0.7, surround_smoothness: 1.0,
-                        });
-                        self.status = "Track added — paint it in".into();
+                } else if mods.shift {
+                    let anchor = self
+                        .explorer_selected
+                        .as_ref()
+                        .and_then(|sel| entries.iter().position(|e| e == sel))
+                        .unwrap_or(0);
+                    let here = entries.iter().position(|e| e == path).unwrap_or(anchor);
+                    let (lo, hi) = (anchor.min(here), anchor.max(here));
+                    self.explorer_multi = entries[lo..=hi].to_vec();
+                    self.explorer_selected = Some(path.clone());
+                    if self.explorer_auto_preview {
+                        let paths = self.explorer_multi.clone();
+                        self.preview_media_multi(&paths);
                     }
-                    if ui.button("Beat Map Wizard...").clicked() {
-                        self.open_beat_map_wizard_file(&path);
+                } else {
+                    self.explorer_multi = vec![path.clone()];
+                    self.explorer_selected = Some(path.clone());
+                    if self.explorer_auto_preview {
+                        self.preview_media(path);
                     }
-                    if ui.button("Beat-map + add").clicked() {
-                        match beat_map(&wav) {
-                            Some((bpm, sure, beats)) => {
-                                let name = std::path::Path::new(&path).file_stem()
-                                    .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "BeatMapped".into());
-                                let colors = [[220,170,80],[190,110,220],[90,200,200],[220,110,150]];
-                                let color = colors[self.tracks.len() % colors.len()];
-                                let n_beats = beats.len();
-                                self.tracks.push(Track {
-                                    name, color, muted: false, solo: false,
-                                    events: vec![Event::new(0.0, LOOP_BEATS)], source: path.clone(), volume: 0.5,
-                                    vol_env: vec![], pan_env: vec![],
-                                    detected_bpm: Some(bpm), beat_map: beats, fx_cutoff: 18_000.0, fx_delay_mix: 0.0, fx_reverb_mix: 0.0, bus_send: 0.0, kind: "loop".into(), root_note: None, plugin_path: String::new(), plugin_id: String::new(), surround_x: 0.0, surround_y: -1.0, auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, pitch_shift: 0.0, quick_fade: true, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![], plugin_chain_json: String::new(), synth_bank_msb: 0, synth_bank_lsb: 0, synth_program: 0, surround_center: 0.7, surround_smoothness: 1.0,
-                                });
-                                self.status = format!(
-                                    "BeatMapped: {bpm:.1} BPM (confidence {sure:.2}), {n_beats} beats — will stretch to project tempo");
-                            }
-                            None => self.status = "Beat mapping found no steady beat in that file".into(),
-                        }
-                    }
-                });
+                }
+            }
+            if resp.double_clicked() {
+                self.explorer_selected = Some(path.clone());
+                self.add_media_track(path);
             }
         }
-        if self.explorer_selected.is_none() {
-            ui.label("Select a media file to preview or add it as a track.");
+        // Info line under the file pane.
+        let info_path = self
+            .explorer_hover
+            .clone()
+            .filter(|h| Some(h) != self.explorer_selected.as_ref())
+            .or_else(|| self.explorer_selected.clone());
+        if let Some(path) = info_path {
+            let info = if is_video_path(&path) {
+                "Video".to_string()
+            } else if let Some(wav) = load_source(&path) {
+                describe(&wav)
+            } else {
+                String::new()
+            };
+            if !info.is_empty() {
+                painter.text(
+                    egui::pos2(file_rect.left(), file_rect.bottom() + 3.0),
+                    egui::Align2::LEFT_TOP,
+                    info,
+                    egui::FontId::proportional(11.0),
+                    ink,
+                );
+            }
         }
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
@@ -11278,57 +11581,46 @@ impl eframe::App for AlkaliApp {
         if self.current_track < self.tracks.len() && self.tracks[self.current_track].kind == "midi"
         {
             egui::Panel::bottom("piano-roll")
-                .exact_size(self.piano.total_height() + 64.0)
+                .exact_size(self.piano.total_height() + 28.0)
                 .show_inside(root_ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.heading("Piano roll");
-                        if ui.button("Quantize 1/4").clicked() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Track: {}", self.current_track + 1));
+                        if tool_btn(ui, ph::MAGNET, "Quantize 1/4", false, true, 20.0) {
                             self.push_undo();
                             for n in &mut self.tracks[self.current_track].step_notes {
                                 n.beat = (n.beat / 0.25).round() * 0.25;
                             }
                             self.status = "Quantized step notes to 0.25 beats".into();
                         }
-                        if ui.button("Transpose +1").clicked() {
+                        if tool_btn(ui, ph::ARROW_UP, "Transpose +1", false, true, 20.0) {
                             self.push_undo();
                             for n in &mut self.tracks[self.current_track].step_notes {
                                 n.pitch = n.pitch.saturating_add(1).min(127);
                             }
                         }
-                        if ui.button("Transpose -1").clicked() {
+                        if tool_btn(ui, ph::ARROW_DOWN, "Transpose -1", false, true, 20.0) {
                             self.push_undo();
                             for n in &mut self.tracks[self.current_track].step_notes {
                                 n.pitch = n.pitch.saturating_sub(1);
                             }
                         }
-                        if ui.button("Velocity x1.25").clicked() {
+                        if tool_btn(ui, ph::GAUGE, "Velocity x1.25", false, true, 20.0) {
                             self.push_undo();
                             for n in &mut self.tracks[self.current_track].step_notes {
                                 n.velocity =
                                     ((n.velocity as f32 * 1.25).round() as u8).clamp(1, 127);
                             }
                         }
-                        if ui.button("Velocity x0.8").clicked() {
-                            self.push_undo();
-                            for n in &mut self.tracks[self.current_track].step_notes {
-                                n.velocity =
-                                    ((n.velocity as f32 * 0.8).round() as u8).clamp(1, 127);
-                            }
-                        }
-                        if ui.button("Step Record...").clicked() {
+                        if tool_btn(ui, ph::RECORD, "Step Record...", false, true, 20.0) {
                             self.show_step_record = true;
                         }
-                        ui.toggle_value(
-                            &mut self.tracks[self.current_track].armed,
-                            "Arm (live MIDI)",
-                        );
                     });
                     // Full piano roll (gui_piano_step): convert step_notes,
                     // edit in place, write back with undo.
                     if self.piano_track != Some(self.current_track) {
                         self.piano_track = Some(self.current_track);
                         self.piano.set_range_around(60, 24);
-                        self.piano.row_height = 9.0;
+                        self.piano.row_height = 13.0;
                         self.piano.selected = self.selected_note;
                     }
                     self.piano.beats_per_bar = self.per_bar() as u32;
@@ -11382,38 +11674,6 @@ impl eframe::App for AlkaliApp {
                                 length: n.length,
                             })
                             .collect();
-                    }
-                    // MIDI file notes (read-only reference).
-                    let midi = std::fs::read(&self.tracks[self.current_track].source)
-                        .ok()
-                        .and_then(|b| alkali_midi::parse_smf(&b));
-                    ui.label(format!(
-                        "{} step notes{}",
-                        self.tracks[self.current_track].step_notes.len(),
-                        midi.as_ref()
-                            .map(|m| format!(
-                                ", {} file notes, {} non-note events",
-                                m.notes.len(),
-                                m.events.len()
-                            ))
-                            .unwrap_or_default()
-                    ));
-                    if let Some(midi) = &midi {
-                        egui::ScrollArea::vertical()
-                            .max_height(56.0)
-                            .id_salt("piano-midi-file")
-                            .show(ui, |ui| {
-                                for note in midi.notes.iter().take(64) {
-                                    ui.monospace(format!(
-                                        "beat {:6.2}  pitch {:3}  len {:.2}  vel {}  ch {}",
-                                        note.start_beat,
-                                        note.pitch,
-                                        note.length_beats,
-                                        note.velocity,
-                                        note.channel
-                                    ));
-                                }
-                            });
                     }
                 });
         }
@@ -11575,10 +11835,10 @@ impl eframe::App for AlkaliApp {
                     panel_bg,
                 );
                 painter.text(
-                    egui::pos2(rect.left() + 8.0, rect.top() + 7.0),
+                    egui::pos2(rect.left() + 10.0, rect.top() + 6.0),
                     egui::Align2::LEFT_TOP,
                     fmt_time(secs),
-                    egui::FontId::proportional(22.0),
+                    bold_font(20.0),
                     ink,
                 );
                 if self.goto_focus {
@@ -11623,14 +11883,14 @@ impl eframe::App for AlkaliApp {
                     }
                 } else {
                     painter.text(
-                        egui::pos2(rect.left() + 168.0, rect.top() + 9.0),
+                        egui::pos2(rect.left() + 172.0, rect.top() + 8.0),
                         egui::Align2::LEFT_TOP,
                         if self.show_timecode {
                             self.ruler_readout_c(beat)
                         } else {
                             fmt_pos(beat, self.time_sig_num, self.time_sig_den)
                         },
-                        egui::FontId::proportional(16.0),
+                        bold_font(16.0),
                         ink,
                     );
                 }
@@ -11734,7 +11994,7 @@ impl eframe::App for AlkaliApp {
                         }
                         let x = grid_x + (b as f32 - view_start) * px_per_beat;
                         let is_bar = (b as f32) % per_bar == 0.0;
-                        let tick_h = if is_bar { 7.0 } else { 4.0 };
+                        let tick_h = if is_bar { 6.0 } else { 3.0 };
                         painter.line_segment(
                             [
                                 egui::pos2(x, ruler.bottom() - tick_h),
@@ -11759,7 +12019,7 @@ impl eframe::App for AlkaliApp {
                                 } else {
                                     format!("{}.1", bar_no + 1)
                                 },
-                                egui::FontId::proportional(10.0),
+                                egui::FontId::proportional(9.0),
                                 ink,
                             );
                         }
@@ -12020,6 +12280,16 @@ impl eframe::App for AlkaliApp {
                         if name.len() < track.name.len() {
                             name.push_str("..");
                         }
+                        if selected_track {
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(name_x - 2.0, y + 2.0),
+                                    egui::vec2(name_w, 16.0),
+                                ),
+                                0.0,
+                                egui::Color32::WHITE,
+                            );
+                        }
                         painter.text(
                             egui::pos2(name_x, y + 4.0),
                             egui::Align2::LEFT_TOP,
@@ -12119,8 +12389,8 @@ impl eframe::App for AlkaliApp {
                     painter.text(
                         mute_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        ph::SPEAKER_X,
-                        egui::FontId::proportional(12.0),
+                        ph::PROHIBIT,
+                        egui::FontId::proportional(13.0),
                         if track.muted {
                             egui::Color32::from_rgb(255, 255, 0)
                         } else {
@@ -12180,12 +12450,16 @@ impl eframe::App for AlkaliApp {
                                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
                         );
                         let mode_label = ["Vol:", "Pan:", "Bus:"][mode as usize];
-                        egui::ComboBox::from_id_salt(("fader-mode", ti))
-                            .selected_text(mode_label)
-                            .width(44.0)
-                            .show_ui(&mut mode_ui, |ui| {
+                        mode_ui
+                            .menu_button(format!("{} {mode_label}", ph::CARET_DOWN), |ui| {
                                 for (m, label) in [(0u8, "Vol:"), (1, "Pan:"), (2, "Bus:")] {
-                                    ui.selectable_value(&mut self.fader_modes[ti], m, label);
+                                    if ui
+                                        .selectable_label(self.fader_modes[ti] == m, label)
+                                        .clicked()
+                                    {
+                                        self.fader_modes[ti] = m;
+                                        ui.close();
+                                    }
                                 }
                             })
                             .response
@@ -12216,7 +12490,7 @@ impl eframe::App for AlkaliApp {
                                 egui::pos2(rect.left() + 150.0, y + 33.0),
                                 egui::pos2(rect.left() + 246.0, y + 33.0),
                             ],
-                            egui::Stroke::new(2.0_f32, egui::Color32::from_gray(170)),
+                            egui::Stroke::new(4.0_f32, egui::Color32::from_rgb(208, 208, 208)),
                         );
                         let mut slider_ui = ui.new_child(
                             egui::UiBuilder::new()
@@ -12541,7 +12815,7 @@ impl eframe::App for AlkaliApp {
                         );
                     }
                 }
-                let painter = painter.with_clip_rect(rect);
+                let painter = ui.painter_at(rect);
                 // --- Master row above transport ---
                 painter.rect_filled(
                     egui::Rect::from_min_size(
@@ -12598,8 +12872,8 @@ impl eframe::App for AlkaliApp {
                 painter.text(
                     m_mute.center(),
                     egui::Align2::CENTER_CENTER,
-                    ph::SPEAKER_X,
-                    egui::FontId::proportional(12.0),
+                    ph::PROHIBIT,
+                    egui::FontId::proportional(13.0),
                     if self.master_muted {
                         egui::Color32::from_rgb(255, 255, 0)
                     } else {
@@ -13003,6 +13277,27 @@ pub fn run() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "liberation".into(),
+                std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+                    "../assets/LiberationSans-Regular.ttf"
+                ))),
+            );
+            fonts.font_data.insert(
+                "liberation-bold".into(),
+                std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+                    "../assets/LiberationSans-Bold.ttf"
+                ))),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "liberation".into());
+            fonts.families.insert(
+                egui::FontFamily::Name("bold".into()),
+                vec!["liberation-bold".into(), "liberation".into()],
+            );
             egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
             cc.egui_ctx.set_fonts(fonts);
             let mut app = AlkaliApp::default();
@@ -13063,6 +13358,24 @@ pub fn run() -> eframe::Result<()> {
                     app.dock_open[0] = true;
                 }
                 Some("step") => app.show_step_record = true,
+                Some("explorer") => {
+                    if let Ok(dir) = std::env::var("ALKALI_DEMO_DIR") {
+                        app.explorer_dir = dir;
+                    }
+                    let mut files: Vec<String> = std::fs::read_dir(&app.explorer_dir)
+                        .map(|rd| {
+                            rd.flatten()
+                                .map(|e| e.path().to_string_lossy().into_owned())
+                                .filter(|p| is_explorer_media(p))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    files.sort();
+                    if let Some(first) = files.first() {
+                        app.explorer_selected = Some(first.clone());
+                        app.explorer_multi = vec![first.clone()];
+                    }
+                }
                 _ => {}
             }
             Ok(Box::new(app))
@@ -13381,7 +13694,7 @@ mod tests {
         };
         assert_eq!(
             describe(&tagged),
-            "Audio, Loop, 8 beats at 120.0 BPM, root note 45"
+            "Audio: Loop, 8 beats at 120.0 BPM, Root note: A2, 44,100 Hz, 16 Bit, Stereo, Uncompressed"
         );
         let untagged = Wav {
             sample_rate: 44_100,
@@ -13389,7 +13702,10 @@ mod tests {
             samples: vec![0.0; 44_100],
             loop_meta: None,
         };
-        assert_eq!(describe(&untagged), "Audio, no loop-metadata chunk, 0.50s");
+        assert_eq!(
+            describe(&untagged),
+            "Audio: 0.50 seconds, 44,100 Hz, 16 Bit, Stereo, Uncompressed"
+        );
     }
 
     #[test]

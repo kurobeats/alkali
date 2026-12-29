@@ -3504,7 +3504,7 @@ impl AlkaliApp {
         egui::Window::new("Plug-In Chooser")
             .open(&mut open)
             .default_pos([420.0, 160.0])
-            .default_size([820.0, 500.0])
+            .default_size([1285.0, 670.0])
             .show(ctx, |ui| {
                 actions = plugin_chooser_ui(ui, &mut self.ext.full_c.plugin_chooser);
             });
@@ -3588,7 +3588,7 @@ impl AlkaliApp {
         egui::Window::new("Soft Synth Properties")
             .open(&mut open)
             .default_pos([560.0, 120.0])
-            .default_size([600.0, 640.0])
+            .default_size([485.0, 340.0])
             .show(ctx, |ui| self.soft_synth_body_c(ui));
         if !open {
             self.show_synth = false;
@@ -3646,7 +3646,7 @@ impl AlkaliApp {
         egui::Window::new("Surround Panner")
             .open(&mut open)
             .default_pos([640.0, 180.0])
-            .default_size([520.0, 560.0])
+            .default_size([270.0, 400.0])
             .show(ctx, |ui| self.surround_body_c(ui));
         if !open {
             self.show_surround = false;

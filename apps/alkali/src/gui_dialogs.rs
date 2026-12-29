@@ -31,7 +31,6 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke, Ui};
-use egui_phosphor::regular as ph;
 use serde::{Deserialize, Serialize};
 
 /// Dialog / panel background grey.
@@ -52,7 +51,7 @@ pub fn dialog_frame() -> Frame {
         .fill(DIALOG_GREY)
         .stroke(Stroke::new(1.0_f32, BORDER_GREY))
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
 }
 
 /// Frame for an inset white field / list area inside a dialog.
@@ -61,7 +60,7 @@ pub fn field_frame() -> Frame {
         .fill(FIELD_WHITE)
         .stroke(Stroke::new(1.0_f32, BORDER_GREY))
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::same(4))
+        .inner_margin(Margin::symmetric(4, 3))
 }
 
 /// Frame for a labelled group box on the dialog grey.
@@ -70,7 +69,56 @@ pub fn group_frame() -> Frame {
         .fill(DIALOG_GREY)
         .stroke(Stroke::new(1.0_f32, BORDER_GREY))
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::same(6))
+        .inner_margin(Margin::symmetric(8, 7))
+}
+
+/// Sunken (inset) frame: dark top/left edge, white bottom/right
+/// edge over the 1px grey border, as on the reference list boxes,
+/// tab pages and description fields. `fill` is white for fields and
+/// dialog grey for tab pages / group boxes.
+fn sunken<R>(
+    ui: &mut Ui,
+    fill: Color32,
+    margin: Margin,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(margin)
+        .show(ui, add_contents);
+    let r = resp.response.rect;
+    let painter = ui.painter();
+    let dark = Stroke::new(1.0_f32, Color32::from_gray(128));
+    let light = Stroke::new(1.0_f32, FIELD_WHITE);
+    painter.line_segment([r.left_top(), r.right_top()], dark);
+    painter.line_segment([r.left_top(), r.left_bottom()], dark);
+    painter.line_segment(
+        [
+            egui::pos2(r.left(), r.bottom() - 1.0),
+            egui::pos2(r.right(), r.bottom() - 1.0),
+        ],
+        light,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(r.right() - 1.0, r.top()),
+            egui::pos2(r.right() - 1.0, r.bottom()),
+        ],
+        light,
+    );
+    resp
+}
+
+/// White sunken list/field area (see [`sunken`]).
+fn sunken_field<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    sunken(ui, FIELD_WHITE, Margin::symmetric(4, 3), add_contents)
+}
+
+/// Grey sunken tab-page / group area (see [`sunken`]).
+fn sunken_group<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    sunken(ui, DIALOG_GREY, Margin::symmetric(8, 7), add_contents)
 }
 
 /// The classic light [`egui::Visuals`] used inside every dialog here:
@@ -83,7 +131,7 @@ pub fn classic_light_visuals() -> egui::Visuals {
     v.faint_bg_color = Color32::from_rgb(232, 232, 232);
     v.code_bg_color = FIELD_WHITE;
     v.override_text_color = Some(TEXT_BLACK);
-    v.weak_text_color = Some(Color32::from_gray(90));
+    v.weak_text_color = Some(Color32::from_gray(128));
     v.selection.bg_fill = SELECTION_BLUE;
     v.selection.stroke = Stroke::new(1.0_f32, TEXT_BLACK);
     v.window_stroke = Stroke::new(1.0_f32, BORDER_GREY);
@@ -108,11 +156,12 @@ pub fn classic_light_visuals() -> egui::Visuals {
     v.widgets.inactive.bg_fill = DIALOG_GREY;
     v.widgets.inactive.weak_bg_fill = DIALOG_GREY;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_GREY);
-    v.widgets.hovered.bg_fill = FIELD_WHITE;
-    v.widgets.hovered.weak_bg_fill = FIELD_WHITE;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(120));
-    v.widgets.active.bg_fill = SELECTION_BLUE;
-    v.widgets.active.weak_bg_fill = SELECTION_BLUE;
+    // Classic buttons do not whiten on hover; only the border darkens.
+    v.widgets.hovered.bg_fill = DIALOG_GREY;
+    v.widgets.hovered.weak_bg_fill = DIALOG_GREY;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(90));
+    v.widgets.active.bg_fill = Color32::from_rgb(228, 228, 228);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(228, 228, 228);
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(90));
     v.widgets.open.bg_fill = FIELD_WHITE;
     v.widgets.open.weak_bg_fill = FIELD_WHITE;
@@ -127,22 +176,146 @@ pub fn classic_light_visuals() -> egui::Visuals {
 pub fn style_dialog_ui(ui: &mut Ui) {
     let style = ui.style_mut();
     style.visuals = classic_light_visuals();
-    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-    style.spacing.button_padding = egui::vec2(6.0, 2.0);
-    style.spacing.interact_size = egui::vec2(20.0, 18.0);
+    // Reference dialogs are Tahoma/MS Sans Serif 8pt: 11px text,
+    // ~17px checkbox/radio row pitch, 21px fields and combos.
+    for (id, size) in [
+        (egui::TextStyle::Small, 11.0),
+        (egui::TextStyle::Body, 11.0),
+        (egui::TextStyle::Button, 11.0),
+        (egui::TextStyle::Monospace, 11.0),
+        (egui::TextStyle::Heading, 14.0),
+    ] {
+        let mono = id == egui::TextStyle::Monospace;
+        style.text_styles.insert(
+            id,
+            egui::FontId::new(
+                size,
+                if mono {
+                    egui::FontFamily::Monospace
+                } else {
+                    egui::FontFamily::Proportional
+                },
+            ),
+        );
+    }
+    style.spacing.item_spacing = egui::vec2(4.0, 3.0);
+    style.spacing.button_padding = egui::vec2(4.0, 2.0);
+    style.spacing.interact_size = egui::vec2(20.0, 21.0);
     style.spacing.combo_width = 180.0;
-    style.spacing.slider_width = 160.0;
+    style.spacing.slider_width = 120.0;
     style.spacing.slider_rail_height = 4.0;
     style.spacing.indent = 14.0;
+    style.spacing.icon_width = 13.0;
+    style.spacing.icon_spacing = 4.0;
 }
 
-/// A classic push-button, minimum 75x23 like the reference dialogs.
-fn dialog_button(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(label)
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(egui::vec2(75.0, 23.0)),
+/// A classic push-button, minimum 75x23 like the reference dialogs
+/// (OK/Cancel/Apply/Browse.../Default All are all 75x23 there).
+pub(crate) fn dialog_button(ui: &mut Ui, label: &str) -> egui::Response {
+    dialog_button_enabled(ui, true, label)
+}
+
+/// [`dialog_button`] with an enabled flag (disabled buttons keep the
+/// grey face and grey text, e.g. Apply / Start in the captures).
+pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> egui::Response {
+    // Allocate the exact 75x23 (or wider for long labels) rect and
+    // centre the text in it; a plain Button left-aligns its text
+    // inside vertical layouts, unlike the reference buttons.
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(11.0),
+            TEXT_BLACK,
+        )
+        .size()
+        .x;
+    let size = egui::vec2((text_w + 16.0).max(75.0), 23.0);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+        |ui| {
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(egui::RichText::new(label).size(11.0))
+                    .fill(DIALOG_GREY)
+                    .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+                    .corner_radius(CornerRadius::ZERO)
+                    .min_size(size),
+            )
+        },
     )
+    .inner
+}
+
+/// Classic tab strip: 20px tabs sharing 1px borders, the selected
+/// tab 22px, white, and merging into the sunken page below it.
+/// Returns the index clicked this frame, if any.
+pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (i, label) in labels.iter().enumerate() {
+            let active = i == selected;
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(
+                    label.to_string(),
+                    egui::FontId::proportional(11.0),
+                    TEXT_BLACK,
+                )
+                .size()
+                .x;
+            let size = egui::vec2(text_w + 14.0, if active { 22.0 } else { 20.0 });
+            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+            // Inactive tabs sit 2px lower so the active tab stands proud.
+            let rect = if active {
+                rect
+            } else {
+                rect.translate(egui::vec2(0.0, 2.0))
+            };
+            let painter = ui.painter();
+            painter.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                if active { FIELD_WHITE } else { DIALOG_GREY },
+            );
+            let border = Stroke::new(1.0_f32, BORDER_GREY);
+            painter.line_segment([rect.left_top(), rect.right_top()], border);
+            painter.line_segment([rect.left_top(), rect.left_bottom()], border);
+            painter.line_segment([rect.right_top(), rect.right_bottom()], border);
+            if !active {
+                painter.line_segment([rect.left_bottom(), rect.right_bottom()], border);
+            }
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(11.0),
+                TEXT_BLACK,
+            );
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+        }
+    });
+    clicked
+}
+
+/// Bottom-right OK/Cancel(/Apply) row: buttons are laid out
+/// right-to-left, so pass labels in visual left-to-right order and
+/// the returned flags follow the same order.
+fn bottom_right_buttons<const N: usize>(ui: &mut Ui, labels: [&str; N]) -> [bool; N] {
+    let mut clicked = [false; N];
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for i in (0..N).rev() {
+            if dialog_button(ui, labels[i]).clicked() {
+                clicked[i] = true;
+            }
+        }
+    });
+    clicked
 }
 
 /// White single-line text field of the given width.
@@ -150,6 +323,7 @@ fn text_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(text)
             .desired_width(width)
+            .min_size(egui::vec2(width, 21.0))
             .background_color(FIELD_WHITE),
     )
 }
@@ -170,6 +344,10 @@ fn combo_str(
         .unwrap_or(value.as_str())
         .to_string();
     let mut changed = false;
+    ui.style_mut().visuals.widgets.inactive.bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.hovered.bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = FIELD_WHITE;
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
         .width(width)
@@ -180,7 +358,32 @@ fn combo_str(
                 }
             }
         });
+    ui.style_mut().visuals.widgets.inactive.bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.hovered.bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = DIALOG_GREY;
     changed
+}
+
+/// Combo box editing an `i32` from fixed values, white-faced like
+/// [`combo_str`]. Returns true when the value changed.
+fn combo_i32(ui: &mut Ui, id: &str, value: &mut i32, options: &[i32], width: f32) -> bool {
+    let mut text = value.to_string();
+    let pairs: Vec<(String, String)> = options
+        .iter()
+        .map(|o| (o.to_string(), o.to_string()))
+        .collect();
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    if combo_str(ui, id, &mut text, &refs, width) {
+        if let Ok(v) = text.parse() {
+            *value = v;
+            return true;
+        }
+    }
+    false
 }
 
 /// Combo box editing a `String` where value and label are the same.
@@ -203,6 +406,8 @@ fn dialog_window<'a>(
         .collapsible(false)
         .resizable(false)
         .default_width(width)
+        .min_width(width)
+        .max_width(width)
         .frame(dialog_frame());
     if modal {
         window = window
@@ -287,66 +492,34 @@ pub fn show_event_properties(
         return false;
     }
     let mut changed = false;
-    let mut close = false;
-    dialog_window("Event Properties", open, 340.0, false).show(ctx, |ui| {
+    // Reference 22: a small floating window (~230x182) with just the
+    // track name, Start offset, Pitch shift and the quick-fade
+    // checkbox; no separator and no Close button (title-bar X only).
+    // The remaining fields are superset wiring, folded away by
+    // default under "More".
+    dialog_window("Event Properties", open, 264.0, false).show(ctx, |ui| {
         style_dialog_ui(ui);
-        ui.horizontal(|ui| {
-            ui.strong(format!(
-                "{}  (event {})",
-                if state.track_name.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(if state.track_name.is_empty() {
                     "(unnamed track)"
                 } else {
                     state.track_name.as_str()
-                },
-                state.event_index + 1
-            ));
-        });
-        ui.separator();
+                })
+                .size(13.0)
+                .strong(),
+            )
+            .truncate(),
+        );
+        ui.add_space(10.0);
         egui::Grid::new("event-props-grid")
             .num_columns(2)
-            .spacing([8.0, 4.0])
+            .spacing([8.0, 12.0])
             .show(ui, |ui| {
-                ui.label("Track type:");
-                changed |= combo_str(
-                    ui,
-                    "event-track-kind",
-                    &mut state.track_kind,
-                    &[
-                        ("loop", "Loop"),
-                        ("oneshot", "One-shot"),
-                        ("beatmapped", "Tempo-mapped"),
-                        ("midi", "MIDI"),
-                        ("bus", "Bus"),
-                    ],
-                    150.0,
-                );
-                ui.end_row();
-
-                ui.label("Start (beats):");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut state.start)
-                            .range(0.0..=1_000_000.0)
-                            .speed(0.25)
-                            .fixed_decimals(3),
-                    )
-                    .changed();
-                ui.end_row();
-
-                ui.label("Length (beats):");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut state.length)
-                            .range(0.001..=1_000_000.0)
-                            .speed(0.25)
-                            .fixed_decimals(3),
-                    )
-                    .changed();
-                ui.end_row();
-
                 ui.label("Start offset (samples):");
                 changed |= ui
-                    .add(
+                    .add_sized(
+                        [85.0, 21.0],
                         egui::DragValue::new(&mut state.source_start_samples)
                             .range(0..=i64::MAX)
                             .speed(16.0),
@@ -356,7 +529,8 @@ pub fn show_event_properties(
 
                 ui.label("Pitch shift (semitones):");
                 changed |= ui
-                    .add(
+                    .add_sized(
+                        [85.0, 21.0],
                         egui::DragValue::new(&mut state.pitch_semitones)
                             .range(-24.0..=24.0)
                             .speed(0.01)
@@ -364,66 +538,103 @@ pub fn show_event_properties(
                     )
                     .changed();
                 ui.end_row();
-
-                ui.label("Gain (dB):");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut state.gain_db)
-                            .range(-60.0..=12.0)
-                            .speed(0.1)
-                            .fixed_decimals(1),
-                    )
-                    .changed();
-                ui.end_row();
-
-                ui.label("Root note:");
-                changed |= combo_plain(
-                    ui,
-                    "event-root-note",
-                    &mut state.root_note,
-                    &[
-                        "None", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-                    ],
-                    150.0,
-                );
-                ui.end_row();
-
-                ui.label("Media tempo (BPM):");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut state.tempo_bpm)
-                            .range(0.0..=400.0)
-                            .speed(0.1)
-                            .fixed_decimals(3),
-                    )
-                    .changed();
-                ui.end_row();
-
-                ui.label("Media beats:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut state.beats)
-                            .range(0.0..=1024.0)
-                            .speed(0.25)
-                            .fixed_decimals(2),
-                    )
-                    .changed();
-                ui.end_row();
             });
-        ui.add_space(4.0);
+        ui.add_space(12.0);
         changed |= ui
             .checkbox(&mut state.quick_fade, "Quick fade edges to prevent clicks")
             .changed();
-        ui.separator();
-        ui.horizontal(|ui| {
-            if dialog_button(ui, "Close").clicked() {
-                close = true;
-            }
-        });
+        egui::CollapsingHeader::new("More")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new("event-props-more-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Track type:");
+                        changed |= combo_str(
+                            ui,
+                            "event-track-kind",
+                            &mut state.track_kind,
+                            &[
+                                ("loop", "Loop"),
+                                ("oneshot", "One-shot"),
+                                ("beatmapped", "Tempo-mapped"),
+                                ("midi", "MIDI"),
+                                ("bus", "Bus"),
+                            ],
+                            120.0,
+                        );
+                        ui.end_row();
+                        ui.label("Start (beats):");
+                        changed |= ui
+                            .add_sized(
+                                [85.0, 21.0],
+                                egui::DragValue::new(&mut state.start)
+                                    .range(0.0..=1_000_000.0)
+                                    .speed(0.25)
+                                    .fixed_decimals(3),
+                            )
+                            .changed();
+                        ui.end_row();
+                        ui.label("Length (beats):");
+                        changed |= ui
+                            .add_sized(
+                                [85.0, 21.0],
+                                egui::DragValue::new(&mut state.length)
+                                    .range(0.001..=1_000_000.0)
+                                    .speed(0.25)
+                                    .fixed_decimals(3),
+                            )
+                            .changed();
+                        ui.end_row();
+                        ui.label("Gain (dB):");
+                        changed |= ui
+                            .add_sized(
+                                [85.0, 21.0],
+                                egui::DragValue::new(&mut state.gain_db)
+                                    .range(-60.0..=12.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(1),
+                            )
+                            .changed();
+                        ui.end_row();
+                        ui.label("Root note:");
+                        changed |= combo_plain(
+                            ui,
+                            "event-root-note",
+                            &mut state.root_note,
+                            &[
+                                "None", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#",
+                                "B",
+                            ],
+                            120.0,
+                        );
+                        ui.end_row();
+                        ui.label("Media tempo (BPM):");
+                        changed |= ui
+                            .add_sized(
+                                [85.0, 21.0],
+                                egui::DragValue::new(&mut state.tempo_bpm)
+                                    .range(0.0..=400.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(3),
+                            )
+                            .changed();
+                        ui.end_row();
+                        ui.label("Media beats:");
+                        changed |= ui
+                            .add_sized(
+                                [85.0, 21.0],
+                                egui::DragValue::new(&mut state.beats)
+                                    .range(0.0..=1024.0)
+                                    .speed(0.25)
+                                    .fixed_decimals(2),
+                            )
+                            .changed();
+                        ui.end_row();
+                    });
+            });
     });
-    if close {
-        *open = false;
-    }
     changed
 }
 
@@ -1225,6 +1436,10 @@ fn combo_device(
     } else {
         value.clone()
     };
+    ui.style_mut().visuals.widgets.inactive.bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.hovered.bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = FIELD_WHITE;
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
         .width(width)
@@ -1238,16 +1453,18 @@ fn combo_device(
                 ui.selectable_value(value, current.clone(), format!("{current} (not present)"));
             }
         });
+    ui.style_mut().visuals.widgets.inactive.bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.hovered.bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = DIALOG_GREY;
 }
 
 /// Folder text field with a Browse button (native folder picker).
 fn folder_field(ui: &mut Ui, value: &mut String, width: f32) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         text_field(ui, value, width);
-        if ui
-            .button(format!("{} Browse...", ph::FOLDER_OPEN))
-            .clicked()
-        {
+        if dialog_button(ui, "Browse...").clicked() {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                 *value = dir.to_string_lossy().into_owned();
             }
@@ -1257,7 +1474,8 @@ fn folder_field(ui: &mut Ui, value: &mut String, width: f32) {
 
 /// Show the tabbed Preferences dialog with live device/instrument
 /// lists. `keyboard_ui` is rendered at the bottom of the General tab
-/// (under a "Keyboard" heading) so the caller can embed its existing
+/// (in a folded "Keyboard" section, since the captured page has no
+/// key-binding editor) so the caller can embed its existing
 /// key-binding editor without this module knowing about bindings.
 ///
 /// On [`PrefsAction::Applied`] the caller should `normalize()`,
@@ -1276,55 +1494,48 @@ pub fn show_preferences_with(
     }
     let mut action = PrefsAction::None;
     let mut close = false;
-    dialog_window("Preferences", open, 560.0, true).show(ctx, |ui| {
+    // Reference 50: ~434x442 dialog, classic tab strip over a
+    // sunken page, Default All inside the page at bottom-right,
+    // OK/Cancel/Apply below it at bottom-right (all 75x23).
+    dialog_window("Preferences", open, 444.0, true).show(ctx, |ui| {
         style_dialog_ui(ui);
-        ui.horizontal_wrapped(|ui| {
-            for tab in PrefsTab::ALL {
-                ui.selectable_value(&mut state.tab, tab, tab.label());
-            }
-        });
-        ui.separator();
-        group_frame().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(400.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(510.0);
-                    match state.tab {
-                        PrefsTab::General => prefs_general(ui, state, &mut keyboard_ui),
-                        PrefsTab::Audio => prefs_audio(ui, state, lists),
-                        PrefsTab::Midi => prefs_midi(ui, state, lists),
-                        PrefsTab::Instruments => {
-                            if prefs_instruments(ui, state, lists) {
-                                action = PrefsAction::RescanPlugins;
+        let labels: Vec<&str> = PrefsTab::ALL.iter().map(|t| t.label()).collect();
+        let selected = PrefsTab::ALL
+            .iter()
+            .position(|t| *t == state.tab)
+            .unwrap_or(0);
+        if let Some(i) = dialog_tab_bar(ui, &labels, selected) {
+            state.tab = PrefsTab::ALL[i];
+        }
+        sunken_group(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(404.0, 292.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(292.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(404.0);
+                            ui.set_min_height(292.0);
+                            match state.tab {
+                                PrefsTab::General => prefs_general(ui, state, &mut keyboard_ui),
+                                PrefsTab::Audio => prefs_audio(ui, state, lists),
+                                PrefsTab::Midi => prefs_midi(ui, state, lists),
+                                PrefsTab::Instruments => {
+                                    if prefs_instruments(ui, state, lists) {
+                                        action = PrefsAction::RescanPlugins;
+                                    }
+                                }
+                                PrefsTab::Video => prefs_video(ui),
+                                PrefsTab::Editing => prefs_editing(ui, state),
+                                PrefsTab::Sync => prefs_sync(ui, state, lists),
+                                PrefsTab::Other => prefs_other(ui, state),
                             }
-                        }
-                        PrefsTab::Video => {
-                            ui.label("Video preferences");
-                            ui.add_space(4.0);
-                            ui.weak(
-                                "Video is out of scope for this application; \
-                                 there are no video settings to configure.",
-                            );
-                        }
-                        PrefsTab::Editing => prefs_editing(ui, state),
-                        PrefsTab::Sync => prefs_sync(ui, state, lists),
-                        PrefsTab::Other => prefs_other(ui, state),
-                    }
-                });
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if dialog_button(ui, "OK").clicked() {
-                action = PrefsAction::Applied;
-                close = true;
-            }
-            if dialog_button(ui, "Cancel").clicked() {
-                close = true;
-            }
-            if dialog_button(ui, "Apply").clicked() {
-                action = PrefsAction::Applied;
-            }
+                        });
+                },
+            );
+            ui.add_space(4.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if dialog_button(ui, "Default All").clicked() {
                     let tab = state.tab;
@@ -1333,6 +1544,18 @@ pub fn show_preferences_with(
                 }
             });
         });
+        ui.add_space(6.0);
+        let [ok, cancel, apply] = bottom_right_buttons(ui, ["OK", "Cancel", "Apply"]);
+        if ok {
+            action = PrefsAction::Applied;
+            close = true;
+        }
+        if cancel {
+            close = true;
+        }
+        if apply {
+            action = PrefsAction::Applied;
+        }
     });
     if close {
         *open = false;
@@ -1351,89 +1574,139 @@ pub fn show_preferences(
     show_preferences_with(ctx, state, open, &PrefsLists::default(), keyboard_ui)
 }
 
+/// Video tab as captured (50-preferences-video): the two combos and
+/// the Details box are present but disabled, since video is out of
+/// scope for this application.
+fn prefs_video(ui: &mut Ui) {
+    let mut frame_numbers = "Frame numbers".to_string();
+    let mut monitor = "(None)".to_string();
+    egui::Grid::new("prefs-video-grid")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Show source frame numbers on video thumbnails as:");
+            ui.add_enabled_ui(false, |ui| {
+                combo_plain(
+                    ui,
+                    "prefs-video-frames",
+                    &mut frame_numbers,
+                    &["Frame numbers", "Timecode"],
+                    170.0,
+                );
+            });
+            ui.end_row();
+            ui.label("External monitor device:");
+            ui.add_enabled_ui(false, |ui| {
+                combo_plain(ui, "prefs-video-monitor", &mut monitor, &["(None)"], 170.0);
+            });
+            ui.end_row();
+        });
+    ui.add_space(4.0);
+    ui.label("Details:");
+    sunken(ui, DIALOG_GREY, Margin::symmetric(4, 3), |ui| {
+        ui.allocate_exact_size(egui::vec2(388.0, 64.0), egui::Sense::hover());
+    });
+}
+
 fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&mut Ui)) {
     ui.label("General preferences:");
-    field_frame().show(ui, |ui| {
-        ui.checkbox(
-            &mut s.open_last_project,
-            "Automatically open last project on startup",
+    // Sunken white list box, ~185px tall in the capture, scrolling
+    // for the options below the fold (autosave among them).
+    sunken_field(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(178.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(388.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.checkbox(
+                    &mut s.open_last_project,
+                    "Automatically open last project on startup",
+                );
+                ui.checkbox(&mut s.show_splash, "Show logo splash screen on startup");
+                ui.checkbox(&mut s.draw_event_contents, "Draw contents of events");
+                ui.checkbox(
+                    &mut s.undo_for_fx_params,
+                    "Create undos for FX parameter changes",
+                );
+                ui.checkbox(
+                    &mut s.confirm_media_delete,
+                    "Confirm media file deletion when still in use",
+                );
+                ui.checkbox(
+                    &mut s.close_media_when_inactive,
+                    "Close media files when this is not the active application",
+                );
+                ui.checkbox(
+                    &mut s.close_ports_when_inactive,
+                    "Close audio and MIDI ports when this is not the active application",
+                );
+                ui.checkbox(
+                    &mut s.multimedia_keyboard,
+                    "Enable multimedia keyboard support",
+                );
+                ui.checkbox(
+                    &mut s.large_render_64bit,
+                    "Automatically render large Wave files in 64-bit float format",
+                );
+                ui.checkbox(
+                    &mut s.prompt_region_marker_names,
+                    "Prompt for region and marker names if not playing",
+                );
+                ui.checkbox(&mut s.autosave, "Enable autosave (crash recovery)");
+                ui.horizontal(|ui| {
+                    ui.add_space(17.0);
+                    ui.label("Autosave every (minutes):");
+                    ui.add_enabled(
+                        s.autosave,
+                        egui::DragValue::new(&mut s.autosave_minutes).range(1..=120),
+                    );
+                });
+            });
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.recent_enabled, "Recently used project list:");
+        ui.add_enabled(
+            s.recent_enabled,
+            egui::DragValue::new(&mut s.recent_projects).range(0..=32),
         );
-        ui.checkbox(&mut s.show_splash, "Show logo splash screen on startup");
-        ui.checkbox(&mut s.draw_event_contents, "Draw contents of events");
-        ui.checkbox(
-            &mut s.undo_for_fx_params,
-            "Create undos for FX parameter changes",
-        );
-        ui.checkbox(
-            &mut s.confirm_media_delete,
-            "Confirm media file deletion when still in use",
-        );
-        ui.checkbox(
-            &mut s.close_media_when_inactive,
-            "Close media files when this is not the active application",
-        );
-        ui.checkbox(
-            &mut s.close_ports_when_inactive,
-            "Close audio and MIDI ports when this is not the active application",
-        );
-        ui.checkbox(
-            &mut s.multimedia_keyboard,
-            "Enable multimedia keyboard support",
-        );
-        ui.checkbox(
-            &mut s.large_render_64bit,
-            "Automatically render large Wave files in 64-bit float format",
-        );
-        ui.checkbox(
-            &mut s.prompt_region_marker_names,
-            "Prompt for region and marker names if not playing",
-        );
-        ui.checkbox(&mut s.theme_light, "Use classic light theme");
-        ui.checkbox(&mut s.autosave, "Enable autosave (crash recovery)");
-        ui.horizontal(|ui| {
-            ui.label("Autosave every (minutes):");
-            ui.add_enabled(
-                s.autosave,
-                egui::DragValue::new(&mut s.autosave_minutes).range(1..=120),
-            );
-        });
     });
     ui.add_space(4.0);
-    egui::Grid::new("prefs-general-grid")
-        .num_columns(2)
-        .spacing([8.0, 4.0])
+    ui.label("Temporary files folder:");
+    folder_field(ui, &mut s.temp_folder, 313.0);
+    // Superset wiring not in the capture, folded away by default.
+    egui::CollapsingHeader::new("More options")
+        .default_open(false)
         .show(ui, |ui| {
-            ui.label("Undo history depth (0 = unlimited):");
-            ui.add(egui::DragValue::new(&mut s.undo_depth).range(0..=10_000));
-            ui.end_row();
-            ui.checkbox(&mut s.recent_enabled, "Recently used project list:");
-            ui.add_enabled(
-                s.recent_enabled,
-                egui::DragValue::new(&mut s.recent_projects).range(0..=32),
-            );
-            ui.end_row();
-            ui.label("Temporary files folder:");
-            folder_field(ui, &mut s.temp_folder, 280.0);
-            ui.end_row();
-            ui.label("Grid spacing:");
-            combo_plain(ui, "prefs-grid", &mut s.grid, &GRID_SPACINGS, 200.0);
-            ui.end_row();
+            ui.checkbox(&mut s.theme_light, "Use classic light theme");
+            ui.horizontal(|ui| {
+                ui.label("Undo history depth (0 = unlimited):");
+                ui.add(egui::DragValue::new(&mut s.undo_depth).range(0..=10_000));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Grid spacing:");
+                combo_plain(ui, "prefs-grid", &mut s.grid, &GRID_SPACINGS, 200.0);
+            });
+            ui.checkbox(&mut s.snap, "Enable snapping");
+            ui.add_enabled_ui(s.snap, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(17.0);
+                    ui.checkbox(&mut s.snap_grid_only, "Snap to grid only");
+                });
+            });
+            ui.checkbox(&mut s.ripple_edits, "Ripple edits");
+            ui.checkbox(&mut s.lock_envelopes_to_events, "Lock envelopes to events");
         });
-    ui.checkbox(&mut s.snap, "Enable snapping");
-    ui.add_enabled_ui(s.snap, |ui| {
-        ui.checkbox(&mut s.snap_grid_only, "Snap to grid only");
-    });
-    ui.checkbox(&mut s.ripple_edits, "Ripple edits");
-    ui.checkbox(&mut s.lock_envelopes_to_events, "Lock envelopes to events");
-    ui.separator();
-    ui.strong("Keyboard");
-    keyboard_ui(ui);
+    egui::CollapsingHeader::new("Keyboard")
+        .default_open(false)
+        .show(ui, |ui| keyboard_ui(ui));
 }
 
 fn prefs_audio(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
     egui::Grid::new("prefs-audio-grid")
         .num_columns(2)
-        .spacing([8.0, 4.0])
+        .spacing([8.0, 6.0])
         .show(ui, |ui| {
             ui.label("Audio device type:");
             combo_plain(
@@ -1441,135 +1714,158 @@ fn prefs_audio(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
                 "prefs-audio-device-type",
                 &mut s.audio_device_type,
                 &["System default", "ALSA", "JACK", "PulseAudio / PipeWire"],
-                260.0,
+                190.0,
             );
             ui.end_row();
-            ui.label("Default stereo and front playback device:");
-            combo_device(
-                ui,
-                "prefs-playback-device",
-                &mut s.playback_device,
-                lists.audio_outputs,
-                "System default",
-                260.0,
-            );
-            ui.end_row();
-            ui.label("Default rear playback device:");
-            combo_device(
-                ui,
-                "prefs-rear-device",
-                &mut s.rear_device,
-                lists.audio_outputs,
-                "System default",
-                260.0,
-            );
-            ui.end_row();
-            ui.label("Default center and LFE playback device:");
-            combo_device(
-                ui,
-                "prefs-center-device",
-                &mut s.center_lfe_device,
-                lists.audio_outputs,
-                "System default",
-                260.0,
-            );
-            ui.end_row();
-            ui.label("Default record device:");
-            combo_device(
-                ui,
-                "prefs-record-device",
-                &mut s.record_device,
-                lists.audio_inputs,
-                "System default",
-                260.0,
-            );
-            ui.end_row();
-            ui.label("Sample rate (Hz):");
-            egui::ComboBox::from_id_salt("prefs-sample-rate")
-                .selected_text(format!("{}", s.sample_rate))
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for rate in [22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000] {
-                        ui.selectable_value(&mut s.sample_rate, rate, format!("{rate}"));
-                    }
+            for (label, id, value) in [
+                (
+                    "Default Stereo and Front playback device:",
+                    "prefs-playback-device",
+                    &mut s.playback_device,
+                ),
+                (
+                    "Default Rear playback device:",
+                    "prefs-rear-device",
+                    &mut s.rear_device,
+                ),
+                (
+                    "Default Center and LFE playback device:",
+                    "prefs-center-device",
+                    &mut s.center_lfe_device,
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(label);
                 });
-            ui.end_row();
-            ui.label("Record bit depth:");
-            egui::ComboBox::from_id_salt("prefs-bit-depth")
-                .selected_text(format!("{} Bit", s.record_bit_depth))
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for bits in [16u32, 24, 32] {
-                        ui.selectable_value(&mut s.record_bit_depth, bits, format!("{bits} Bit"));
-                    }
-                });
-            ui.end_row();
-            ui.label("Buffer size (frames):");
-            egui::ComboBox::from_id_salt("prefs-buffer-frames")
-                .selected_text(format!("{}", s.buffer_frames))
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for frames in [64u32, 128, 256, 512, 1024, 2048, 4096] {
-                        ui.selectable_value(&mut s.buffer_frames, frames, format!("{frames}"));
-                    }
-                });
-            ui.end_row();
+                combo_device(ui, id, value, lists.audio_outputs, "System default", 190.0);
+                ui.end_row();
+            }
         });
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
+        ui.add_space(14.0);
         ui.label("Playback buffering (seconds):");
         ui.add(egui::Slider::new(&mut s.buffer_seconds, 0.05..=2.0).fixed_decimals(2));
-        ui.weak(format!("{} frames", s.streaming_ring_frames()));
     });
+    ui.add_space(4.0);
     ui.checkbox(
         &mut s.auto_latency_offset,
         "Automatically detect and offset for hardware recording latency",
     );
     ui.horizontal(|ui| {
-        ui.label("User recording latency offset (ms):");
-        ui.add_enabled(
-            !s.auto_latency_offset,
-            egui::DragValue::new(&mut s.latency_offset_ms)
-                .range(-1000.0..=1000.0)
-                .speed(0.5)
-                .fixed_decimals(1),
-        );
+        ui.add_space(14.0);
+        ui.add_enabled_ui(!s.auto_latency_offset, |ui| {
+            ui.label("User recording latency offset (ms):");
+            ui.add_sized(
+                [60.0, 21.0],
+                egui::DragValue::new(&mut s.latency_offset_ms)
+                    .range(-1000.0..=1000.0)
+                    .speed(0.5)
+                    .fixed_decimals(1),
+            );
+        });
     });
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label("Open files as loops if between (seconds):");
-        ui.add(
+        ui.add_sized(
+            [55.0, 21.0],
             egui::DragValue::new(&mut s.loop_min_seconds)
                 .range(0.0..=600.0)
                 .speed(0.1)
                 .fixed_decimals(1),
         );
         ui.label("and");
-        ui.add(
+        ui.add_sized(
+            [55.0, 21.0],
             egui::DragValue::new(&mut s.loop_max_seconds)
                 .range(0.0..=3600.0)
                 .speed(0.5)
                 .fixed_decimals(1),
         );
     });
+    ui.add_space(6.0);
     ui.checkbox(
         &mut s.quick_fade_edges,
         "Quick fade edit edges of audio events",
     );
     ui.horizontal(|ui| {
+        ui.add_space(14.0);
         ui.label("Quick fade time (ms):");
         ui.add_enabled(
             s.quick_fade_edges,
             egui::DragValue::new(&mut s.quick_fade_ms).range(0..=1000),
         );
     });
+    // The capture's "Advanced..." button, as a folded section: the
+    // record/format wiring that has no place on the captured page.
+    egui::CollapsingHeader::new("Advanced...")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::Grid::new("prefs-audio-advanced-grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Default record device:");
+                    combo_device(
+                        ui,
+                        "prefs-record-device",
+                        &mut s.record_device,
+                        lists.audio_inputs,
+                        "System default",
+                        190.0,
+                    );
+                    ui.end_row();
+                    ui.label("Sample rate (Hz):");
+                    let mut rate = s.sample_rate as i32;
+                    if combo_i32(
+                        ui,
+                        "prefs-sample-rate",
+                        &mut rate,
+                        &[22_050, 44_100, 48_000, 88_200, 96_000, 192_000],
+                        120.0,
+                    ) {
+                        s.sample_rate = rate as u32;
+                    }
+                    ui.end_row();
+                    ui.label("Record bit depth:");
+                    let mut bits = s.record_bit_depth as i32;
+                    if combo_i32(ui, "prefs-bit-depth", &mut bits, &[16, 24, 32], 120.0) {
+                        s.record_bit_depth = bits as u32;
+                    }
+                    ui.end_row();
+                    ui.label("Buffer size (frames):");
+                    let mut frames = s.buffer_frames as i32;
+                    if combo_i32(
+                        ui,
+                        "prefs-buffer-frames",
+                        &mut frames,
+                        &[64, 128, 256, 512, 1024, 2048, 4096],
+                        120.0,
+                    ) {
+                        s.buffer_frames = frames as u32;
+                    }
+                    ui.end_row();
+                });
+            ui.weak(format!(
+                "Playback ring: {} frames",
+                s.streaming_ring_frames()
+            ));
+        });
 }
 
 fn prefs_midi(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
-    ui.label("Make this device available for MIDI track playback and Generate MIDI Clock:");
-    field_frame().show(ui, |ui| {
+    // Reference: two sunken white list boxes with Port / MIDI Thru
+    // column headers, ~110px and ~95px tall.
+    ui.label("Make these devices available for MIDI track playback and Generate MIDI Clock:");
+    sunken_field(ui, |ui| {
+        ui.set_min_width(388.0);
+        ui.set_min_height(102.0);
         ui.horizontal(|ui| {
-            ui.strong("Output port");
-            ui.add_space(150.0);
-            ui.strong("MIDI thru from");
+            ui.label("Port");
+            ui.add_space(196.0);
+            ui.label("MIDI Thru From");
         });
         ui.separator();
         ui.horizontal(|ui| {
@@ -1579,22 +1875,24 @@ fn prefs_midi(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
                 &mut s.midi_out,
                 lists.midi_outputs,
                 NO_DEVICE,
-                240.0,
+                220.0,
             );
-            ui.weak(if s.midi_thru {
+            ui.label(if s.midi_thru {
                 device_option(&s.midi_in).unwrap_or_else(|| "(Not Enabled)".to_string())
             } else {
                 "(Not Enabled)".to_string()
             });
         });
     });
-    ui.add_space(6.0);
-    ui.label("Make this device available for MIDI input:");
-    field_frame().show(ui, |ui| {
+    ui.add_space(8.0);
+    ui.label("Make these devices available for MIDI input:");
+    sunken_field(ui, |ui| {
+        ui.set_min_width(388.0);
+        ui.set_min_height(86.0);
         ui.horizontal(|ui| {
-            ui.strong("Input port");
-            ui.add_space(150.0);
-            ui.strong("MIDI thru to");
+            ui.label("Port");
+            ui.add_space(196.0);
+            ui.label("MIDI Thru To");
         });
         ui.separator();
         ui.horizontal(|ui| {
@@ -1604,76 +1902,74 @@ fn prefs_midi(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
                 &mut s.midi_in,
                 lists.midi_inputs,
                 NO_DEVICE,
-                240.0,
+                220.0,
             );
-            ui.weak(if s.midi_thru {
+            ui.label(if s.midi_thru {
                 device_option(&s.midi_out).unwrap_or_else(|| "(Not Enabled)".to_string())
             } else {
                 "(Not Enabled)".to_string()
             });
         });
     });
-    ui.add_space(4.0);
-    ui.checkbox(&mut s.midi_thru, "Enable MIDI thru");
-    ui.checkbox(
-        &mut s.generate_midi_clock,
-        "Generate MIDI clock on playback devices",
-    );
-    ui.checkbox(&mut s.enable_realtime_midi, "Enable real-time MIDI");
-    ui.horizontal(|ui| {
-        ui.label("Live input channel:");
-        egui::ComboBox::from_id_salt("prefs-midi-channel")
-            .selected_text(if s.midi_input_channel < 0 {
-                "Omni".to_string()
-            } else {
-                format!("{}", s.midi_input_channel + 1)
-            })
-            .width(100.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut s.midi_input_channel, -1, "Omni");
-                for ch in 0..16 {
-                    ui.selectable_value(&mut s.midi_input_channel, ch, format!("{}", ch + 1));
+    egui::CollapsingHeader::new("More options")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.checkbox(&mut s.midi_thru, "Enable MIDI thru");
+            ui.checkbox(
+                &mut s.generate_midi_clock,
+                "Generate MIDI clock on playback devices",
+            );
+            ui.checkbox(&mut s.enable_realtime_midi, "Enable real-time MIDI");
+            ui.horizontal(|ui| {
+                ui.label("Live input channel:");
+                let mut channel = s.midi_input_channel + 1;
+                if combo_i32(
+                    ui,
+                    "prefs-midi-channel",
+                    &mut channel,
+                    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                    80.0,
+                ) {
+                    s.midi_input_channel = channel - 1;
                 }
+                ui.weak("(0 = Omni)");
             });
-    });
+        });
 }
 
 /// Returns true when Refresh was pressed (caller rescans).
 fn prefs_instruments(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) -> bool {
     egui::Grid::new("prefs-instruments-grid")
         .num_columns(2)
-        .spacing([8.0, 4.0])
+        .spacing([8.0, 6.0])
         .show(ui, |ui| {
             ui.label("Default instrument search folder:");
-            folder_field(ui, &mut s.plugin_path, 280.0);
+            folder_field(ui, &mut s.plugin_path, 150.0);
             ui.end_row();
             ui.label("Alternate search folder 1:");
-            folder_field(ui, &mut s.plugin_path_alt1, 280.0);
+            folder_field(ui, &mut s.plugin_path_alt1, 150.0);
             ui.end_row();
             ui.label("Alternate search folder 2:");
-            folder_field(ui, &mut s.plugin_path_alt2, 280.0);
+            folder_field(ui, &mut s.plugin_path_alt2, 150.0);
             ui.end_row();
         });
-    ui.checkbox(
-        &mut s.plugin_scan_on_startup,
-        "Scan for instruments on startup",
-    );
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.label("Select instruments to be available as soft synths:");
-    field_frame().show(ui, |ui| {
+    sunken_field(ui, |ui| {
+        ui.set_min_width(388.0);
+        ui.set_min_height(142.0);
         egui::Grid::new("prefs-instruments-list")
             .num_columns(4)
             .spacing([8.0, 2.0])
-            .striped(true)
             .show(ui, |ui| {
-                ui.strong("");
-                ui.strong("Name");
-                ui.strong("Vendor");
-                ui.strong("Location");
+                ui.label("");
+                ui.label("Name");
+                ui.label("Vendor");
+                ui.label("Location");
                 ui.end_row();
                 if lists.instruments.is_empty() {
                     ui.label("");
-                    ui.weak("(none found — set a search folder and Refresh)");
+                    ui.weak("(none found)");
                     ui.label("");
                     ui.label("");
                     ui.end_row();
@@ -1690,11 +1986,12 @@ fn prefs_instruments(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) ->
                 }
             });
     });
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            dialog_button(ui, "Refresh").clicked()
-        })
-        .inner
+    ui.checkbox(
+        &mut s.plugin_scan_on_startup,
+        "Scan for instruments on startup",
+    );
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        dialog_button(ui, "Refresh").clicked()
     })
     .inner
 }
@@ -1702,14 +1999,16 @@ fn prefs_instruments(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) ->
 fn prefs_editing(ui: &mut Ui, s: &mut PrefsState) {
     ui.horizontal(|ui| {
         ui.label("Project tempo range (40 to 300 BPM):");
-        ui.add(
+        ui.add_sized(
+            [55.0, 21.0],
             egui::DragValue::new(&mut s.tempo_min_bpm)
                 .range(40.0..=300.0)
                 .speed(1.0)
                 .fixed_decimals(0),
         );
         ui.label("to");
-        ui.add(
+        ui.add_sized(
+            [55.0, 21.0],
             egui::DragValue::new(&mut s.tempo_max_bpm)
                 .range(40.0..=300.0)
                 .speed(1.0)
@@ -1717,14 +2016,12 @@ fn prefs_editing(ui: &mut Ui, s: &mut PrefsState) {
         );
     });
     for i in 0..3 {
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.label(format!("Editing application {}:", i + 1));
         ui.horizontal(|ui| {
-            text_field(ui, &mut s.editing_apps[i], 360.0);
-            if ui
-                .button(format!("{} Browse...", ph::FOLDER_OPEN))
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            text_field(ui, &mut s.editing_apps[i], 313.0);
+            if dialog_button(ui, "Browse...").clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_file() {
                     s.editing_apps[i] = path.to_string_lossy().into_owned();
                     if s.editing_app_names[i].trim().is_empty() {
@@ -1736,135 +2033,145 @@ fn prefs_editing(ui: &mut Ui, s: &mut PrefsState) {
             }
         });
         ui.horizontal(|ui| {
-            ui.add_space(60.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(84.0);
             ui.label("Name:");
-            text_field(ui, &mut s.editing_app_names[i], 200.0);
+            text_field(ui, &mut s.editing_app_names[i], 190.0);
             let has_app =
                 !s.editing_apps[i].trim().is_empty() || !s.editing_app_names[i].trim().is_empty();
-            if ui
-                .add_enabled(
-                    has_app,
-                    egui::Button::new("Clear")
-                        .corner_radius(CornerRadius::ZERO)
-                        .min_size(egui::vec2(75.0, 23.0)),
-                )
-                .clicked()
-            {
+            if dialog_button_enabled(ui, has_app, "Clear").clicked() {
                 s.editing_apps[i].clear();
                 s.editing_app_names[i].clear();
             }
         });
     }
+    ui.add_space(8.0);
     ui.checkbox(
         &mut s.detect_external_editors,
-        "Check for installed external editors on startup",
+        "Check for installed external editors",
     );
-    ui.separator();
-    egui::Grid::new("prefs-editing-grid")
-        .num_columns(2)
-        .spacing([8.0, 4.0])
+    egui::CollapsingHeader::new("More options")
+        .default_open(false)
         .show(ui, |ui| {
-            ui.label("Default track type:");
-            combo_str(
-                ui,
-                "prefs-default-track-kind",
-                &mut s.default_track_kind,
-                &[
-                    ("loop", "Loop"),
-                    ("oneshot", "One-shot"),
-                    ("beatmapped", "Tempo-mapped"),
-                    ("midi", "MIDI"),
-                ],
-                160.0,
-            );
-            ui.end_row();
-            ui.label("Default envelope fade curve:");
-            combo_plain(
-                ui,
-                "prefs-default-fade-curve",
-                &mut s.default_fade_curve,
-                &["smooth", "linear", "fast", "slow", "sharp", "hold"],
-                160.0,
-            );
-            ui.end_row();
+            egui::Grid::new("prefs-editing-grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Default track type:");
+                    combo_str(
+                        ui,
+                        "prefs-default-track-kind",
+                        &mut s.default_track_kind,
+                        &[
+                            ("loop", "Loop"),
+                            ("oneshot", "One-shot"),
+                            ("beatmapped", "Tempo-mapped"),
+                            ("midi", "MIDI"),
+                        ],
+                        160.0,
+                    );
+                    ui.end_row();
+                    ui.label("Default envelope fade curve:");
+                    combo_plain(
+                        ui,
+                        "prefs-default-fade-curve",
+                        &mut s.default_fade_curve,
+                        &["smooth", "linear", "fast", "slow", "sharp", "hold"],
+                        160.0,
+                    );
+                    ui.end_row();
+                });
         });
 }
 
 fn prefs_sync(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
-    ui.weak(
-        "The timecode generate device can't be shared with MIDI playback \
-         devices. If no devices are listed, check the MIDI page and \
-         deselect the device you want to use for timecode generation.",
+    ui.label(
+        "The MIDI Timecode generate device can't be shared with MIDI playback \
+         devices. If no devices are displayed in the field below, check the MIDI page and \
+         deselect the device you want to use for Timecode generation.",
     );
-    ui.add_space(4.0);
+    ui.add_space(8.0);
     ui.label("Generate MIDI Timecode settings:");
     egui::Grid::new("prefs-sync-gen-grid")
         .num_columns(2)
-        .spacing([8.0, 4.0])
+        .spacing([8.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Output device:");
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label("Output device:");
+            });
             combo_device(
                 ui,
                 "prefs-sync-generate-device",
                 &mut s.sync_generate_device,
                 lists.midi_outputs,
                 NO_DEVICE,
-                260.0,
+                220.0,
             );
             ui.end_row();
-            ui.label("Frame rate:");
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.add_enabled_ui(device_option(&s.sync_generate_device).is_some(), |ui| {
+                    ui.label("Frame rate:");
+                });
+            });
             ui.add_enabled_ui(device_option(&s.sync_generate_device).is_some(), |ui| {
                 combo_plain(
                     ui,
                     "prefs-sync-generate-rate",
                     &mut s.sync_generate_frame_rate,
                     &["24", "25", "29.97", "30"],
-                    140.0,
+                    220.0,
                 );
             });
             ui.end_row();
         });
-    ui.add_space(4.0);
+    ui.add_space(8.0);
     ui.label("Generate MIDI Clock settings:");
-    egui::Grid::new("prefs-sync-clock-grid")
-        .num_columns(2)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            ui.label("Output device:");
-            combo_device(
-                ui,
-                "prefs-sync-clock-device",
-                &mut s.sync_clock_device,
-                lists.midi_outputs,
-                NO_DEVICE,
-                260.0,
-            );
-            ui.end_row();
-        });
-    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.label("Output device:");
+        combo_device(
+            ui,
+            "prefs-sync-clock-device",
+            &mut s.sync_clock_device,
+            lists.midi_outputs,
+            NO_DEVICE,
+            220.0,
+        );
+    });
+    ui.add_space(8.0);
     ui.label("Trigger from MIDI Timecode settings:");
     egui::Grid::new("prefs-sync-trigger-grid")
         .num_columns(2)
-        .spacing([8.0, 4.0])
+        .spacing([8.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Input device:");
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label("Input device:");
+            });
             combo_device(
                 ui,
                 "prefs-sync-trigger-device",
                 &mut s.sync_trigger_device,
                 lists.midi_inputs,
                 NO_DEVICE,
-                260.0,
+                220.0,
             );
             ui.end_row();
-            ui.label("Frame rate:");
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.add_enabled_ui(device_option(&s.sync_trigger_device).is_some(), |ui| {
+                    ui.label("Frame rate:");
+                });
+            });
             ui.add_enabled_ui(device_option(&s.sync_trigger_device).is_some(), |ui| {
                 combo_plain(
                     ui,
                     "prefs-sync-trigger-rate",
                     &mut s.sync_trigger_frame_rate,
                     &["24", "25", "29.97", "30"],
-                    140.0,
+                    220.0,
                 );
             });
             ui.end_row();
@@ -1879,53 +2186,87 @@ fn prefs_other(ui: &mut Ui, s: &mut PrefsState) {
             "prefs-envelope-target",
             &mut s.envelope_color_target,
             &ENVELOPE_TARGETS,
-            160.0,
+            190.0,
         );
     });
     let idx = ENVELOPE_TARGETS
         .iter()
         .position(|t| *t == s.envelope_color_target)
         .unwrap_or(0);
-    ui.radio_value(&mut s.envelope_color_custom[idx], false, "Default");
-    ui.radio_value(&mut s.envelope_color_custom[idx], true, "Custom:");
-    ui.add_enabled_ui(s.envelope_color_custom[idx], |ui| {
-        for (i, name) in ["Red:", "Green:", "Blue:"].iter().enumerate() {
+    ui.add_space(6.0);
+    // Capture layout: Default/Custom radios and the colour swatch
+    // on the left, Red/Green/Blue sliders on the right.
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.radio_value(&mut s.envelope_color_custom[idx], false, "Default");
+            ui.radio_value(&mut s.envelope_color_custom[idx], true, "Custom:");
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(*name);
-                ui.add(egui::Slider::new(&mut s.envelope_colors[idx][i], 0..=255));
+                ui.add_space(17.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(90.0, 28.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    s.envelope_color(ENVELOPE_TARGETS[idx]),
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0_f32, BORDER_GREY),
+                    egui::StrokeKind::Inside,
+                );
             });
-        }
+        });
+        ui.add_space(24.0);
+        ui.vertical(|ui| {
+            ui.add_enabled_ui(s.envelope_color_custom[idx], |ui| {
+                for (i, name) in ["Red:", "Green:", "Blue:"].iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([38.0, 21.0], egui::Label::new(*name));
+                        ui.add(egui::Slider::new(&mut s.envelope_colors[idx][i], 0..=255));
+                    });
+                }
+            });
+        });
     });
-    // Colour swatch (effective colour for the selected target).
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 28.0), egui::Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        s.envelope_color(ENVELOPE_TARGETS[idx]),
-    );
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::ZERO,
-        Stroke::new(1.0_f32, BORDER_GREY),
-        egui::StrokeKind::Inside,
-    );
+    ui.add_space(10.0);
     ui.separator();
+    ui.add_space(6.0);
     ui.checkbox(
         &mut s.browser_multi_preview,
         "Enable multiple-selection preview in Explorer window",
     );
     egui::Grid::new("prefs-other-grid")
         .num_columns(2)
-        .spacing([8.0, 4.0])
+        .spacing([8.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Number of times to repeat each Loop:");
-            ui.add(egui::DragValue::new(&mut s.preview_loop_repeats).range(1..=64));
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label("Number of times to repeat each Loop:");
+            });
+            ui.add_sized(
+                [55.0, 21.0],
+                egui::DragValue::new(&mut s.preview_loop_repeats).range(1..=64),
+            );
             ui.end_row();
-            ui.label("Seconds of each One-Shot to play:");
-            ui.add(egui::DragValue::new(&mut s.preview_oneshot_seconds).range(1..=600));
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label("Seconds of each One-Shot to play:");
+            });
+            ui.add_sized(
+                [55.0, 21.0],
+                egui::DragValue::new(&mut s.preview_oneshot_seconds).range(1..=600),
+            );
             ui.end_row();
-            ui.label("Number of Beatmapped measures to play:");
-            ui.add(egui::DragValue::new(&mut s.preview_tempo_mapped_measures).range(1..=256));
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label("Number of Beatmapped measures to play:");
+            });
+            ui.add_sized(
+                [55.0, 21.0],
+                egui::DragValue::new(&mut s.preview_tempo_mapped_measures).range(1..=256),
+            );
             ui.end_row();
         });
 }
@@ -2050,12 +2391,17 @@ pub fn show_render_as(
         return None;
     }
     let mut action = None;
-    dialog_window("Render As", open, 520.0, true).show(ctx, |ui| {
+    // Reference 51: ~422px wide save dialog; Save/Cancel/Custom.../
+    // About... form a 75x23 column at the right, aligned with the
+    // File name / Save as type / Template / Description rows.
+    dialog_window("Render As", open, 430.0, true).show(ctx, |ui| {
         style_dialog_ui(ui);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.label("Save in:");
-            folder_field(ui, &mut state.folder, 340.0);
+            folder_field(ui, &mut state.folder, 252.0);
         });
+        ui.add_space(6.0);
         // File list for the save folder, as in the reference dialog.
         let dir = if state.folder.trim().is_empty() {
             std::path::PathBuf::from(".")
@@ -2070,150 +2416,169 @@ pub fn show_render_as(
             })
             .unwrap_or_default();
         names.sort();
-        field_frame().show(ui, |ui| {
+        sunken_field(ui, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(90.0)
+                .max_height(104.0)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_min_width(402.0);
+                    ui.set_min_height(104.0);
                     ui.horizontal(|ui| {
-                        ui.strong("Name");
-                        ui.add_space(240.0);
-                        ui.strong("Date modified");
+                        ui.label("Name");
+                        ui.add_space(226.0);
+                        ui.label("Date modified");
                     });
                     for name in names.iter().take(50) {
                         let modified = std::fs::metadata(dir.join(name))
                             .and_then(|m| m.modified())
                             .ok()
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| format!("{} days ago", d.as_secs() / 86_400))
+                            .map(|d| format_modified_date(d.as_secs()))
                             .unwrap_or_default();
                         ui.horizontal(|ui| {
-                            if ui.selectable_label(state.filename == *name, name).clicked() {
+                            if ui
+                                .add_sized(
+                                    [252.0, 15.0],
+                                    egui::Button::selectable(state.filename == *name, name),
+                                )
+                                .clicked()
+                            {
                                 state.filename = name
                                     .rsplit_once('.')
                                     .map(|(stem, _)| stem.to_string())
                                     .unwrap_or_else(|| name.clone());
                             }
-                            ui.weak(modified);
+                            ui.label(modified);
                         });
-                    }
-                    if names.is_empty() {
-                        ui.weak("(empty folder)");
                     }
                 });
         });
-        egui::Grid::new("render-as-grid")
-            .num_columns(2)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("File name:");
-                text_field(ui, &mut state.filename, 300.0);
-                ui.end_row();
+        ui.add_space(8.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                egui::Grid::new("render-as-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("File name:");
+                        text_field(ui, &mut state.filename, 235.0);
+                        ui.end_row();
 
-                ui.label("Save as type:");
-                if combo_str(
-                    ui,
-                    "render-format",
-                    &mut state.format,
-                    &RENDER_FORMATS,
-                    300.0,
-                ) {
-                    state.description = render_format_description(&state.format).to_string();
+                        ui.label("Save as type:");
+                        if combo_str(
+                            ui,
+                            "render-format",
+                            &mut state.format,
+                            &RENDER_FORMATS,
+                            235.0,
+                        ) {
+                            state.description =
+                                render_format_description(&state.format).to_string();
+                        }
+                        ui.end_row();
+
+                        ui.label("Template:");
+                        combo_plain(
+                            ui,
+                            "render-template",
+                            &mut state.template,
+                            &[
+                                "Default Template",
+                                "44,100 Hz, 16 Bit, Stereo",
+                                "48,000 Hz, 16 Bit, Stereo",
+                                "44,100 Hz, 24 Bit, Stereo",
+                                "48,000 Hz, 24 Bit, Stereo",
+                                "96,000 Hz, 24 Bit, Stereo",
+                            ],
+                            235.0,
+                        );
+                        ui.end_row();
+
+                        ui.label("Description:");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut state.description)
+                                .desired_width(235.0)
+                                .desired_rows(2)
+                                .background_color(FIELD_WHITE),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.checkbox(&mut state.loop_only, "Render loop region only");
+                ui.checkbox(&mut state.markers, "Save project markers with media file");
+                ui.checkbox(
+                    &mut state.separate_tracks,
+                    "Save each track as a separate file",
+                );
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(
+                        &mut state.stretch_video,
+                        "Stretch video to fill output frame (do not letterbox)",
+                    ),
+                );
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut state.fast_video_resize, "Fast video resizing"),
+                );
+            });
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let can_save = !state.filename.trim().is_empty();
+                if dialog_button_enabled(ui, can_save, "Save").clicked() {
+                    action = Some(RenderAction::Save);
                 }
-                ui.end_row();
-
-                ui.label("Template:");
-                combo_plain(
-                    ui,
-                    "render-template",
-                    &mut state.template,
-                    &[
+                if dialog_button(ui, "Cancel").clicked() {
+                    action = Some(RenderAction::Cancel);
+                }
+                ui.add_space(21.0);
+                if dialog_button(ui, "Custom...").clicked() {
+                    // Cycle template presets; the description follows.
+                    let presets = [
                         "Default Template",
                         "44,100 Hz, 16 Bit, Stereo",
                         "48,000 Hz, 16 Bit, Stereo",
                         "44,100 Hz, 24 Bit, Stereo",
                         "48,000 Hz, 24 Bit, Stereo",
                         "96,000 Hz, 24 Bit, Stereo",
-                    ],
-                    300.0,
-                );
-                ui.end_row();
-
-                ui.label("Description:");
-                ui.add(
-                    egui::TextEdit::multiline(&mut state.description)
-                        .desired_width(300.0)
-                        .desired_rows(3)
-                        .background_color(FIELD_WHITE),
-                );
-                ui.end_row();
+                    ];
+                    let idx = presets
+                        .iter()
+                        .position(|p| *p == state.template)
+                        .unwrap_or(0);
+                    state.template = presets[(idx + 1) % presets.len()].to_string();
+                    state.description = format!("Render {}", state.template);
+                }
+                if dialog_button(ui, "About...").clicked() {
+                    state.about_shown = !state.about_shown;
+                    state.description = render_format_description(&state.format).to_string();
+                }
             });
-        ui.add_space(4.0);
-        ui.checkbox(&mut state.loop_only, "Render loop region only");
-        ui.checkbox(&mut state.markers, "Save project markers with media file");
-        ui.checkbox(
-            &mut state.separate_tracks,
-            "Save each track as a separate file",
-        );
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(
-                &mut state.stretch_video,
-                "Stretch video to fill output frame (do not letterbox)",
-            ),
-        );
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut state.fast_video_resize, "Fast video resizing"),
-        );
-        ui.separator();
-        ui.horizontal(|ui| {
-            let can_save = !state.filename.trim().is_empty();
-            if ui
-                .add_enabled(
-                    can_save,
-                    egui::Button::new("Save")
-                        .corner_radius(CornerRadius::ZERO)
-                        .min_size(egui::vec2(75.0, 23.0)),
-                )
-                .clicked()
-            {
-                action = Some(RenderAction::Save);
-            }
-            if dialog_button(ui, "Cancel").clicked() {
-                action = Some(RenderAction::Cancel);
-            }
-            if dialog_button(ui, "Custom...").clicked() {
-                // Cycle template presets; the description follows.
-                let presets = [
-                    "Default Template",
-                    "44,100 Hz, 16 Bit, Stereo",
-                    "48,000 Hz, 16 Bit, Stereo",
-                    "44,100 Hz, 24 Bit, Stereo",
-                    "48,000 Hz, 24 Bit, Stereo",
-                    "96,000 Hz, 24 Bit, Stereo",
-                ];
-                let idx = presets
-                    .iter()
-                    .position(|p| *p == state.template)
-                    .unwrap_or(0);
-                state.template = presets[(idx + 1) % presets.len()].to_string();
-                state.description = format!("Render {}", state.template);
-            }
-            if dialog_button(ui, "About...").clicked() {
-                state.about_shown = !state.about_shown;
-            }
-            if can_save {
-                ui.weak(state.file_name_with_extension());
-            }
         });
-        if state.about_shown {
-            ui.weak(render_format_description(&state.format));
-        }
     });
     if action.is_some() {
         *open = false;
     }
     action
+}
+
+/// `M/D/YYYY` for a Unix timestamp, for the Render As file list's
+/// Date modified column (no date crate in the manifest).
+fn format_modified_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{m}/{d}/{y}")
 }
 
 // ---------------------------------------------------------------------
@@ -2509,67 +2874,83 @@ impl RecordState {
 /// Stereo L/R meter with dB scale and peak-hold ticks, classic
 /// green/yellow/red segments on dark.
 fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f32) {
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.label("-Inf.");
-            ui.label("-Inf.");
-        });
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 190.0), egui::Sense::hover());
-        let painter = ui.painter();
-        for (i, (level, peak)) in [(level_l, peak_l), (level_r, peak_r)].iter().enumerate() {
-            let x = rect.left() + i as f32 * 22.0;
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(x, rect.top()),
-                egui::vec2(16.0, rect.height()),
-            );
-            painter.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(60));
-            // Segmented fill: green below -12 dB, yellow to -3, red above.
-            let level = level.clamp(0.0, 1.0);
-            let segments = 24;
-            for seg in 0..segments {
-                let frac = (seg + 1) as f32 / segments as f32;
-                if frac > level {
-                    break;
-                }
-                let seg_h = rect.height() / segments as f32;
-                let y = rect.bottom() - (seg + 1) as f32 * seg_h;
-                let colour = if frac > 0.92 {
-                    Color32::from_rgb(220, 40, 40)
-                } else if frac > 0.75 {
-                    Color32::from_rgb(230, 200, 40)
-                } else {
-                    Color32::from_rgb(0, 200, 85)
-                };
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(x + 1.0, y + 1.0),
-                        egui::vec2(14.0, seg_h - 2.0),
-                    ),
-                    CornerRadius::ZERO,
-                    colour,
-                );
+    // Reference 52: two narrow bars with the dB scale (-Inf. at the
+    // top, then 3/9/.../57) printed between them.
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(58.0, 252.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let bar_w = 9.0;
+    let bars = [
+        (rect.left() + 2.0, level_l, peak_l),
+        (rect.right() - 2.0 - bar_w, level_r, peak_r),
+    ];
+    for (x, level, peak) in bars {
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top() + 14.0),
+            egui::vec2(bar_w, rect.height() - 28.0),
+        );
+        painter.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(96));
+        let level = level.clamp(0.0, 1.0);
+        let segments = 28;
+        for seg in 0..segments {
+            let frac = (seg + 1) as f32 / segments as f32;
+            if frac > level {
+                break;
             }
-            let peak = peak.clamp(0.0, 1.0);
-            if peak > 0.0 {
-                let y = rect.bottom() - rect.height() * peak;
-                painter.line_segment(
-                    [egui::pos2(x, y), egui::pos2(x + 16.0, y)],
-                    Stroke::new(2.0_f32, Color32::WHITE),
-                );
-            }
-            painter.rect_stroke(
-                bar,
+            let seg_h = bar.height() / segments as f32;
+            let y = bar.bottom() - (seg + 1) as f32 * seg_h;
+            let colour = if frac > 0.92 {
+                Color32::from_rgb(220, 40, 40)
+            } else if frac > 0.75 {
+                Color32::from_rgb(230, 200, 40)
+            } else {
+                Color32::from_rgb(0, 200, 85)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(x + 1.0, y + 1.0),
+                    egui::vec2(bar_w - 2.0, seg_h - 2.0),
+                ),
                 CornerRadius::ZERO,
-                Stroke::new(1.0_f32, BORDER_GREY),
-                egui::StrokeKind::Inside,
+                colour,
             );
         }
-        ui.horizontal(|ui| {
-            ui.label("-57");
-            ui.label("-57");
-        });
-        ui.label("L     R");
-    });
+        let peak = peak.clamp(0.0, 1.0);
+        if peak > 0.0 {
+            let y = bar.bottom() - bar.height() * peak;
+            painter.line_segment(
+                [egui::pos2(x, y), egui::pos2(x + bar_w, y)],
+                Stroke::new(2.0_f32, Color32::WHITE),
+            );
+        }
+        painter.rect_stroke(
+            bar,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, BORDER_GREY),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let font = egui::FontId::proportional(9.0);
+    let cx = rect.center().x;
+    painter.text(
+        egui::pos2(cx, rect.top() + 5.0),
+        egui::Align2::CENTER_CENTER,
+        "-Inf.",
+        font.clone(),
+        TEXT_BLACK,
+    );
+    for (i, label) in ["3", "9", "15", "21", "27", "33", "39", "45", "51", "57"]
+        .iter()
+        .enumerate()
+    {
+        let y = rect.top() + 26.0 + i as f32 * 22.5;
+        painter.text(
+            egui::pos2(cx, y),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font.clone(),
+            TEXT_BLACK,
+        );
+    }
 }
 
 /// Show the full Record dialog with device lists and live meter
@@ -2593,31 +2974,37 @@ pub fn show_record_full(
     state.peak_r = (state.peak_r * 0.98).max(state.level_r);
     let mut action = None;
     let mut close = false;
-    dialog_window("Record", open, 660.0, true).show(ctx, |ui| {
+    // Reference 52: ~540x340, meter at the left, Start/Cancel as a
+    // 75x23 column at the top-right, Monitor/Attributes/Change...
+    // along the bottom.
+    dialog_window("Record", open, 524.0, true).show(ctx, |ui| {
         style_dialog_ui(ui);
         ui.horizontal_top(|ui| {
             record_meter(ui, state.level, state.level_r, state.peak_l, state.peak_r);
             ui.add_space(6.0);
             ui.vertical(|ui| {
+                ui.set_min_width(362.0);
                 ui.add_enabled_ui(!state.recording, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Record type:");
+                        ui.add_space(18.0);
                         ui.radio_value(&mut state.midi, false, "Audio");
+                        ui.add_space(18.0);
                         ui.radio_value(&mut state.midi, true, "MIDI");
                     });
+                    ui.add_space(4.0);
                     egui::Grid::new("record-grid")
                         .num_columns(2)
-                        .spacing([8.0, 4.0])
+                        .spacing([8.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("File name:");
-                            ui.horizontal(|ui| {
-                                ui.label(state.take_file_name(lists.project_name));
-                                ui.label("Take:");
-                                ui.add(egui::DragValue::new(&mut state.take_number).range(1..=999));
-                            });
+                            if text_field(ui, &mut state.filename, 272.0).changed() {
+                                // An edited name wins over the take template.
+                                state.take_template.clear();
+                            }
                             ui.end_row();
                             ui.label("Record folder:");
-                            folder_field(ui, &mut state.folder, 280.0);
+                            folder_field(ui, &mut state.folder, 191.0);
                             ui.end_row();
                             ui.label("Free space:");
                             ui.label(if state.free_space.is_empty() {
@@ -2627,27 +3014,38 @@ pub fn show_record_full(
                             });
                             ui.end_row();
                             ui.label("Time recorded:");
-                            ui.monospace(state.time_recorded.as_str());
+                            ui.label(state.time_recorded.as_str());
                             ui.end_row();
                         });
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
                     ui.label("Record from:");
-                    ui.radio_value(&mut state.from_start, true, "Start of project");
                     ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.radio_value(&mut state.from_start, true, "Start of project");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
                         ui.radio_value(&mut state.from_start, false, "Position:");
                         ui.add_enabled(
                             !state.from_start,
                             egui::TextEdit::singleline(&mut state.position)
-                                .desired_width(90.0)
+                                .desired_width(75.0)
+                                .min_size(egui::vec2(75.0, 21.0))
                                 .background_color(FIELD_WHITE),
                         );
                     });
+                    ui.add_space(4.0);
                     ui.checkbox(
                         &mut state.beatmapped,
                         "Make new track follow project tempo (tempo-mapped track)",
                     );
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label("Record device:");
                         if state.midi {
                             combo_device(
@@ -2656,7 +3054,7 @@ pub fn show_record_full(
                                 &mut state.device,
                                 lists.midi_inputs,
                                 NO_DEVICE,
-                                240.0,
+                                272.0,
                             );
                         } else {
                             combo_device(
@@ -2664,13 +3062,96 @@ pub fn show_record_full(
                                 "record-audio-device",
                                 &mut state.device,
                                 lists.input_devices,
-                                "System default",
-                                240.0,
+                                NO_DEVICE,
+                                272.0,
                             );
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut state.monitor, "Monitor");
+                });
+                if let Err(err) = state.plan(lists.beats_per_measure, lists.project_name) {
+                    ui.colored_label(Color32::from_rgb(180, 30, 30), err);
+                }
+                if state.recording {
+                    ui.colored_label(Color32::from_rgb(180, 30, 30), "Recording...");
+                }
+            });
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let valid = state
+                    .plan(lists.beats_per_measure, lists.project_name)
+                    .is_ok();
+                if state.recording {
+                    if dialog_button(ui, "Stop").clicked() {
+                        state.recording = false;
+                        action = Some(RecordAction::Stop);
+                        close = true;
+                    }
+                } else if dialog_button_enabled(ui, valid, "Start").clicked() {
+                    state.filename = state.take_file_name(lists.project_name);
+                    state.recording = true;
+                    state.peak_l = 0.0;
+                    state.peak_r = 0.0;
+                    action = Some(RecordAction::Start);
+                }
+                if dialog_button(ui, "Cancel").clicked() {
+                    state.recording = false;
+                    action = Some(RecordAction::Cancel);
+                    close = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        // Bottom row as captured: Monitor at the left, Attributes,
+        // and the Change... button at the bottom-right. Change...
+        // toggles the format/input/take section below the row.
+        let change_id = egui::Id::new("record-change-open");
+        let mut change_open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(change_id).unwrap_or(false));
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!state.recording, |ui| {
+                ui.checkbox(&mut state.monitor, "Monitor");
+            });
+            ui.add_space(18.0);
+            ui.label("Attributes:");
+            ui.add_space(18.0);
+            ui.label(format!(
+                "{}, {} Bit",
+                group_thousands(state.sample_rate),
+                state.bit_depth
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if dialog_button(ui, "Change...").clicked() {
+                    change_open = !change_open;
+                }
+            });
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(change_id, change_open));
+        if change_open {
+            ui.add_enabled_ui(!state.recording, |ui| {
+                egui::Grid::new("record-change-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Sample rate:");
+                        let mut rate = state.sample_rate as i32;
+                        if combo_i32(
+                            ui,
+                            "record-sample-rate",
+                            &mut rate,
+                            &[22_050, 44_100, 48_000, 88_200, 96_000, 192_000],
+                            110.0,
+                        ) {
+                            state.sample_rate = rate as u32;
+                        }
+                        ui.end_row();
+                        ui.label("Bit depth:");
+                        let mut bits = state.bit_depth as i32;
+                        if combo_i32(ui, "record-bit-depth", &mut bits, &[16, 24, 32], 110.0) {
+                            state.bit_depth = bits as u32;
+                        }
+                        ui.end_row();
                         if !state.midi {
                             ui.label("Input:");
                             combo_str(
@@ -2685,95 +3166,35 @@ pub fn show_record_full(
                                 ],
                                 110.0,
                             );
+                            ui.end_row();
                         }
+                        ui.label("Take number:");
+                        ui.add(egui::DragValue::new(&mut state.take_number).range(1..=999));
+                        ui.end_row();
+                        ui.label("Count-in (bars):");
+                        ui.add(egui::DragValue::new(&mut state.count_in_bars).range(0..=16));
+                        ui.end_row();
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Attributes:");
-                        ui.label(format!("{}, {} Bit", state.sample_rate, state.bit_depth));
-                        ui.label("Change...");
-                        egui::ComboBox::from_id_salt("record-sample-rate")
-                            .selected_text(format!("{} Hz", state.sample_rate))
-                            .width(110.0)
-                            .show_ui(ui, |ui| {
-                                for rate in [22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000] {
-                                    ui.selectable_value(
-                                        &mut state.sample_rate,
-                                        rate,
-                                        format!("{rate} Hz"),
-                                    );
-                                }
-                            });
-                        egui::ComboBox::from_id_salt("record-bit-depth")
-                            .selected_text(format!("{} Bit", state.bit_depth))
-                            .width(90.0)
-                            .show_ui(ui, |ui| {
-                                for bits in [16u32, 24, 32] {
-                                    ui.selectable_value(
-                                        &mut state.bit_depth,
-                                        bits,
-                                        format!("{bits} Bit"),
-                                    );
-                                }
-                            });
-                    });
-                });
-                if let Err(err) = state.plan(lists.beats_per_measure, lists.project_name) {
-                    ui.colored_label(Color32::from_rgb(180, 30, 30), err);
-                }
-                if state.recording {
-                    ui.colored_label(
-                        Color32::from_rgb(180, 30, 30),
-                        format!("{} Recording...", ph::RECORD),
-                    );
-                }
             });
-            // Reference capture 52: Start/Stop/Cancel stacked at the
-            // top-right of the dialog, beside the fields.
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                let valid = state
-                    .plan(lists.beats_per_measure, lists.project_name)
-                    .is_ok();
-                if ui
-                    .add_enabled(
-                        !state.recording && valid,
-                        egui::Button::new(format!("{} Start", ph::RECORD))
-                            .corner_radius(CornerRadius::ZERO)
-                            .min_size(egui::vec2(75.0, 23.0)),
-                    )
-                    .clicked()
-                {
-                    state.filename = state.take_file_name(lists.project_name);
-                    state.recording = true;
-                    state.peak_l = 0.0;
-                    state.peak_r = 0.0;
-                    action = Some(RecordAction::Start);
-                }
-                if ui
-                    .add_enabled(
-                        state.recording,
-                        egui::Button::new(format!("{} Stop", ph::STOP))
-                            .corner_radius(CornerRadius::ZERO)
-                            .min_size(egui::vec2(75.0, 23.0)),
-                    )
-                    .clicked()
-                {
-                    state.recording = false;
-                    action = Some(RecordAction::Stop);
-                    close = true;
-                }
-                if dialog_button(ui, "Cancel").clicked() {
-                    state.recording = false;
-                    action = Some(RecordAction::Cancel);
-                    close = true;
-                }
-            });
-        });
+        }
     });
     if close {
         *open = false;
     }
     action
+}
+
+/// Thousands-grouped integer, e.g. `44,100` for the Attributes line.
+fn group_thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Legacy Record dialog without device lists/levels: same dialog,
@@ -2843,72 +3264,89 @@ pub fn show_tempo_key(
     }
     let mut confirmed = false;
     let mut close = false;
-    dialog_window("Tempo/Key/Time Signature Change", open, 360.0, true).show(ctx, |ui| {
+    // Reference 54: ~331x175, 80px fields, OK/Cancel as a 75x23
+    // column at the top-right (no separator, no bottom row).
+    dialog_window("Tempo/Key/Time Signature Change", open, 324.0, true).show(ctx, |ui| {
         style_dialog_ui(ui);
-        egui::Grid::new("tempo-key-grid")
-            .num_columns(2)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                ui.checkbox(&mut state.change_key, "Key change:");
-                ui.add_enabled_ui(state.change_key, |ui| {
-                    egui::ComboBox::from_id_salt("tempo-key-root")
-                        .selected_text(key_name(state.key_root))
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            for root in 0..12 {
-                                ui.selectable_value(
-                                    &mut state.key_root,
-                                    root,
-                                    KEY_NAMES[root as usize],
-                                );
-                            }
+        ui.horizontal_top(|ui| {
+            egui::Grid::new("tempo-key-grid")
+                .num_columns(2)
+                .spacing([8.0, 8.0])
+                .show(ui, |ui| {
+                    ui.checkbox(&mut state.change_key, "Key change:");
+                    ui.add_enabled_ui(state.change_key, |ui| {
+                        let mut root = state.key_root;
+                        let pairs: Vec<(String, String)> = KEY_NAMES
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| (i.to_string(), n.to_string()))
+                            .collect();
+                        let refs: Vec<(&str, &str)> = pairs
+                            .iter()
+                            .map(|(a, b)| (a.as_str(), b.as_str()))
+                            .collect();
+                        let mut text = root.to_string();
+                        if combo_str(ui, "tempo-key-root", &mut text, &refs, 80.0) {
+                            root = text.parse().unwrap_or(root);
+                            state.key_root = root;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.checkbox(&mut state.change_tempo, "Tempo change (BPM):");
+                    ui.add_enabled(
+                        state.change_tempo,
+                        egui::DragValue::new(&mut state.tempo_bpm)
+                            .range(40.0..=300.0)
+                            .speed(0.1)
+                            .fixed_decimals(3),
+                    );
+                    ui.end_row();
+
+                    ui.checkbox(&mut state.change_sig, "Time Signature change");
+                    ui.label("");
+                    ui.end_row();
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.add_enabled_ui(state.change_sig, |ui| {
+                            ui.label("Beats per measure:");
                         });
-                });
-                ui.end_row();
+                    });
+                    ui.add_enabled(
+                        state.change_sig,
+                        egui::DragValue::new(&mut state.num).range(1..=32),
+                    );
+                    ui.end_row();
 
-                ui.checkbox(&mut state.change_tempo, "Tempo change (BPM):");
-                ui.add_enabled(
-                    state.change_tempo,
-                    egui::DragValue::new(&mut state.tempo_bpm)
-                        .range(40.0..=300.0)
-                        .speed(0.1)
-                        .fixed_decimals(3),
-                );
-                ui.end_row();
-
-                ui.checkbox(&mut state.change_sig, "Time Signature change");
-                ui.label("");
-                ui.end_row();
-
-                ui.label("Beats per measure:");
-                ui.add_enabled(
-                    state.change_sig,
-                    egui::DragValue::new(&mut state.num).range(1..=32),
-                );
-                ui.end_row();
-
-                ui.label("Beat value:");
-                ui.add_enabled_ui(state.change_sig, |ui| {
-                    egui::ComboBox::from_id_salt("tempo-key-den")
-                        .selected_text(format!("{}", state.den))
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            for den in [1, 2, 4, 8, 16, 32] {
-                                ui.selectable_value(&mut state.den, den, format!("{den}"));
-                            }
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.add_enabled_ui(state.change_sig, |ui| {
+                            ui.label("Beat value:");
                         });
+                    });
+                    ui.add_enabled_ui(state.change_sig, |ui| {
+                        combo_i32(
+                            ui,
+                            "tempo-key-den",
+                            &mut state.den,
+                            &[1, 2, 4, 8, 16, 32],
+                            80.0,
+                        );
+                    });
+                    ui.end_row();
                 });
-                ui.end_row();
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if dialog_button(ui, "OK").clicked() {
+                    confirmed = true;
+                    close = true;
+                }
+                if dialog_button(ui, "Cancel").clicked() {
+                    close = true;
+                }
             });
-        ui.separator();
-        ui.horizontal(|ui| {
-            if dialog_button(ui, "OK").clicked() {
-                confirmed = true;
-                close = true;
-            }
-            if dialog_button(ui, "Cancel").clicked() {
-                close = true;
-            }
         });
     });
     if close {

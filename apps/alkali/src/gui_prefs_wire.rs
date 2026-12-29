@@ -524,28 +524,36 @@ impl AlkaliApp {
         };
         egui::Window::new(title)
             .open(&mut open)
+            .collapsible(false)
             .resizable(false)
+            .frame(gui_dialogs::dialog_frame())
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 gui_dialogs::style_dialog_ui(ui);
                 if let Some(prompt) = &mut self.wire.marker_prompt {
                     ui.horizontal(|ui| {
                         ui.label("Name:");
-                        let resp = ui
-                            .add(egui::TextEdit::singleline(&mut prompt.name).desired_width(220.0));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut prompt.name)
+                                .desired_width(220.0)
+                                .min_size(egui::vec2(220.0, 21.0))
+                                .background_color(egui::Color32::WHITE),
+                        );
                         resp.request_focus();
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             confirm = true;
                         }
                     });
-                    ui.label(format!("At beat {:.1}", prompt.beat));
+                    ui.weak(format!("At beat {:.1}", prompt.beat));
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
-                        confirm = true;
-                    }
-                    if ui.button("Cancel").clicked() {
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if gui_dialogs::dialog_button(ui, "Cancel").clicked() {
                         cancel = true;
+                    }
+                    if gui_dialogs::dialog_button(ui, "OK").clicked() {
+                        confirm = true;
                     }
                 });
             });

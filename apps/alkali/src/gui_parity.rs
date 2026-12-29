@@ -36,7 +36,7 @@ pub const METER_LOW: egui::Color32 = egui::Color32::from_rgb(0x00, 0xFF, 0x55);
 /// Meter fill at high level (yellow-green, near the top of the scale).
 pub const METER_HIGH: egui::Color32 = egui::Color32::from_rgb(0xC9, 0xFC, 0x11);
 /// Unlit meter scale / background.
-pub const METER_UNLIT: egui::Color32 = egui::Color32::from_rgb(0x00, 0x7F, 0x2A);
+pub const METER_UNLIT: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x78, 0x6A);
 /// Peak-hold segment.
 pub const METER_HOLD: egui::Color32 = egui::Color32::from_rgb(0x7F, 0xFF, 0xAA);
 /// Latched clip/over box.
@@ -347,11 +347,7 @@ pub fn draw_meter(
     }
 
     // Clip box: solid red while latched, dark red otherwise.
-    let clip_fill = if *clip {
-        METER_CLIP
-    } else {
-        egui::Color32::from_rgb(0x50, 0x00, 0x00)
-    };
+    let clip_fill = if *clip { METER_CLIP } else { METER_UNLIT };
     painter.rect_filled(clip_box, 0.0, clip_fill);
     painter.rect_stroke(
         rect,
@@ -468,18 +464,38 @@ pub const MIXER_CTX: &[(&str, &str)] = &[
 /// any, and closes the menu on click.
 pub fn context_menu_items(ui: &mut egui::Ui, items: &[(&str, &str)]) -> Option<usize> {
     let mut clicked = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
     for (i, (label, shortcut)) in items.iter().enumerate() {
-        let response = ui
-            .horizontal(|ui| {
-                let response = ui.selectable_label(false, *label);
-                if !shortcut.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(*shortcut);
-                    });
-                }
-                response
-            })
-            .inner;
+        if label.is_empty() {
+            ui.separator();
+            continue;
+        }
+        // Reference separator positions, keyed by the following label.
+        if matches!(
+            *label,
+            "Cut"
+                | "Duplicate Track"
+                | "Pitch Shift Track"
+                | "Set Default Track Properties..."
+                | "Split at Cursor"
+                | "Pitch Shift"
+                | "Quick Fade Edges"
+                | "Properties..."
+                | "Zoom to Loop Region"
+                | "Render to New Track..."
+                | "Explore Current Folder"
+                | "Delete"
+                | "Properties"
+                | "Project Audio Properties..."
+        ) && i > 0
+        {
+            ui.separator();
+        }
+        let mut btn = egui::Button::new(format!("      {label}")).min_size(egui::vec2(0.0, 20.0));
+        if !shortcut.is_empty() {
+            btn = btn.shortcut_text(*shortcut);
+        }
+        let response = ui.add(btn);
         if response.clicked() {
             clicked = Some(i);
             ui.close();
@@ -510,7 +526,7 @@ fn explorer_candidates(home: &Path, network: &Path) -> Vec<(String, Vec<PathBuf>
         ("Desktop".to_string(), xdg("XDG_DESKTOP_DIR", "Desktop")),
         ("This PC".to_string(), vec![home.to_path_buf()]),
         (
-            "Documents".to_string(),
+            "My Documents".to_string(),
             xdg("XDG_DOCUMENTS_DIR", "Documents"),
         ),
         ("Network".to_string(), vec![network.to_path_buf()]),
@@ -560,11 +576,21 @@ pub fn explorer_roots() -> Vec<(String, PathBuf)> {
     let network = PathBuf::from(r"\\");
     #[cfg(not(windows))]
     let network = PathBuf::from("/");
-    let candidates = match home_dir() {
-        Some(home) => explorer_candidates(&home, &network),
-        None => vec![("Network".to_string(), vec![network])],
-    };
-    pick_existing(candidates, &|p: &Path| p.is_dir())
+    // Always show the five reference roots; fall back to the home
+    // directory when a named folder does not exist yet.
+    match home_dir() {
+        Some(home) => explorer_candidates(&home, &network)
+            .into_iter()
+            .map(|(label, paths)| {
+                let path = paths
+                    .into_iter()
+                    .find(|p| p.is_dir())
+                    .unwrap_or_else(|| home.clone());
+                (label, path)
+            })
+            .collect(),
+        None => vec![("Network".to_string(), network)],
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,10 +1386,9 @@ pub fn show_chopper(
 
     let width = ui.available_width().max(80.0);
     let (beat_ruler, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
-    let (wave, wave_resp) = ui.allocate_exact_size(
-        egui::vec2(width, CHOPPER_WAVE_HEIGHT),
-        egui::Sense::click_and_drag(),
-    );
+    let wave_h = (ui.available_height() - 92.0).clamp(80.0, 340.0);
+    let (wave, wave_resp) =
+        ui.allocate_exact_size(egui::vec2(width, wave_h), egui::Sense::click_and_drag());
     let (time_ruler, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
     let (scrollbar, scroll_resp) =
         ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::click_and_drag());
@@ -1606,11 +1631,6 @@ pub fn show_chopper(
             state.select_segment(0);
             action = state.audition_selected();
         }
-        ui.label(format!(
-            "{} slices, {} segments",
-            normalized_slices(&state.slices).len(),
-            state.segment_count()
-        ));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let readout = match state.selected_bounds() {
                 Some((start, _)) if state.beats > 0.0 => {
@@ -1619,7 +1639,7 @@ pub fn show_chopper(
                 Some((start, _)) => format_time_hms(start * state.duration_secs),
                 None => "-".to_string(),
             };
-            ui.monospace(readout);
+            ui.add(egui::Label::new(readout).selectable(false));
         });
     });
 
@@ -2777,7 +2797,13 @@ mod tests {
         let labels: Vec<&str> = candidates.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(
             labels,
-            ["Desktop", "This PC", "Documents", "Network", "My Favorites"]
+            [
+                "Desktop",
+                "This PC",
+                "My Documents",
+                "Network",
+                "My Favorites"
+            ]
         );
 
         // Everything exists: This PC is home, Network is the root.
