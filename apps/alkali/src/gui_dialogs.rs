@@ -241,6 +241,8 @@ pub fn dialog_visuals() -> egui::Visuals {
     v.widgets.open.bg_fill = p.field_bg;
     v.widgets.open.weak_bg_fill = p.field_bg;
     v.widgets.open.bg_stroke = Stroke::new(1.0_f32, border());
+    // Held-down widgets indent in dialogs too.
+    super::gui_theme::apply_pressed_visuals(&mut v);
     v
 }
 
@@ -298,30 +300,44 @@ pub(crate) fn dialog_button(ui: &mut Ui, label: &str) -> egui::Response {
 /// [`dialog_button`] with an enabled flag (disabled buttons keep the
 /// grey face and grey text, e.g. Apply / Start in the captures).
 pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> egui::Response {
-    // Allocate the exact 75x23 (or wider for long labels) rect and
-    // centre the text in it; a plain Button left-aligns its text
-    // inside vertical layouts, unlike the reference buttons.
+    // Classic push-button, custom-painted: raised bevel normally,
+    // sunken bevel + label shifted 1px while the mouse is down,
+    // flat grey and never indented when disabled.
     let text_w = ui
         .painter()
         .layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), text())
         .size()
         .x;
     let size = egui::vec2((text_w + 16.0).max(75.0), 23.0);
-    ui.allocate_ui_with_layout(
+    let (rect, resp) = ui.allocate_exact_size(
         size,
-        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-        |ui| {
-            ui.add_enabled(
-                enabled,
-                egui::Button::new(egui::RichText::new(label).size(11.0))
-                    .fill(face())
-                    .stroke(Stroke::new(1.0_f32, border()))
-                    .corner_radius(CornerRadius::ZERO)
-                    .min_size(size),
-            )
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
         },
-    )
-    .inner
+    );
+    let indented = super::gui_theme::is_indented(&resp, enabled, false);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        super::gui_theme::button_face(enabled, resp.hovered(), indented),
+    );
+    super::gui_theme::paint_bevel(&painter, rect, indented);
+    let offset = super::gui_theme::pressed_offset(enabled, resp.is_pointer_button_down_on(), false);
+    painter.text(
+        rect.center() + offset,
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.0),
+        if enabled {
+            text()
+        } else {
+            palette().disabled_text
+        },
+    );
+    resp
 }
 
 /// Classic tab strip: 20px tabs sharing 1px borders, the selected
@@ -347,16 +363,22 @@ pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> O
             } else {
                 rect.translate(egui::vec2(0.0, 2.0))
             };
+            let indented = super::gui_theme::is_indented(&resp, true, false);
             let painter = ui.painter();
             painter.rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                if active {
+                if indented {
+                    palette().pressed
+                } else if active {
                     palette().tab_active
                 } else {
                     palette().tab_inactive
                 },
             );
+            if indented {
+                super::gui_theme::paint_bevel(painter, rect, true);
+            }
             let border = Stroke::new(1.0_f32, border());
             painter.line_segment([rect.left_top(), rect.right_top()], border);
             painter.line_segment([rect.left_top(), rect.left_bottom()], border);
@@ -365,7 +387,12 @@ pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> O
                 painter.line_segment([rect.left_bottom(), rect.right_bottom()], border);
             }
             painter.text(
-                rect.center(),
+                rect.center()
+                    + super::gui_theme::pressed_offset(
+                        true,
+                        resp.is_pointer_button_down_on(),
+                        false,
+                    ),
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::proportional(11.0),
@@ -433,20 +460,16 @@ pub(crate) fn dialog_title_bar(
                 egui::Sense::click(),
             )
             .on_hover_text(hover);
-        let fill = if resp.hovered() {
-            button_hover()
-        } else {
-            face()
-        };
-        painter.rect_filled(btn, CornerRadius::ZERO, fill);
-        painter.rect_stroke(
+        let indented = super::gui_theme::is_indented(&resp, true, false);
+        painter.rect_filled(
             btn,
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, border()),
-            egui::StrokeKind::Inside,
+            super::gui_theme::button_face(true, resp.hovered(), indented),
         );
+        super::gui_theme::paint_bevel(&painter, btn, indented);
         painter.text(
-            btn.center(),
+            btn.center()
+                + super::gui_theme::pressed_offset(true, resp.is_pointer_button_down_on(), false),
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(11.0),
@@ -500,15 +523,47 @@ pub(crate) fn more_section<R>(
 /// Small square toolbar button (reference dock/dialog toolbars are
 /// rows of ~20px icon buttons). `glyph` is a Phosphor icon or text.
 pub(crate) fn tool_square(ui: &mut Ui, glyph: &str, hover: &str, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(glyph).size(12.0))
-            .fill(face())
-            .stroke(Stroke::new(1.0_f32, border()))
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(egui::vec2(22.0, 21.0)),
-    )
-    .on_hover_text(hover)
+    tool_square_selected(ui, glyph, hover, enabled, false)
+}
+
+/// [`tool_square`] for toggles: stays indented while `selected`.
+pub(crate) fn tool_square_selected(
+    ui: &mut Ui,
+    glyph: &str,
+    hover: &str,
+    enabled: bool,
+    selected: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(22.0, 21.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let indented = super::gui_theme::is_indented(&resp, enabled, selected);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        super::gui_theme::button_face(enabled, resp.hovered(), indented),
+    );
+    super::gui_theme::paint_bevel(&painter, rect, indented);
+    let offset =
+        super::gui_theme::pressed_offset(enabled, resp.is_pointer_button_down_on(), selected);
+    painter.text(
+        rect.center() + offset,
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(12.0),
+        if enabled {
+            text()
+        } else {
+            palette().disabled_text
+        },
+    );
+    resp.on_hover_text(hover)
 }
 
 /// Slider with a visible classic groove: the dialog visuals paint
@@ -543,14 +598,21 @@ fn bottom_right_buttons_enabled<const N: usize>(
     enabled: [bool; N],
 ) -> [bool; N] {
     let mut clicked = [false; N];
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for i in (0..N).rev() {
-            if dialog_button_enabled(ui, enabled[i], labels[i]).clicked() {
-                clicked[i] = true;
+    // Fixed-height row: a bare right-to-left centred layout would
+    // centre the buttons in *all* remaining height, which in a
+    // resizable dialog feeds back and grows the window each frame.
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 23.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for i in (0..N).rev() {
+                if dialog_button_enabled(ui, enabled[i], labels[i]).clicked() {
+                    clicked[i] = true;
+                }
             }
-        }
-    });
+        },
+    );
     clicked
 }
 
@@ -643,9 +705,12 @@ pub(crate) fn combo_plain(
 /// consistent family of windows rather than mixed egui panels.
 pub(crate) struct DialogWindow<'a> {
     title: &'a str,
+    id: Option<egui::Id>,
     open: Option<&'a mut bool>,
     default_pos: Option<[f32; 2]>,
     default_size: Option<[f32; 2]>,
+    min_size: Option<[f32; 2]>,
+    max_size: Option<[f32; 2]>,
     width: Option<f32>,
     resizable: bool,
     modal: bool,
@@ -656,14 +721,31 @@ impl<'a> DialogWindow<'a> {
     pub(crate) fn new(title: &'a str) -> Self {
         Self {
             title,
+            id: None,
             open: None,
             default_pos: None,
             default_size: None,
+            min_size: None,
+            max_size: None,
             width: None,
             resizable: false,
             modal: false,
             show_help: false,
         }
+    }
+    /// Explicit egui id, for dialogs whose titles collide (the
+    /// error box and the splash are both titled "Alkali").
+    pub(crate) fn id(mut self, id: impl std::hash::Hash) -> Self {
+        self.id = Some(egui::Id::new(id));
+        self
+    }
+    pub(crate) fn min_size(mut self, size: [f32; 2]) -> Self {
+        self.min_size = Some(size);
+        self
+    }
+    pub(crate) fn max_size(mut self, size: [f32; 2]) -> Self {
+        self.max_size = Some(size);
+        self
     }
     pub(crate) fn open(mut self, open: &'a mut bool) -> Self {
         self.open = Some(open);
@@ -700,9 +782,12 @@ impl<'a> DialogWindow<'a> {
     ) -> Option<egui::InnerResponse<Option<R>>> {
         let DialogWindow {
             title,
+            id,
             open,
             default_pos,
             default_size,
+            min_size,
+            max_size,
             width,
             resizable,
             modal,
@@ -725,6 +810,16 @@ impl<'a> DialogWindow<'a> {
                 .default_width(width)
                 .min_width(width)
                 .max_width(width);
+        }
+        // Explicit id/min/max win over the fixed-width defaults.
+        if let Some(id) = id {
+            window = window.id(id);
+        }
+        if let Some(size) = min_size {
+            window = window.min_size(size);
+        }
+        if let Some(size) = max_size {
+            window = window.max_size(size);
         }
         if modal {
             window = window
@@ -764,6 +859,24 @@ fn dialog_window<'a>(
         .resizable(false)
         .modal(modal)
         .help(help)
+}
+
+/// [`dialog_window`] variant with resizable height: fixed width,
+/// height between `min_h` and `max_h`, starting at `default_h`.
+fn dialog_window_resizable_height<'a>(
+    title: &'a str,
+    open: &'a mut bool,
+    width: f32,
+    modal: bool,
+    default_h: f32,
+    min_h: f32,
+    max_h: f32,
+) -> DialogWindow<'a> {
+    dialog_window(title, open, width, modal)
+        .resizable(true)
+        .default_size([width, default_h])
+        .min_size([width, min_h])
+        .max_size([width, max_h])
 }
 
 /// Esc pressed this frame (modal dialogs own it: Cancel).
@@ -868,144 +981,149 @@ pub fn show_event_properties(
     // checkbox; no separator and no Close button (title-bar X only).
     // The remaining fields are superset wiring, folded away by
     // default under "More".
-    dialog_window("Event Properties", open, 264.0, false).show(ctx, |ui| {
-        style_dialog_ui(ui);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(if state.track_name.is_empty() {
-                    "(unnamed track)"
-                } else {
-                    state.track_name.as_str()
-                })
-                .size(13.0)
-                .strong(),
-            )
-            .truncate(),
-        );
-        ui.add_space(10.0);
-        egui::Grid::new("event-props-grid")
-            .num_columns(2)
-            .spacing([8.0, 12.0])
-            .show(ui, |ui| {
-                ui.label("Start offset (samples):");
-                changed |= ui
-                    .add_sized(
-                        [85.0, 21.0],
-                        egui::DragValue::new(&mut state.source_start_samples)
-                            .range(0..=i64::MAX)
-                            .speed(16.0),
-                    )
-                    .changed();
-                ui.end_row();
+    dialog_window_resizable_height("Event Properties", open, 264.0, false, 300.0, 200.0, 560.0)
+        .show(ctx, |ui| {
+            style_dialog_ui(ui);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(if state.track_name.is_empty() {
+                                "(unnamed track)"
+                            } else {
+                                state.track_name.as_str()
+                            })
+                            .size(13.0)
+                            .strong(),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(10.0);
+                    egui::Grid::new("event-props-grid")
+                        .num_columns(2)
+                        .spacing([8.0, 12.0])
+                        .show(ui, |ui| {
+                            ui.label("Start offset (samples):");
+                            changed |= ui
+                                .add_sized(
+                                    [85.0, 21.0],
+                                    egui::DragValue::new(&mut state.source_start_samples)
+                                        .range(0..=i64::MAX)
+                                        .speed(16.0),
+                                )
+                                .changed();
+                            ui.end_row();
 
-                ui.label("Pitch shift (semitones):");
-                changed |= ui
-                    .add_sized(
-                        [85.0, 21.0],
-                        egui::DragValue::new(&mut state.pitch_semitones)
-                            .range(-24.0..=24.0)
-                            .speed(0.01)
-                            .fixed_decimals(3),
-                    )
-                    .changed();
-                ui.end_row();
-            });
-        ui.add_space(12.0);
-        changed |= ui
-            .checkbox(&mut state.quick_fade, "Quick fade edges to prevent clicks")
-            .changed();
-        egui::CollapsingHeader::new("More")
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::Grid::new("event-props-more-grid")
-                    .num_columns(2)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label("Track type:");
-                        changed |= combo_str(
-                            ui,
-                            "event-track-kind",
-                            &mut state.track_kind,
-                            &[
-                                ("loop", "Loop"),
-                                ("oneshot", "One-shot"),
-                                ("beatmapped", "Tempo-mapped"),
-                                ("midi", "MIDI"),
-                                ("bus", "Bus"),
-                            ],
-                            120.0,
-                        );
-                        ui.end_row();
-                        ui.label("Start (beats):");
-                        changed |= ui
-                            .add_sized(
-                                [85.0, 21.0],
-                                egui::DragValue::new(&mut state.start)
-                                    .range(0.0..=1_000_000.0)
-                                    .speed(0.25)
-                                    .fixed_decimals(3),
-                            )
-                            .changed();
-                        ui.end_row();
-                        ui.label("Length (beats):");
-                        changed |= ui
-                            .add_sized(
-                                [85.0, 21.0],
-                                egui::DragValue::new(&mut state.length)
-                                    .range(0.001..=1_000_000.0)
-                                    .speed(0.25)
-                                    .fixed_decimals(3),
-                            )
-                            .changed();
-                        ui.end_row();
-                        ui.label("Gain (dB):");
-                        changed |= ui
-                            .add_sized(
-                                [85.0, 21.0],
-                                egui::DragValue::new(&mut state.gain_db)
-                                    .range(-60.0..=12.0)
-                                    .speed(0.1)
-                                    .fixed_decimals(1),
-                            )
-                            .changed();
-                        ui.end_row();
-                        ui.label("Root note:");
-                        changed |= combo_plain(
-                            ui,
-                            "event-root-note",
-                            &mut state.root_note,
-                            &[
-                                "None", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#",
-                                "B",
-                            ],
-                            120.0,
-                        );
-                        ui.end_row();
-                        ui.label("Media tempo (BPM):");
-                        changed |= ui
-                            .add_sized(
-                                [85.0, 21.0],
-                                egui::DragValue::new(&mut state.tempo_bpm)
-                                    .range(0.0..=400.0)
-                                    .speed(0.1)
-                                    .fixed_decimals(3),
-                            )
-                            .changed();
-                        ui.end_row();
-                        ui.label("Media beats:");
-                        changed |= ui
-                            .add_sized(
-                                [85.0, 21.0],
-                                egui::DragValue::new(&mut state.beats)
-                                    .range(0.0..=1024.0)
-                                    .speed(0.25)
-                                    .fixed_decimals(2),
-                            )
-                            .changed();
-                        ui.end_row();
-                    });
-            });
-    });
+                            ui.label("Pitch shift (semitones):");
+                            changed |= ui
+                                .add_sized(
+                                    [85.0, 21.0],
+                                    egui::DragValue::new(&mut state.pitch_semitones)
+                                        .range(-24.0..=24.0)
+                                        .speed(0.01)
+                                        .fixed_decimals(3),
+                                )
+                                .changed();
+                            ui.end_row();
+                        });
+                    ui.add_space(12.0);
+                    changed |= ui
+                        .checkbox(&mut state.quick_fade, "Quick fade edges to prevent clicks")
+                        .changed();
+                    egui::CollapsingHeader::new("More")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("event-props-more-grid")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Track type:");
+                                    changed |= combo_str(
+                                        ui,
+                                        "event-track-kind",
+                                        &mut state.track_kind,
+                                        &[
+                                            ("loop", "Loop"),
+                                            ("oneshot", "One-shot"),
+                                            ("beatmapped", "Tempo-mapped"),
+                                            ("midi", "MIDI"),
+                                            ("bus", "Bus"),
+                                        ],
+                                        120.0,
+                                    );
+                                    ui.end_row();
+                                    ui.label("Start (beats):");
+                                    changed |= ui
+                                        .add_sized(
+                                            [85.0, 21.0],
+                                            egui::DragValue::new(&mut state.start)
+                                                .range(0.0..=1_000_000.0)
+                                                .speed(0.25)
+                                                .fixed_decimals(3),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                    ui.label("Length (beats):");
+                                    changed |= ui
+                                        .add_sized(
+                                            [85.0, 21.0],
+                                            egui::DragValue::new(&mut state.length)
+                                                .range(0.001..=1_000_000.0)
+                                                .speed(0.25)
+                                                .fixed_decimals(3),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                    ui.label("Gain (dB):");
+                                    changed |= ui
+                                        .add_sized(
+                                            [85.0, 21.0],
+                                            egui::DragValue::new(&mut state.gain_db)
+                                                .range(-60.0..=12.0)
+                                                .speed(0.1)
+                                                .fixed_decimals(1),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                    ui.label("Root note:");
+                                    changed |= combo_plain(
+                                        ui,
+                                        "event-root-note",
+                                        &mut state.root_note,
+                                        &[
+                                            "None", "C", "C#", "D", "D#", "E", "F", "F#", "G",
+                                            "G#", "A", "A#", "B",
+                                        ],
+                                        120.0,
+                                    );
+                                    ui.end_row();
+                                    ui.label("Media tempo (BPM):");
+                                    changed |= ui
+                                        .add_sized(
+                                            [85.0, 21.0],
+                                            egui::DragValue::new(&mut state.tempo_bpm)
+                                                .range(0.0..=400.0)
+                                                .speed(0.1)
+                                                .fixed_decimals(3),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                    ui.label("Media beats:");
+                                    changed |= ui
+                                        .add_sized(
+                                            [85.0, 21.0],
+                                            egui::DragValue::new(&mut state.beats)
+                                                .range(0.0..=1024.0)
+                                                .speed(0.25)
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                });
+                        });
+                });
+        });
     changed
 }
 
@@ -1982,73 +2100,89 @@ pub fn show_preferences_dirty(
     // Reference 50: ~434x442 dialog, classic tab strip over a
     // sunken page, Default All inside the page at bottom-right,
     // OK/Cancel/Apply below it at bottom-right (all 75x23).
-    dialog_window("Preferences", open, 444.0, true).show(ctx, |ui| {
-        style_dialog_ui(ui);
-        let labels: Vec<&str> = PrefsTab::ALL.iter().map(|t| t.label()).collect();
-        let selected = PrefsTab::ALL
-            .iter()
-            .position(|t| *t == state.tab)
-            .unwrap_or(0);
-        if let Some(i) = dialog_tab_bar(ui, &labels, selected) {
-            state.tab = PrefsTab::ALL[i];
-        }
-        sunken_group(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(404.0, 292.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(292.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_min_width(404.0);
-                            ui.set_min_height(292.0);
-                            match state.tab {
-                                PrefsTab::General => prefs_general(ui, state, &mut keyboard_ui),
-                                PrefsTab::Audio => prefs_audio(ui, state, lists),
-                                PrefsTab::Midi => prefs_midi(ui, state, lists),
-                                PrefsTab::Instruments => {
-                                    if prefs_instruments(ui, state, lists) {
-                                        action = PrefsAction::RescanPlugins;
+    dialog_window_resizable_height("Preferences", open, 444.0, true, 442.0, 320.0, 900.0).show(
+        ctx,
+        |ui| {
+            style_dialog_ui(ui);
+            let labels: Vec<&str> = PrefsTab::ALL.iter().map(|t| t.label()).collect();
+            let selected = PrefsTab::ALL
+                .iter()
+                .position(|t| *t == state.tab)
+                .unwrap_or(0);
+            if let Some(i) = dialog_tab_bar(ui, &labels, selected) {
+                state.tab = PrefsTab::ALL[i];
+            }
+            // Tab page follows the (resizable) dialog height. The
+            // reserve must cover everything below the page (group
+            // margins, Default All, button row): egui grows a
+            // resizable window to fit overflowing content, so
+            // under-reserving makes the dialog grow every frame.
+            let page_h = (ui.available_height() - 76.0).clamp(150.0, 760.0);
+            sunken_group(ui, |ui| {
+                let page_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(page_w, page_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(page_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(page_w);
+                                ui.set_min_height(page_h);
+                                match state.tab {
+                                    PrefsTab::General => prefs_general(ui, state, &mut keyboard_ui),
+                                    PrefsTab::Audio => prefs_audio(ui, state, lists),
+                                    PrefsTab::Midi => prefs_midi(ui, state, lists),
+                                    PrefsTab::Instruments => {
+                                        if prefs_instruments(ui, state, lists) {
+                                            action = PrefsAction::RescanPlugins;
+                                        }
                                     }
+                                    PrefsTab::Video => prefs_video(ui),
+                                    PrefsTab::Editing => prefs_editing(ui, state),
+                                    PrefsTab::Sync => prefs_sync(ui, state, lists),
+                                    PrefsTab::Other => prefs_other(ui, state),
                                 }
-                                PrefsTab::Video => prefs_video(ui),
-                                PrefsTab::Editing => prefs_editing(ui, state),
-                                PrefsTab::Sync => prefs_sync(ui, state, lists),
-                                PrefsTab::Other => prefs_other(ui, state),
-                            }
-                        });
-                },
-            );
-            ui.add_space(4.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if dialog_button_enabled(ui, !state.confirm_default_all, "Default All").clicked() {
-                    state.confirm_default_all = true;
-                }
+                            });
+                    },
+                );
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 23.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if dialog_button_enabled(ui, !state.confirm_default_all, "Default All")
+                            .clicked()
+                        {
+                            state.confirm_default_all = true;
+                        }
+                    },
+                );
             });
-        });
-        ui.add_space(6.0);
-        let dirty = extra_dirty || baseline.is_none_or(|base| state.is_dirty_vs(base));
-        let [ok, cancel, apply] = bottom_right_buttons_enabled(
-            ui,
-            ["OK", "Cancel", "Apply"],
-            [
-                !state.confirm_default_all,
-                !state.confirm_default_all,
-                dirty && !state.confirm_default_all,
-            ],
-        );
-        if ok {
-            action = PrefsAction::Applied;
-            close = true;
-        }
-        if cancel {
-            close = true;
-        }
-        if apply {
-            action = PrefsAction::Applied;
-        }
-    });
+            ui.add_space(6.0);
+            let dirty = extra_dirty || baseline.is_none_or(|base| state.is_dirty_vs(base));
+            let [ok, cancel, apply] = bottom_right_buttons_enabled(
+                ui,
+                ["OK", "Cancel", "Apply"],
+                [
+                    !state.confirm_default_all,
+                    !state.confirm_default_all,
+                    dirty && !state.confirm_default_all,
+                ],
+            );
+            if ok {
+                action = PrefsAction::Applied;
+                close = true;
+            }
+            if cancel {
+                close = true;
+            }
+            if apply {
+                action = PrefsAction::Applied;
+            }
+        },
+    );
     // "Default All" confirmation, modal over the preferences dialog.
     if state.confirm_default_all {
         let mut confirm_open = true;
@@ -2952,175 +3086,180 @@ pub fn show_render_as(
     // Reference 51: ~422px wide save dialog; Save/Cancel/Custom.../
     // About... form a 75x23 column at the right, aligned with the
     // File name / Save as type / Template / Description rows.
-    dialog_window("Render As", open, 430.0, true).show(ctx, |ui| {
-        style_dialog_ui(ui);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label("Save in:");
-            folder_field(ui, &mut state.folder, 252.0);
-        });
-        ui.add_space(6.0);
-        // File list for the save folder, as in the reference dialog.
-        let dir = if state.folder.trim().is_empty() {
-            std::path::PathBuf::from(".")
-        } else {
-            std::path::PathBuf::from(state.folder.trim())
-        };
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        names.sort();
-        sunken_field(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(104.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(402.0);
-                    ui.set_min_height(104.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Name");
-                        ui.add_space(226.0);
-                        ui.label("Date modified");
-                    });
-                    if names.len() > 50 {
-                        ui.weak(format!("(showing 50 of {} entries)", names.len()));
-                    }
-                    for name in names.iter().take(50) {
-                        let is_dir = dir.join(name).is_dir();
-                        let modified = std::fs::metadata(dir.join(name))
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| format_modified_date(d.as_secs()))
-                            .unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !is_dir,
-                                    egui::Button::selectable(state.filename == *name, name)
-                                        .min_size(egui::vec2(252.0, 15.0)),
-                                )
-                                .clicked()
-                            {
-                                state.filename = name
-                                    .rsplit_once('.')
-                                    .map(|(stem, _)| stem.to_string())
-                                    .unwrap_or_else(|| name.clone());
-                            }
-                            ui.label(modified);
-                        });
-                    }
-                });
-        });
-        ui.add_space(8.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                egui::Grid::new("render-as-grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("File name:");
-                        let resp = text_field(ui, &mut state.filename, 235.0);
-                        focus_once(ui.ctx(), "render-as", &resp);
-                        ui.end_row();
-
-                        ui.label("Save as type:");
-                        if combo_str(
-                            ui,
-                            "render-format",
-                            &mut state.format,
-                            &RENDER_FORMATS,
-                            235.0,
-                        ) {
-                            state.description =
-                                render_format_description(&state.format).to_string();
-                        }
-                        ui.end_row();
-
-                        ui.label("Template:");
-                        combo_plain(
-                            ui,
-                            "render-template",
-                            &mut state.template,
-                            &[
-                                "Default Template",
-                                "44,100 Hz, 16 Bit, Stereo",
-                                "48,000 Hz, 16 Bit, Stereo",
-                                "44,100 Hz, 24 Bit, Stereo",
-                                "48,000 Hz, 24 Bit, Stereo",
-                                "96,000 Hz, 24 Bit, Stereo",
-                            ],
-                            235.0,
-                        );
-                        ui.end_row();
-
-                        ui.label("Description:");
-                        ui.add(
-                            egui::TextEdit::multiline(&mut state.description)
-                                .desired_width(235.0)
-                                .desired_rows(2)
-                                .background_color(field()),
-                        );
-                        ui.end_row();
-                    });
-                ui.add_space(6.0);
-                ui.checkbox(&mut state.loop_only, "Render loop region only");
-                ui.checkbox(&mut state.markers, "Save project markers with media file");
-                ui.checkbox(
-                    &mut state.separate_tracks,
-                    "Save each track as a separate file",
-                );
-                ui.add_enabled(
-                    false,
-                    egui::Checkbox::new(
-                        &mut state.stretch_video,
-                        "Stretch video to fill output frame (do not letterbox)",
-                    ),
-                );
-                ui.add_enabled(
-                    false,
-                    egui::Checkbox::new(&mut state.fast_video_resize, "Fast video resizing"),
-                );
+    dialog_window_resizable_height("Render As", open, 430.0, true, 470.0, 380.0, 900.0).show(
+        ctx,
+        |ui| {
+            style_dialog_ui(ui);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label("Save in:");
+                folder_field(ui, &mut state.folder, 252.0);
             });
             ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let can_save = !state.filename.trim().is_empty();
-                if dialog_button_enabled(ui, can_save, "Save").clicked() {
-                    action = Some(RenderAction::Save);
-                }
-                if dialog_button(ui, "Cancel").clicked() {
-                    action = Some(RenderAction::Cancel);
-                }
-                ui.add_space(21.0);
-                if dialog_button(ui, "Custom...").clicked() {
-                    // Cycle template presets; the description follows.
-                    let presets = [
-                        "Default Template",
-                        "44,100 Hz, 16 Bit, Stereo",
-                        "48,000 Hz, 16 Bit, Stereo",
-                        "44,100 Hz, 24 Bit, Stereo",
-                        "48,000 Hz, 24 Bit, Stereo",
-                        "96,000 Hz, 24 Bit, Stereo",
-                    ];
-                    let idx = presets
-                        .iter()
-                        .position(|p| *p == state.template)
-                        .unwrap_or(0);
-                    state.template = presets[(idx + 1) % presets.len()].to_string();
-                    state.description = format!("Render {}", state.template);
-                }
-                if dialog_button(ui, "About...").clicked() {
-                    state.about_shown = !state.about_shown;
-                    state.description = render_format_description(&state.format).to_string();
-                }
+            // File list for the save folder, as in the reference dialog.
+            let dir = if state.folder.trim().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                std::path::PathBuf::from(state.folder.trim())
+            };
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            // File list follows the (resizable) dialog height.
+            let list_h = (ui.available_height() - 300.0).clamp(70.0, 560.0);
+            sunken_field(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(402.0);
+                        ui.set_min_height(list_h);
+                        ui.horizontal(|ui| {
+                            ui.label("Name");
+                            ui.add_space(226.0);
+                            ui.label("Date modified");
+                        });
+                        if names.len() > 50 {
+                            ui.weak(format!("(showing 50 of {} entries)", names.len()));
+                        }
+                        for name in names.iter().take(50) {
+                            let is_dir = dir.join(name).is_dir();
+                            let modified = std::fs::metadata(dir.join(name))
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| format_modified_date(d.as_secs()))
+                                .unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !is_dir,
+                                        egui::Button::selectable(state.filename == *name, name)
+                                            .min_size(egui::vec2(252.0, 15.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    state.filename = name
+                                        .rsplit_once('.')
+                                        .map(|(stem, _)| stem.to_string())
+                                        .unwrap_or_else(|| name.clone());
+                                }
+                                ui.label(modified);
+                            });
+                        }
+                    });
             });
-        });
-    });
+            ui.add_space(8.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    egui::Grid::new("render-as-grid")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("File name:");
+                            let resp = text_field(ui, &mut state.filename, 235.0);
+                            focus_once(ui.ctx(), "render-as", &resp);
+                            ui.end_row();
+
+                            ui.label("Save as type:");
+                            if combo_str(
+                                ui,
+                                "render-format",
+                                &mut state.format,
+                                &RENDER_FORMATS,
+                                235.0,
+                            ) {
+                                state.description =
+                                    render_format_description(&state.format).to_string();
+                            }
+                            ui.end_row();
+
+                            ui.label("Template:");
+                            combo_plain(
+                                ui,
+                                "render-template",
+                                &mut state.template,
+                                &[
+                                    "Default Template",
+                                    "44,100 Hz, 16 Bit, Stereo",
+                                    "48,000 Hz, 16 Bit, Stereo",
+                                    "44,100 Hz, 24 Bit, Stereo",
+                                    "48,000 Hz, 24 Bit, Stereo",
+                                    "96,000 Hz, 24 Bit, Stereo",
+                                ],
+                                235.0,
+                            );
+                            ui.end_row();
+
+                            ui.label("Description:");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut state.description)
+                                    .desired_width(235.0)
+                                    .desired_rows(2)
+                                    .background_color(field()),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut state.loop_only, "Render loop region only");
+                    ui.checkbox(&mut state.markers, "Save project markers with media file");
+                    ui.checkbox(
+                        &mut state.separate_tracks,
+                        "Save each track as a separate file",
+                    );
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut state.stretch_video,
+                            "Stretch video to fill output frame (do not letterbox)",
+                        ),
+                    );
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(&mut state.fast_video_resize, "Fast video resizing"),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let can_save = !state.filename.trim().is_empty();
+                    if dialog_button_enabled(ui, can_save, "Save").clicked() {
+                        action = Some(RenderAction::Save);
+                    }
+                    if dialog_button(ui, "Cancel").clicked() {
+                        action = Some(RenderAction::Cancel);
+                    }
+                    ui.add_space(21.0);
+                    if dialog_button(ui, "Custom...").clicked() {
+                        // Cycle template presets; the description follows.
+                        let presets = [
+                            "Default Template",
+                            "44,100 Hz, 16 Bit, Stereo",
+                            "48,000 Hz, 16 Bit, Stereo",
+                            "44,100 Hz, 24 Bit, Stereo",
+                            "48,000 Hz, 24 Bit, Stereo",
+                            "96,000 Hz, 24 Bit, Stereo",
+                        ];
+                        let idx = presets
+                            .iter()
+                            .position(|p| *p == state.template)
+                            .unwrap_or(0);
+                        state.template = presets[(idx + 1) % presets.len()].to_string();
+                        state.description = format!("Render {}", state.template);
+                    }
+                    if dialog_button(ui, "About...").clicked() {
+                        state.about_shown = !state.about_shown;
+                        state.description = render_format_description(&state.format).to_string();
+                    }
+                });
+            });
+        },
+    );
     if action.is_none() && esc_pressed(ctx) {
         action = Some(RenderAction::Cancel);
     } else if action.is_none() && enter_pressed(ctx) && !state.filename.trim().is_empty() {
@@ -3555,8 +3694,12 @@ pub fn show_record_full(
     // Reference 52: ~540x340, meter at the left, Start/Cancel as a
     // 75x23 column at the top-right, Monitor/Attributes/Change...
     // along the bottom.
-    dialog_window("Record", open, 524.0, true).show(ctx, |ui| {
+    dialog_window_resizable_height("Record", open, 524.0, true, 380.0, 300.0, 640.0)
+        .show(ctx, |ui| {
         style_dialog_ui(ui);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.horizontal_top(|ui| {
             record_meter(ui, state.level, state.level_r, state.peak_l, state.peak_r);
             ui.add_space(6.0);
@@ -3793,6 +3936,7 @@ pub fn show_record_full(
                     });
             });
         }
+            });
     });
     if action.is_none() && esc_pressed(ctx) {
         state.recording = false;
@@ -4133,8 +4277,12 @@ pub fn show_event_list(
             egui::Sense::click(),
         )
         .on_hover_text("About the list editor (opens Help)");
+    if about.is_pointer_button_down_on() {
+        super::gui_theme::paint_bevel(&painter, about_rect, true);
+    }
     painter.text(
-        about_rect.center(),
+        about_rect.center()
+            + super::gui_theme::pressed_offset(true, about.is_pointer_button_down_on(), false),
         egui::Align2::CENTER_CENTER,
         "About ?",
         egui::FontId::proportional(11.0),

@@ -2,7 +2,7 @@
 //! layout/sizes are identical in both themes, only colours change.
 //! Light = reference capture palette; Dark mirrors it with dark greys.
 
-use eframe::egui::Color32;
+use eframe::egui::{self, Color32};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static DARK: AtomicBool = AtomicBool::new(false);
@@ -202,6 +202,105 @@ pub fn remap(c: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(mapped, mapped, mapped, a)
 }
 
+/// Content offset for a push-button: 1px down-right while the mouse
+/// is down on it, or while a toggle is active; zero otherwise.
+/// Disabled buttons never indent.
+pub fn pressed_offset(enabled: bool, pointer_down: bool, toggle_active: bool) -> egui::Vec2 {
+    if enabled && (pointer_down || toggle_active) {
+        egui::vec2(1.0, 1.0)
+    } else {
+        egui::Vec2::ZERO
+    }
+}
+
+/// Is this response visually indented right now? True while the
+/// pointer is held down on it, or while `toggle_active`.
+pub fn is_indented(resp: &egui::Response, enabled: bool, toggle_active: bool) -> bool {
+    enabled && (toggle_active || resp.is_pointer_button_down_on())
+}
+
+/// Classic bevel around `rect`: raised (light top/left, dark
+/// bottom/right) normally, sunken (dark top/left, light
+/// bottom/right) while pressed/active. Drawn inside the rect so
+/// layout never shifts.
+pub fn paint_bevel(painter: &egui::Painter, rect: egui::Rect, indented: bool) {
+    let pal = palette();
+    let (tl, br) = if indented {
+        (pal.border_dark, pal.border_light)
+    } else {
+        (pal.border_light, pal.border_dark)
+    };
+    let w = 1.0_f32;
+    painter.line_segment(
+        [rect.left_top(), rect.right_top()],
+        egui::Stroke::new(w, tl),
+    );
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        egui::Stroke::new(w, tl),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), rect.bottom() - 0.5),
+            egui::pos2(rect.right(), rect.bottom() - 0.5),
+        ],
+        egui::Stroke::new(w, br),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(rect.right() - 0.5, rect.top()),
+            egui::pos2(rect.right() - 0.5, rect.bottom()),
+        ],
+        egui::Stroke::new(w, br),
+    );
+    if indented {
+        // Inner shadow line along top/left sells the sunken look.
+        let inner =
+            egui::Rect::from_min_max(rect.left_top() + egui::vec2(1.0, 1.0), rect.right_bottom());
+        painter.line_segment(
+            [inner.left_top(), inner.right_top()],
+            egui::Stroke::new(1.0_f32, pal.border_mid),
+        );
+        painter.line_segment(
+            [inner.left_top(), inner.left_bottom()],
+            egui::Stroke::new(1.0_f32, pal.border_mid),
+        );
+    }
+}
+
+/// Fill colour for a button face in each state.
+pub fn button_face(enabled: bool, hovered: bool, indented: bool) -> Color32 {
+    let pal = palette();
+    if !enabled {
+        pal.face
+    } else if indented {
+        pal.pressed
+    } else if hovered {
+        pal.hover
+    } else {
+        pal.face
+    }
+}
+
+/// Point egui's own widget visuals at the same pressed look, so
+/// plain egui buttons, menu buttons, selectable labels,
+/// checkboxes etc. (which we do not custom-paint) also indent
+/// visually while held: sunken fill, dark stroke, and a -1px
+/// expansion so the face pulls in instead of growing.
+pub fn apply_pressed_visuals(v: &mut egui::Visuals) {
+    let pal = palette();
+    v.widgets.active.bg_fill = pal.pressed;
+    v.widgets.active.weak_bg_fill = pal.pressed;
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, pal.border_dark);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
+    v.widgets.active.expansion = -1.0;
+    // Open (menu/combo popped) reads as held down too.
+    v.widgets.open.bg_fill = pal.pressed;
+    v.widgets.open.weak_bg_fill = pal.pressed;
+    v.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, pal.border_dark);
+    v.widgets.open.expansion = -1.0;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +314,24 @@ mod tests {
         assert!(ThemeMode::Dark.resolve_dark(Some(false)));
         assert!(ThemeMode::Auto.resolve_dark(Some(true)));
         assert!(!ThemeMode::Auto.resolve_dark(None));
+    }
+
+    #[test]
+    fn pressed_offset_rules() {
+        assert_eq!(pressed_offset(true, true, false), egui::vec2(1.0, 1.0));
+        assert_eq!(pressed_offset(true, false, true), egui::vec2(1.0, 1.0));
+        assert_eq!(pressed_offset(true, false, false), egui::Vec2::ZERO);
+        // Disabled never indents, even held or toggled.
+        assert_eq!(pressed_offset(false, true, true), egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn pressed_visuals_are_sunken() {
+        let mut v = egui::Visuals::light();
+        apply_pressed_visuals(&mut v);
+        assert_eq!(v.widgets.active.bg_fill, palette().pressed);
+        assert_eq!(v.widgets.active.expansion, -1.0);
+        assert_eq!(v.widgets.open.expansion, -1.0);
     }
 
     #[test]

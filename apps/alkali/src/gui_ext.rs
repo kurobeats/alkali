@@ -59,6 +59,78 @@ impl Default for DeviceSettings {
     }
 }
 
+/// Persisted resizable-region sizes (dock height, mixer / explorer
+/// tree / track-header widths). Every field is serde-defaulted so
+/// settings files written before these existed load with the
+/// reference defaults.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct LayoutPrefs {
+    #[serde(default = "default_dock_h")]
+    pub dock_height: f32,
+    #[serde(default = "default_mixer_w")]
+    pub mixer_width: f32,
+    #[serde(default = "default_tree_w")]
+    pub explorer_tree_width: f32,
+    #[serde(default = "default_header_w")]
+    pub track_header_width: f32,
+    #[serde(default = "default_piano_h")]
+    pub piano_height: f32,
+    #[serde(default = "default_piano_keys_w")]
+    pub piano_keys_width: f32,
+    #[serde(default = "default_piano_vel_h")]
+    pub piano_velocity_height: f32,
+}
+fn default_dock_h() -> f32 {
+    super::gui_layout::DOCK_DEFAULT_H
+}
+fn default_mixer_w() -> f32 {
+    super::gui_layout::MIXER_DEFAULT_W
+}
+fn default_tree_w() -> f32 {
+    super::gui_layout::EXPLORER_TREE_DEFAULT_W
+}
+fn default_header_w() -> f32 {
+    super::gui_layout::HEADER_DEFAULT_W
+}
+fn default_piano_h() -> f32 {
+    super::gui_layout::PIANO_DEFAULT_H
+}
+fn default_piano_keys_w() -> f32 {
+    super::gui_layout::PIANO_KEYS_DEFAULT_W
+}
+fn default_piano_vel_h() -> f32 {
+    super::gui_layout::PIANO_VELOCITY_DEFAULT_H
+}
+impl Default for LayoutPrefs {
+    fn default() -> Self {
+        Self {
+            dock_height: default_dock_h(),
+            mixer_width: default_mixer_w(),
+            explorer_tree_width: default_tree_w(),
+            track_header_width: default_header_w(),
+            piano_height: default_piano_h(),
+            piano_keys_width: default_piano_keys_w(),
+            piano_velocity_height: default_piano_vel_h(),
+        }
+    }
+}
+impl LayoutPrefs {
+    /// Clamp every field into its allowed range (window-independent
+    /// bounds; per-frame code applies the window-relative caps).
+    pub fn normalized(mut self) -> Self {
+        self.dock_height = super::gui_layout::clamp_dock_height(self.dock_height, f32::MAX);
+        self.mixer_width = super::gui_layout::clamp_mixer_width(self.mixer_width, f32::MAX);
+        self.explorer_tree_width =
+            super::gui_layout::clamp_tree_width(self.explorer_tree_width, f32::MAX);
+        self.track_header_width = super::gui_layout::clamp_header_width(self.track_header_width);
+        self.piano_height = super::gui_layout::clamp_piano_height(self.piano_height);
+        self.piano_keys_width = super::gui_layout::clamp_piano_keys_width(self.piano_keys_width);
+        self.piano_velocity_height =
+            super::gui_layout::clamp_piano_velocity_height(self.piano_velocity_height);
+        self
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct SettingsFile {
     #[serde(default)]
@@ -74,6 +146,8 @@ struct SettingsFile {
     pub favorites: Vec<String>,
     #[serde(default)]
     pub key_bindings: Option<super::KeyBindings>,
+    #[serde(default)]
+    pub layout: LayoutPrefs,
 }
 
 pub struct ExtState {
@@ -86,6 +160,8 @@ pub struct ExtState {
     pub prefs: super::gui_dialogs::PrefsState,
     pub favorites: Vec<String>,
     pub key_bindings: super::KeyBindings,
+    /// Persisted splitter sizes; see [`LayoutPrefs`].
+    pub layout: LayoutPrefs,
     pub show_beatmapper: bool,
     pub show_recording: bool,
     pub recovery_prompt: bool,
@@ -137,6 +213,7 @@ impl ExtState {
             device: file.device,
             favorites: file.favorites,
             key_bindings: file.key_bindings.unwrap_or_default(),
+            layout: file.layout.normalized(),
             prefs,
             show_beatmapper: false,
             show_recording: false,
@@ -168,6 +245,7 @@ impl ExtState {
             favorites: self.favorites.clone(),
             key_bindings: Some(self.key_bindings.clone()),
             prefs: Some(self.prefs.clone()),
+            layout: self.layout.normalized(),
         };
         if let Ok(s) = serde_json::to_string_pretty(&file) {
             let path = settings_path();
@@ -753,12 +831,18 @@ impl AlkaliApp {
         if self.ext.show_recording {
             let mut open = true;
             gui_dialogs::DialogWindow::new("Recording")
+                .id("recording-ext-window")
                 .open(&mut open)
                 .default_pos([520.0, 160.0])
                 .default_size([460.0, 360.0])
+                .min_size([380.0, 300.0])
                 .resizable(true)
                 .help(false)
-                .show(ctx, |ui| self.recording_ui(ui));
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.recording_ui(ui));
+                });
             if !open {
                 self.ext.show_recording = false;
             }
@@ -1490,7 +1574,10 @@ pub(crate) fn dock_tab_ui(
         )
     };
     let points = dock_tab_points(rect, DOCK_TAB_SLANT);
-    let fill = if selected {
+    let indented = super::gui_theme::is_indented(&response, true, false);
+    let fill = if indented {
+        pal.pressed
+    } else if selected {
         pal.tab_active
     } else {
         pal.tab_inactive
@@ -1510,7 +1597,11 @@ pub(crate) fn dock_tab_ui(
     if !selected {
         painter.line_segment([points[0], points[1]], border);
     }
-    let text_pos = egui::pos2(rect.left() + DOCK_TAB_SLANT + 7.0, rect.center().y);
+    if indented {
+        super::gui_theme::paint_bevel(painter, rect, true);
+    }
+    let text_pos = egui::pos2(rect.left() + DOCK_TAB_SLANT + 7.0, rect.center().y)
+        + super::gui_theme::pressed_offset(true, response.is_pointer_button_down_on(), false);
     painter.text(text_pos, egui::Align2::LEFT_CENTER, label, font, pal.text);
     let mut close_clicked = false;
     if closable {
@@ -1519,7 +1610,12 @@ pub(crate) fn dock_tab_ui(
             egui::vec2(12.0, 12.0),
         );
         painter.text(
-            close_rect.center(),
+            close_rect.center()
+                + super::gui_theme::pressed_offset(
+                    true,
+                    response.is_pointer_button_down_on(),
+                    false,
+                ),
             egui::Align2::CENTER_CENTER,
             "\u{00d7}",
             egui::FontId::proportional(11.0),
@@ -1789,6 +1885,38 @@ mod tests {
         assert_eq!(context_shortcut(&bindings, "Cut", "Ctrl+X"), "Ctrl+Shift+K");
         // Unbindable items keep the reference fallback.
         assert_eq!(context_shortcut(&bindings, "Color", ""), "");
+    }
+
+    #[test]
+    fn layout_prefs_serde_defaults_and_roundtrip() {
+        // Settings files from before layout persistence load with
+        // the reference defaults.
+        let old: LayoutPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.dock_height, super::gui_layout::DOCK_DEFAULT_H);
+        assert_eq!(old.mixer_width, super::gui_layout::MIXER_DEFAULT_W);
+        assert_eq!(old.piano_height, super::gui_layout::PIANO_DEFAULT_H);
+        let custom = LayoutPrefs {
+            dock_height: 250.0,
+            mixer_width: 320.0,
+            explorer_tree_width: 240.0,
+            track_header_width: 300.0,
+            piano_height: 400.0,
+            piano_keys_width: 90.0,
+            piano_velocity_height: 100.0,
+        };
+        let back: LayoutPrefs =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(back.dock_height, 250.0);
+        assert_eq!(back.piano_velocity_height, 100.0);
+        // Out-of-range values normalize into range.
+        let wild = LayoutPrefs {
+            dock_height: 99999.0,
+            track_header_width: 1.0,
+            ..Default::default()
+        }
+        .normalized();
+        assert!(wild.dock_height <= 99999.0);
+        assert_eq!(wild.track_header_width, super::gui_layout::HEADER_MIN_W);
     }
 
     #[test]

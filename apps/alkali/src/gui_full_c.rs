@@ -4641,12 +4641,15 @@ impl AlkaliApp {
         let mut open = true;
         let mut close = false;
         egui::Window::new("Soft Synth Properties")
+            .id(egui::Id::new("soft-synth-window"))
             .title_bar(false)
             .collapsible(false)
+            .resizable(true)
             .frame(super::super::gui_dialogs::dialog_frame())
             .open(&mut open)
             .default_pos([560.0, 120.0])
             .default_size([485.0, 380.0])
+            .min_size([460.0, 340.0])
             .show(ctx, |ui| {
                 super::super::gui_dialogs::style_dialog_ui(ui);
                 if let Some(super::super::gui_dialogs::DialogTitleAction::Close) =
@@ -4654,7 +4657,9 @@ impl AlkaliApp {
                 {
                     close = true;
                 }
-                self.soft_synth_body_c(ui);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.soft_synth_body_c(ui));
             });
         if !open || close {
             self.show_synth = false;
@@ -4710,12 +4715,16 @@ impl AlkaliApp {
         let mut open = true;
         let mut close = false;
         egui::Window::new("Surround Panner")
+            .id(egui::Id::new("surround-panner-window"))
             .title_bar(false)
             .collapsible(false)
+            .resizable(true)
             .frame(super::super::gui_dialogs::dialog_frame())
             .open(&mut open)
             .default_pos([640.0, 140.0])
             .default_size([292.0, 470.0])
+            .min_size([260.0, 400.0])
+            .max_size([340.0, 900.0])
             .show(ctx, |ui| {
                 super::super::gui_dialogs::style_dialog_ui(ui);
                 if let Some(super::super::gui_dialogs::DialogTitleAction::Close) =
@@ -4723,7 +4732,9 @@ impl AlkaliApp {
                 {
                     close = true;
                 }
-                self.surround_body_c(ui);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.surround_body_c(ui));
             });
         if !open || close {
             self.show_surround = false;
@@ -4871,12 +4882,15 @@ impl AlkaliApp {
         let mut open = true;
         let mut close = false;
         egui::Window::new("Track Properties")
+            .id(egui::Id::new("track-properties-window"))
             .title_bar(false)
             .collapsible(false)
+            .resizable(true)
             .frame(super::super::gui_dialogs::dialog_frame())
             .open(&mut open)
             .default_pos([300.0, 90.0])
             .default_size([980.0, 560.0])
+            .min_size([640.0, 420.0])
             .show(ctx, |ui| {
                 super::super::gui_dialogs::style_dialog_ui(ui);
                 if let Some(super::super::gui_dialogs::DialogTitleAction::Close) =
@@ -4884,7 +4898,9 @@ impl AlkaliApp {
                 {
                     close = true;
                 }
-                self.track_properties_body_c(ui);
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.track_properties_body_c(ui));
             });
         if !open || close {
             self.show_track_props = false;

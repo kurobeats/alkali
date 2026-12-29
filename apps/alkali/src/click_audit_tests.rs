@@ -586,6 +586,237 @@ impl Rig {
     }
 }
 
+// ---------------------------------------------------------------------
+// Resize behaviour + pressed-button indent (synthetic frames)
+// ---------------------------------------------------------------------
+
+#[test]
+fn resize_dock_height_from_layout_and_drag() {
+    // Persisted dock height is honoured on a fresh frame (no
+    // 404px min-height snap-back).
+    let mut app = seeded();
+    app.ext.layout = gui_ext::LayoutPrefs {
+        dock_height: 200.0,
+        ..Default::default()
+    };
+    let mut rig = Rig::new();
+    rig.size = egui::vec2(1280.0, 800.0);
+    rig.settle(&mut app);
+    let dock = app.dock_rect.expect("dock rect");
+    assert!(
+        (dock.height() - 200.0).abs() < 6.0,
+        "dock height {} != 200",
+        dock.height()
+    );
+    // Drag the dock's top edge up: height grows and persists.
+    let from = egui::pos2(640.0, dock.top());
+    rig.drag(&mut app, from, from - egui::vec2(0.0, 100.0));
+    rig.run(&mut app, Vec::new());
+    let dock = app.dock_rect.expect("dock rect after drag");
+    assert!(
+        dock.height() > 270.0,
+        "dock did not grow: {}",
+        dock.height()
+    );
+    assert!(
+        (app.ext.layout.dock_height - dock.height()).abs() < 6.0,
+        "layout {} vs dock {}",
+        app.ext.layout.dock_height,
+        dock.height()
+    );
+}
+
+#[test]
+fn resize_splitters_drag_and_double_click_reset() {
+    let mut app = seeded();
+    app.ext.layout = gui_ext::LayoutPrefs::default();
+    let mut rig = Rig::new();
+    rig.size = egui::vec2(1280.0, 800.0);
+    rig.settle(&mut app);
+    let dock = app.dock_rect.expect("dock rect");
+    // Mixer splitter: drag left widens the mixer.
+    let split_x = 1280.0 - 4.0 - app.ext.layout.mixer_width - 3.0;
+    let y = dock.center().y;
+    rig.drag(
+        &mut app,
+        egui::pos2(split_x, y),
+        egui::pos2(split_x - 80.0, y),
+    );
+    assert!(
+        app.ext.layout.mixer_width > 260.0,
+        "mixer width {}",
+        app.ext.layout.mixer_width
+    );
+    // Double-click resets it.
+    let split_x = 1280.0 - 4.0 - app.ext.layout.mixer_width - 3.0;
+    rig.double_click_at(&mut app, egui::pos2(split_x, y));
+    rig.run(&mut app, Vec::new());
+    assert_eq!(app.ext.layout.mixer_width, gui_layout::MIXER_DEFAULT_W);
+    // Explorer tree splitter: drag right widens the tree.
+    let tree_x = 4.0 + 16.0 + app.ext.layout.explorer_tree_width + 3.0;
+    rig.drag(
+        &mut app,
+        egui::pos2(tree_x, dock.top() + 120.0),
+        egui::pos2(tree_x + 60.0, dock.top() + 120.0),
+    );
+    assert!(
+        app.ext.layout.explorer_tree_width > 220.0,
+        "tree width {}",
+        app.ext.layout.explorer_tree_width
+    );
+    // Track-list splitter at the header|timeline boundary.
+    let header_x = app.ext.layout.track_header_width;
+    rig.drag(
+        &mut app,
+        egui::pos2(header_x, 200.0),
+        egui::pos2(header_x + 60.0, 200.0),
+    );
+    assert!(
+        app.ext.layout.track_header_width > 300.0,
+        "header width {}",
+        app.ext.layout.track_header_width
+    );
+    // Row-height drag on track 0's bottom edge (per-track, persisted
+    // in the project model).
+    let row_bottom = 20.0 + 27.0 + 38.0 + app.track_height;
+    rig.drag(
+        &mut app,
+        egui::pos2(100.0, row_bottom),
+        egui::pos2(100.0, row_bottom + 40.0),
+    );
+    assert!(
+        app.tracks[0].row_height > 70.0,
+        "row height {}",
+        app.tracks[0].row_height
+    );
+}
+
+#[test]
+fn resize_narrow_widths_hide_toolbar_labels() {
+    let mut app = seeded();
+    app.ext.layout = gui_ext::LayoutPrefs::default();
+    let mut rig = Rig::new();
+    rig.size = egui::vec2(1280.0, 800.0);
+    rig.settle(&mut app);
+    assert!(rig.has_text("Get Media"), "1280 wide keeps toolbar labels");
+    rig.size = egui::vec2(900.0, 700.0);
+    rig.settle(&mut app);
+    assert!(
+        !rig.has_text("Get Media"),
+        "900 wide drops Get Media label first"
+    );
+    // Nothing in the menu/toolbar rows overflows the window.
+    for (text, pos, size) in &rig.texts {
+        if pos.y < 50.0 {
+            assert!(
+                pos.x + size.x <= 902.0,
+                "toolbar text {text:?} overflows 900px at {}+{}",
+                pos.x,
+                size.x
+            );
+        }
+    }
+}
+
+#[test]
+fn pressed_button_content_indents_while_held() {
+    let mut app = seeded();
+    app.ext.layout = gui_ext::LayoutPrefs::default();
+    let mut rig = Rig::new();
+    rig.size = egui::vec2(1280.0, 800.0);
+    rig.settle(&mut app);
+    // Transport Play glyph: the highest Play on screen.
+    let play = rig
+        .texts
+        .iter()
+        .filter(|(t, _, _)| t.trim() == ph::PLAY)
+        .min_by(|a, b| a.1.y.partial_cmp(&b.1.y).unwrap())
+        .map(|(_, pos, size)| (*pos, *size))
+        .expect("transport play glyph");
+    let centre = play.0 + play.1 / 2.0;
+    rig.run(&mut app, vec![egui::Event::PointerMoved(centre)]);
+    rig.run(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: centre,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let held = rig
+        .texts
+        .iter()
+        .filter(|(t, _, _)| t.trim() == ph::PLAY)
+        .min_by(|a, b| a.1.y.partial_cmp(&b.1.y).unwrap())
+        .map(|(_, pos, _)| *pos)
+        .expect("play glyph while held");
+    assert_eq!(
+        held - play.0,
+        egui::vec2(1.0, 1.0),
+        "content indents 1px while held"
+    );
+    rig.run(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: centre,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    rig.run(
+        &mut app,
+        vec![egui::Event::PointerMoved(egui::pos2(10.0, 400.0))],
+    );
+    let released = rig
+        .texts
+        .iter()
+        .filter(|(t, _, _)| t.trim() == ph::PLAY)
+        .min_by(|a, b| a.1.y.partial_cmp(&b.1.y).unwrap())
+        .map(|(_, pos, _)| *pos)
+        .expect("play glyph after release");
+    assert_eq!(released, play.0, "content unindents on release");
+}
+
+#[test]
+fn resize_dialogs_do_not_grow_frame_over_frame() {
+    // Resizable dialogs whose body fills available height must be
+    // stable: egui grows a window to fit overflowing content, so
+    // any over-reserve/under-reserve feedback shows up as the
+    // footer drifting every frame.
+    for (label, setup, probe) in [
+        ("prefs", 0, "Cancel"),
+        ("render", 1, "Cancel"),
+        ("eventlist", 2, "Alkali MIDI List Editor"),
+        ("step", 3, "Cancel"),
+    ] {
+        let mut app = seeded();
+        app.ext.layout = gui_ext::LayoutPrefs::default();
+        match setup {
+            0 => app.show_prefs = true,
+            1 => app.show_render_as = true,
+            2 => app.show_event_list = true,
+            _ => app.show_step_record = true,
+        }
+        let mut rig = Rig::new();
+        let mut positions = Vec::new();
+        for _ in 0..10 {
+            rig.run(&mut app, Vec::new());
+            if let Some(pos) = rig.text_pos(probe, 0) {
+                positions.push(pos);
+            }
+        }
+        assert!(positions.len() >= 8, "{label}: probe {probe:?} missing");
+        let first = positions[positions.len() - 5];
+        let last = *positions.last().unwrap();
+        assert!(
+            (last - first).length() < 1.0,
+            "{label}: footer drifted {first:?} -> {last:?}"
+        );
+    }
+}
+
 /// Texts that must never be clicked headlessly on any surface:
 /// native file/folder dialogs (rfd), external URLs / editor launch,
 /// plug-in scans, CD ripping/burning, media-device opens. Each is
@@ -3441,6 +3672,7 @@ const GUI_SOURCES: &[(&str, &str)] = &[
     ("gui_piano_step.rs", include_str!("gui_piano_step.rs")),
     ("gui_prefs_wire.rs", include_str!("gui_prefs_wire.rs")),
     ("gui_theme.rs", include_str!("gui_theme.rs")),
+    ("gui_layout.rs", include_str!("gui_layout.rs")),
 ];
 
 /// Extract the argument text starting at the '(' at `open`,
@@ -3588,6 +3820,11 @@ const CLICKABLE_PATTERNS: &[(&str, &str, u8)] = &[
     ("window", "Window::new(", 0),
     ("color_edit", ".color_edit_button_srgba(", 3),
     ("color_edit", "color_edit_button_rgb(", 3),
+    ("indent_btn", "indent_btn(", 1),
+    ("tool_square", "tool_square(ui,", 1),
+    ("tool_square", "tool_square_selected(ui,", 1),
+    ("splitter", "vertical_splitter(", 0),
+    ("splitter", "horizontal_splitter(", 0),
 ];
 
 fn extract_inventory() -> BTreeMap<(String, String, String), usize> {
@@ -3799,7 +4036,6 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui.rs", "button", "Video thumb", 1),
     ("gui.rs", "button_new", "      {label}", 1),
     ("gui.rs", "button_new", "<dynamic>", 2),
-    ("gui.rs", "button_selectable", "<dynamic>", 1),
     ("gui.rs", "checkbox", "<dynamic>", 1),
     ("gui.rs", "checkbox", "Major", 1),
     ("gui.rs", "combo", "bus-target", 1),
@@ -3819,7 +4055,6 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui.rs", "drag_value", "self.spec_lo", 1),
     ("gui.rs", "icon_btn", "<dynamic>", 6),
     ("gui.rs", "icon_btn", "Add Folder to My Favorites", 1),
-    ("gui.rs", "interact", "bus", 1),
     ("gui.rs", "interact", "chip", 1),
     ("gui.rs", "interact", "explorer-btn", 1),
     ("gui.rs", "interact", "explorer-close", 1),
@@ -3827,21 +4062,15 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui.rs", "interact", "file-root", 1),
     ("gui.rs", "interact", "file-row", 1),
     ("gui.rs", "interact", "fmode", 1),
-    ("gui.rs", "interact", "fx", 1),
     ("gui.rs", "interact", "grid", 1),
     ("gui.rs", "interact", "header-ctx", 1),
     ("gui.rs", "interact", "hfader", 1),
-    ("gui.rs", "interact", "master-mute", 1),
     ("gui.rs", "interact", "mixer-fader", 1),
     ("gui.rs", "interact", "mixer-mute", 1),
     ("gui.rs", "interact", "mixer-name", 1),
     ("gui.rs", "interact", "mixer-pan", 1),
     ("gui.rs", "interact", "mixer-solo", 1),
-    ("gui.rs", "interact", "master-solo", 1),
-    ("gui.rs", "interact", "minmax", 1),
-    ("gui.rs", "interact", "mute", 1),
     ("gui.rs", "interact", "ruler", 1),
-    ("gui.rs", "interact", "solo", 1),
     ("gui.rs", "interact", "tname", 1),
     ("gui.rs", "interact", "transport-bpm", 1),
     ("gui.rs", "interact", "transport-key", 1),
@@ -4022,7 +4251,6 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui.rs", "tool_btn", "Transpose -1", 1),
     ("gui.rs", "tool_btn", "Velocity x1.25", 1),
     ("gui.rs", "tool_btn", "file.new", 1),
-    ("gui.rs", "tool_btn", "mixer-strips", 1),
     ("gui.rs", "tool_btn", "transport.go_start", 1),
     ("gui.rs", "tool_btn", "transport.record", 1),
     ("gui.rs", "tool_btn", "transport.stop", 1),
@@ -4048,7 +4276,6 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui.rs", "window", "Set Envelope Point", 1),
     ("gui.rs", "window", "Unsaved changes", 1),
     ("gui.rs", "window", "Video", 1),
-    ("gui_dialogs.rs", "button_new", "<dynamic>", 2),
     ("gui_dialogs.rs", "button_selectable", "<dynamic>", 1),
     ("gui_dialogs.rs", "checkbox", "", 1),
     ("gui_dialogs.rs", "checkbox", "Automatically detect and offset for hardware recording latency", 1),
@@ -4105,7 +4332,6 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui_dialogs.rs", "dialog_button", "Cancel", 3),
     ("gui_dialogs.rs", "dialog_button", "Change...", 1),
     ("gui_dialogs.rs", "dialog_button", "Custom...", 1),
-    ("gui_dialogs.rs", "dialog_button", "Default All", 1),
     ("gui_dialogs.rs", "dialog_button", "Default track type:", 1),
     ("gui_dialogs.rs", "dialog_button", "OK", 1),
     ("gui_dialogs.rs", "dialog_button", "Refresh", 1),
@@ -4159,7 +4385,7 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui_dialogs.rs", "text_edit", "state.position", 1),
     ("gui_dialogs.rs", "text_edit", "text", 1),
     ("gui_dialogs.rs", "window", "<dynamic>", 2),
-    ("gui_explorer_full.rs", "button_new", "<dynamic>", 2),
+    ("gui_explorer_full.rs", "button_new", "<dynamic>", 1),
     ("gui_explorer_full.rs", "button_new", "Rename", 1),
     ("gui_explorer_full.rs", "dialog_button", "Cancel", 2),
     ("gui_explorer_full.rs", "dialog_button", "{} Delete", 1),
@@ -4337,6 +4563,37 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui_prefs_wire.rs", "dialog_button", "OK", 1),
     ("gui_prefs_wire.rs", "text_edit", "prompt.name", 1),
     ("gui_prefs_wire.rs", "window", "<dynamic>", 1),
+    // Resize/pressed-indent pass: header/mixer buttons now go
+    // through indent_btn, splitters through gui_layout, dialog
+    // push-buttons are custom-painted (no egui Button), and
+    // tool_square call sites are inventoried explicitly.
+    ("gui.rs", "indent_btn", "Bus assignment — click to choose send target", 1),
+    ("gui.rs", "indent_btn", "Mute (Z)", 2),
+    ("gui.rs", "indent_btn", "Solo (X)", 2),
+    ("gui.rs", "indent_btn", "Track FX…", 1),
+    ("gui.rs", "indent_btn", "minmax", 1),
+    ("gui.rs", "interact", "<dynamic>", 1),
+    ("gui.rs", "tool_btn", "https://github.com/kurobeats/alkali/releases", 1),
+    ("gui_dialogs.rs", "dialog_button", "Apply", 1),
+    ("gui_dialogs.rs", "tool_square", "<dynamic>", 1),
+    ("gui_dialogs.rs", "tool_square", "Go to end", 6),
+    ("gui_dialogs.rs", "tool_square", "event-list-selected-row", 3),
+    ("gui_explorer_full.rs", "dialog_button", "Loop", 1),
+    ("gui_full_c.rs", "tool_square", "Back to start", 4),
+    ("gui_full_c.rs", "tool_square", "Next patch", 1),
+    ("gui_full_c.rs", "tool_square", "Previous patch", 1),
+    ("gui_full_c.rs", "tool_square", "Search plug-ins", 1),
+    ("gui_full_c.rs", "tool_square", "{} Replace...", 2),
+    ("gui_layout.rs", "interact", "<dynamic>", 2),
+    ("gui_parity.rs", "tool_square", "Next measure", 2),
+    ("gui_parity.rs", "tool_square", "Preview", 4),
+    ("gui_parity.rs", "tool_square", "Stop preview", 1),
+    ("gui.rs", "splitter", "explorer-splitter", 1),
+    ("gui.rs", "splitter", "header-splitter", 1),
+    ("gui.rs", "splitter", "mixer-splitter", 1),
+    ("gui.rs", "splitter", "row-height", 1),
+    ("gui_piano_step.rs", "splitter", "piano-keys-splitter", 1),
+    ("gui_piano_step.rs", "splitter", "piano-velocity-splitter", 1),
 ];
 
 #[test]

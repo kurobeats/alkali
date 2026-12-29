@@ -98,6 +98,7 @@ fn style_ui(ui: &mut Ui) {
     v.widgets.hovered.weak_bg_fill = pal.hover;
     v.widgets.active.bg_fill = pal.selection_soft;
     v.widgets.active.weak_bg_fill = pal.selection_soft;
+    super::gui_theme::apply_pressed_visuals(&mut v);
     style.visuals = v;
     style.spacing.item_spacing = egui::vec2(6.0, 4.0);
     style.spacing.button_padding = egui::vec2(6.0, 2.0);
@@ -105,11 +106,8 @@ fn style_ui(ui: &mut Ui) {
 }
 
 fn dialog_button(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(label)
-            .corner_radius(CornerRadius::ZERO)
-            .min_size(egui::vec2(75.0, 23.0)),
-    )
+    // Same indented push-button as the other dialogs.
+    super::gui_dialogs::dialog_button(ui, label)
 }
 
 // ---------------------------------------------------------------------

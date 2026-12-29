@@ -349,9 +349,13 @@ pub fn draw_meter(
         painter.rect_filled(segment, 0.0, METER_HOLD);
     }
 
-    // Clip box: solid red while latched, dark red otherwise.
+    // Clip box: solid red while latched, dark red otherwise. It is
+    // a push-button (click clears), so it indents while held.
     let clip_fill = if *clip { METER_CLIP } else { unlit };
     painter.rect_filled(clip_box, 0.0, clip_fill);
+    if response.is_pointer_button_down_on() {
+        super::gui_theme::paint_bevel(&painter, clip_box, true);
+    }
     painter.rect_stroke(
         rect,
         0.0,
@@ -1529,6 +1533,7 @@ pub fn show_chopper(
     title: &str,
     peaks: &[f32],
     peaks_right: Option<&[f32]>,
+    footer_reserve: f32,
 ) -> Option<ChopperAction> {
     state.sync_source_slices(title, peaks);
     state.clamp_view();
@@ -1692,7 +1697,10 @@ pub fn show_chopper(
 
     let width = ui.available_width().max(80.0);
     let (beat_ruler, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
-    let wave_h = (ui.available_height() - 92.0).clamp(48.0, 340.0);
+    // Waveform fills whatever height the dock/window gives it,
+    // leaving room for the rulers/scrollbar/footer below it plus any
+    // footer the caller draws after us (window sliders).
+    let wave_h = (ui.available_height() - 56.0 - footer_reserve).max(40.0);
     let (wave, wave_resp) =
         ui.allocate_exact_size(egui::vec2(width, wave_h), egui::Sense::click_and_drag());
     let (time_ruler, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());

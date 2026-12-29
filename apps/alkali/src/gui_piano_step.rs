@@ -258,9 +258,33 @@ pub const PIANO_VELOCITY_HEIGHT: f32 = 70.0;
 
 /// Split `rect` into keys / ruler / grid / velocity regions for a
 /// state with `row_count` visible pitch rows.
+#[cfg(test)]
 pub fn piano_layout(rect: egui::Rect, row_count: usize, row_height: f32) -> PianoLayout {
-    let keys_w = PIANO_KEYS_WIDTH.min(rect.width() * 0.4);
-    let grid_h = (row_count.max(1) as f32 * row_height).max(row_height);
+    piano_layout_sized(
+        rect,
+        row_count,
+        row_height,
+        PIANO_KEYS_WIDTH,
+        PIANO_VELOCITY_HEIGHT,
+    )
+}
+
+/// [`piano_layout`] with draggable keys-column width and velocity
+/// lane height. The grid fills whatever height `rect` gives it
+/// (rows taller than the grid are clipped, scrollable by range).
+pub fn piano_layout_sized(
+    rect: egui::Rect,
+    row_count: usize,
+    row_height: f32,
+    keys_width: f32,
+    velocity_height: f32,
+) -> PianoLayout {
+    let keys_w =
+        super::gui_layout::clamp_piano_keys_width(keys_width).min((rect.width() * 0.5).max(40.0));
+    let vel_h = super::gui_layout::clamp_piano_velocity_height(velocity_height)
+        .min((rect.height() - PIANO_RULER_HEIGHT - 40.0).max(40.0));
+    let _ = (row_count, row_height);
+    let grid_h = (rect.height() - PIANO_RULER_HEIGHT - vel_h).max(40.0);
     let keys = egui::Rect::from_min_size(
         egui::pos2(rect.left(), rect.top() + PIANO_RULER_HEIGHT),
         egui::vec2(keys_w, grid_h),
@@ -275,7 +299,7 @@ pub fn piano_layout(rect: egui::Rect, row_count: usize, row_height: f32) -> Pian
     );
     let velocity = egui::Rect::from_min_size(
         egui::pos2(rect.left() + keys_w, grid.bottom()),
-        egui::vec2(grid.width(), PIANO_VELOCITY_HEIGHT),
+        egui::vec2(grid.width(), vel_h),
     );
     PianoLayout {
         keys,
@@ -335,6 +359,13 @@ pub struct PianoRollState {
     range_by_notes: Vec<(u64, u8, u8, f32)>,
     /// Last pitch auditioned during a keys-column glissando.
     glissando_pitch: Option<u8>,
+    /// Keys column width (draggable, 70..=180, persisted by caller).
+    pub keys_width: f32,
+    /// Velocity lane height (draggable, 40..=160, persisted).
+    pub velocity_height: f32,
+    /// Set when a geometry splitter drag ends / resets: the caller
+    /// persists keys_width/velocity_height and clears this.
+    pub geometry_finished: bool,
 }
 
 impl Default for PianoRollState {
@@ -360,6 +391,9 @@ impl Default for PianoRollState {
             pending_range_restore: false,
             range_by_notes: Vec::new(),
             glissando_pitch: None,
+            keys_width: PIANO_KEYS_WIDTH,
+            velocity_height: PIANO_VELOCITY_HEIGHT,
+            geometry_finished: false,
         }
     }
 }
@@ -376,7 +410,7 @@ impl PianoRollState {
     /// Row height actually used, capped so the panel fits
     /// [`Self::MAX_PANEL_HEIGHT`].
     pub fn effective_row_height(&self) -> f32 {
-        let budget = Self::MAX_PANEL_HEIGHT - 26.0 - PIANO_RULER_HEIGHT - PIANO_VELOCITY_HEIGHT;
+        let budget = Self::MAX_PANEL_HEIGHT - 26.0 - PIANO_RULER_HEIGHT - self.velocity_height;
         self.row_height
             .clamp(6.0, 28.0)
             .min((budget / self.row_count().max(1) as f32).max(6.0))
@@ -384,6 +418,7 @@ impl PianoRollState {
 
     /// Total height [`show_piano_roll`] will allocate (toolbar +
     /// ruler + grid + velocity lane), capped; small when closed.
+    #[cfg(test)]
     pub fn total_height(&self) -> f32 {
         if self.closed {
             return 30.0;
@@ -391,7 +426,7 @@ impl PianoRollState {
         (26.0
             + PIANO_RULER_HEIGHT
             + self.row_count() as f32 * self.effective_row_height()
-            + PIANO_VELOCITY_HEIGHT)
+            + self.velocity_height)
             .min(Self::MAX_PANEL_HEIGHT)
     }
 
@@ -690,10 +725,23 @@ pub fn show_piano_roll(
     });
 
     let width = ui.available_width().max(120.0);
-    let height =
-        PIANO_RULER_HEIGHT + state.row_count() as f32 * state.row_height + PIANO_VELOCITY_HEIGHT;
+    // Fill the panel height the caller gave us (resizable splitter
+    // on the panel), falling back to the natural content height.
+    let natural =
+        PIANO_RULER_HEIGHT + state.row_count() as f32 * state.row_height + state.velocity_height;
+    let height = if ui.available_height() > 130.0 {
+        ui.available_height()
+    } else {
+        natural
+    };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let layout = piano_layout(rect, state.row_count(), state.row_height);
+    let layout = piano_layout_sized(
+        rect,
+        state.row_count(),
+        state.row_height,
+        state.keys_width,
+        state.velocity_height,
+    );
     let grid_resp = ui.interact(
         layout.grid,
         ui.id().with("piano-grid"),
@@ -728,6 +776,49 @@ pub fn show_piano_roll(
         ui.id().with("piano-velocity"),
         egui::Sense::click_and_drag(),
     );
+    // Geometry splitters, registered after grid/keys/velocity so
+    // they win the pointer on their strips: keys|grid vertical,
+    // grid|velocity horizontal. Double-click resets each.
+    {
+        let keys_edge = egui::Rect::from_min_max(
+            egui::pos2(layout.keys.right() - 3.0, layout.keys.top()),
+            egui::pos2(layout.keys.right() + 3.0, layout.velocity.bottom()),
+        );
+        let ev = super::gui_layout::vertical_splitter(
+            ui,
+            keys_edge,
+            ui.id().with("piano-keys-splitter"),
+        );
+        if ev.double_clicked {
+            state.keys_width = PIANO_KEYS_WIDTH;
+        } else if ev.drag_delta_x != 0.0 {
+            state.keys_width =
+                super::gui_layout::clamp_piano_keys_width(state.keys_width + ev.drag_delta_x);
+        }
+        if ev.finished {
+            state.geometry_finished = true;
+        }
+        let vel_edge = egui::Rect::from_min_max(
+            egui::pos2(layout.keys.left(), layout.velocity.top() - 3.0),
+            egui::pos2(layout.velocity.right(), layout.velocity.top() + 3.0),
+        );
+        let ev = super::gui_layout::horizontal_splitter(
+            ui,
+            vel_edge,
+            ui.id().with("piano-velocity-splitter"),
+        );
+        if ev.double_clicked {
+            state.velocity_height = PIANO_VELOCITY_HEIGHT;
+        } else if ev.drag_delta_x != 0.0 {
+            // Dragging up grows the lane.
+            state.velocity_height = super::gui_layout::clamp_piano_velocity_height(
+                state.velocity_height - ev.drag_delta_x,
+            );
+        }
+        if ev.finished {
+            state.geometry_finished = true;
+        }
+    }
 
     // Wheel over the grid: zoom / scroll / row height.
     if grid_resp.hovered() {
@@ -982,7 +1073,7 @@ pub fn show_piano_roll(
     }
 
     // ---- Painting -------------------------------------------------
-    let painter = ui.painter_at(rect);
+    let painter = ui.painter_at(rect).with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, palette().face);
 
     // Octave bands + black-key row shading (pale tints, reference 16).
@@ -1740,8 +1831,8 @@ pub fn show_step_record(
     // Entered-notes table: one grid so header and rows align; whole
     // row clickable; durations shown as durations.
     egui::ScrollArea::vertical()
-        .max_height(190.0)
-        .auto_shrink([false, true])
+        .max_height((ui.available_height() - 90.0).clamp(80.0, 700.0))
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("step-entries")
                 .num_columns(6)
@@ -1958,8 +2049,27 @@ mod tests {
         assert_eq!(layout.velocity.top(), layout.grid.bottom());
         assert_eq!(layout.ruler.left(), layout.grid.left());
         assert_eq!(layout.ruler.bottom(), layout.grid.top());
+        // Grid fills the rect between ruler and velocity lane
+        // (resizable panel: taller panel = taller grid, rows are
+        // clipped/scrolled by pitch range, not stretched).
         assert!(approx(
             layout.grid.height(),
+            rect.height() - layout.ruler.height() - layout.velocity.height(),
+            1e-4
+        ));
+        // At the natural content height the grid is exactly the rows.
+        let natural = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(
+                800.0,
+                layout.ruler.height()
+                    + state.row_count() as f32 * state.row_height
+                    + layout.velocity.height(),
+            ),
+        );
+        let layout2 = piano_layout(natural, state.row_count(), state.row_height);
+        assert!(approx(
+            layout2.grid.height(),
             state.row_count() as f32 * state.row_height,
             1e-4
         ));
