@@ -7,6 +7,11 @@ in pure Rust. Paint loops onto a timeline, change the project tempo and
 key, and everything conforms in real time. It runs on Linux, Windows and
 macOS.
 
+Alkali is heavily inspired by Sony ACID Pro 4.0 (specifically version 4.0a),
+and aims to recreate its loop-based workflow and interface as a native
+cross-platform application. It is an independent project, not affiliated
+with or endorsed by the original developers or rights holders.
+
 ## Arranging
 
 - Paint, erase and select tools with beat snapping, drag-painting and
