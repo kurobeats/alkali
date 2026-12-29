@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use egui_phosphor::regular as ph;
 
+use super::gui_theme::{is_dark, palette, remap};
+
 // ---------------------------------------------------------------------------
 // Colours (sampled values from the reference report)
 // ---------------------------------------------------------------------------
@@ -301,7 +303,8 @@ pub fn draw_meter(
     // Unlit scale, then gradient strips for the lit portion. Strips are
     // coloured by their position on the scale, so the top of the lit
     // portion warms towards yellow-green as the level rises.
-    painter.rect_filled(bar, 0.0, METER_UNLIT);
+    let unlit = palette().meter_unlit;
+    painter.rect_filled(bar, 0.0, unlit);
     let lit = db_fraction(level_db);
     const STRIPS: usize = 32;
     for i in 0..STRIPS {
@@ -347,12 +350,12 @@ pub fn draw_meter(
     }
 
     // Clip box: solid red while latched, dark red otherwise.
-    let clip_fill = if *clip { METER_CLIP } else { METER_UNLIT };
+    let clip_fill = if *clip { METER_CLIP } else { unlit };
     painter.rect_filled(clip_box, 0.0, clip_fill);
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x64, 0x64, 0x64)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_rgb(0x64, 0x64, 0x64))),
         egui::StrokeKind::Inside,
     );
 
@@ -701,7 +704,7 @@ pub fn draw_chopper_in(
         .on_hover_cursor(egui::CursorIcon::Crosshair);
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, CHOPPER_BG);
+    painter.rect_filled(rect, 0.0, remap(CHOPPER_BG));
 
     // Selected segment tint, under the waveform.
     if let Some((start, end)) = selected.and_then(|i| segment_bounds(slices, i)) {
@@ -728,7 +731,7 @@ pub fn draw_chopper_in(
             egui::pos2(rect.left(), mid_y),
             egui::pos2(rect.right(), mid_y),
         ],
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x64, 0x64, 0x64)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_rgb(0x64, 0x64, 0x64))),
     );
 
     // Waveform: one vertical line per pixel column, taking the largest
@@ -736,7 +739,7 @@ pub fn draw_chopper_in(
     if !peaks.is_empty() && rect.width() > 0.0 {
         let half = (rect.height() / 2.0 - 2.0).max(1.0);
         let columns = rect.width().ceil().max(1.0) as usize;
-        let wave = egui::Color32::from_rgb(0x20, 0x20, 0x20);
+        let wave = remap(egui::Color32::from_rgb(0x20, 0x20, 0x20));
         for col in 0..columns {
             let bin0 = col * peaks.len() / columns;
             let bin1 = ((col + 1) * peaks.len() / columns)
@@ -772,14 +775,14 @@ pub fn draw_chopper_in(
                 egui::pos2(x, rect.top() + 7.0),
             ],
             LOOP_HANDLE,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x64, 0x64, 0x64)),
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_rgb(0x64, 0x64, 0x64))),
         ));
     }
 
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xA0, 0xA0, 0xA0)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_rgb(0xA0, 0xA0, 0xA0))),
         egui::StrokeKind::Inside,
     );
 
@@ -1294,7 +1297,7 @@ fn paint_peaks(
             egui::pos2(rect.left(), mid_y),
             egui::pos2(rect.right(), mid_y),
         ],
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0x64))),
     );
     if peaks.is_empty() || rect.width() <= 0.0 || view_end <= view_start {
         return;
@@ -1461,7 +1464,7 @@ pub fn show_chopper(
     // ---- Painting -------------------------------------------------
     let (view_left, view_right) = state.visible_range();
     let painter = ui.painter_at(wave.union(beat_ruler).union(time_ruler));
-    painter.rect_filled(wave, 0.0, egui::Color32::WHITE);
+    painter.rect_filled(wave, 0.0, palette().timeline_bg);
 
     // Selected segment tint.
     if let Some((start, end)) = state.selected_bounds() {
@@ -1502,9 +1505,9 @@ pub fn show_chopper(
                 egui::Stroke::new(
                     1.0_f32,
                     if is_bar {
-                        egui::Color32::from_gray(0xA0)
+                        remap(egui::Color32::from_gray(0xA0))
                     } else {
-                        egui::Color32::from_gray(0xD8)
+                        remap(egui::Color32::from_gray(0xD8))
                     },
                 ),
             );
@@ -1514,7 +1517,7 @@ pub fn show_chopper(
                     egui::Align2::LEFT_TOP,
                     format_measure_beat(beat as f32, state.beats_per_bar),
                     egui::FontId::proportional(9.0),
-                    egui::Color32::BLACK,
+                    palette().text,
                 );
             }
         }
@@ -1534,7 +1537,7 @@ pub fn show_chopper(
                     egui::pos2(wave.left(), wave.top() + lane_h),
                     egui::pos2(wave.right(), wave.top() + lane_h),
                 ],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+                egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0x64))),
             );
         }
         None => paint_peaks(&painter, wave, peaks, view_left, view_right, CHOPPER_WAVE),
@@ -1557,13 +1560,13 @@ pub fn show_chopper(
                 egui::pos2(x, wave.top() + 7.0),
             ],
             LOOP_HANDLE,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0x64))),
         ));
     }
     painter.rect_stroke(
         wave,
         0.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xA0)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xA0))),
         egui::StrokeKind::Inside,
     );
 
@@ -1582,14 +1585,14 @@ pub fn show_chopper(
                     egui::pos2(x, time_ruler.top()),
                     egui::pos2(x, time_ruler.top() + 4.0),
                 ],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x64)),
+                egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0x64))),
             );
             painter.text(
                 egui::pos2(x + 2.0, time_ruler.top() + 3.0),
                 egui::Align2::LEFT_TOP,
                 format_time_hms(t),
                 egui::FontId::proportional(9.0),
-                egui::Color32::BLACK,
+                palette().text,
             );
             t += step;
         }
@@ -1597,7 +1600,7 @@ pub fn show_chopper(
 
     // Scrollbar track + thumb.
     let sb_painter = ui.painter_at(scrollbar);
-    sb_painter.rect_filled(scrollbar, 0.0, egui::Color32::from_gray(0xE8));
+    sb_painter.rect_filled(scrollbar, 0.0, remap(egui::Color32::from_gray(0xE8)));
     let span = chopper_visible_span(state.zoom);
     let thumb = egui::Rect::from_min_size(
         egui::pos2(
@@ -1609,7 +1612,7 @@ pub fn show_chopper(
             scrollbar.height() - 2.0,
         ),
     );
-    sb_painter.rect_filled(thumb, 2.0, egui::Color32::from_gray(0xB0));
+    sb_painter.rect_filled(thumb, 2.0, remap(egui::Color32::from_gray(0xB0)));
 
     // Transport row + position readout (reference bottom strip).
     ui.horizontal(|ui| {
@@ -2133,7 +2136,7 @@ fn beat_map_wave(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 110.0), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
+    painter.rect_filled(rect, 0.0, palette().timeline_bg);
     let frac_x =
         |frac: f32| rect.left() + (frac - view.0) / (view.1 - view.0).max(1e-6) * rect.width();
     if let Some((start, end)) = region {
@@ -2145,14 +2148,14 @@ fn beat_map_wave(
         // White waveform inside the region, teal outside (reference).
         paint_peaks(&painter, rect, peaks, view.0, view.1, BEATMAP_FILL);
         let clip = painter.with_clip_rect(region_rect);
-        paint_peaks(&clip, rect, peaks, view.0, view.1, egui::Color32::WHITE);
+        paint_peaks(&clip, rect, peaks, view.0, view.1, palette().event_waveform);
     } else {
         paint_peaks(&painter, rect, peaks, view.0, view.1, BEATMAP_FILL);
     }
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xA0)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xA0))),
         egui::StrokeKind::Inside,
     );
     let _ = id_salt; // ids come from allocation order; see push_id note
@@ -2503,7 +2506,12 @@ pub fn show_beat_map_wizard(
     }
 
     if let Some(error) = &wiz.error {
-        ui.colored_label(egui::Color32::from_rgb(0xB0, 0x00, 0x00), error);
+        let error_red = if is_dark() {
+            egui::Color32::from_rgb(0xFF, 0x6E, 0x6E)
+        } else {
+            egui::Color32::from_rgb(0xB0, 0x00, 0x00)
+        };
+        ui.colored_label(error_red, error);
     }
 
     ui.add_space(8.0);
@@ -2631,12 +2639,12 @@ pub fn draw_loop_bar(ui: &mut egui::Ui, rect: egui::Rect, start_x: f32, end_x: f
         painter.rect_filled(
             egui::Rect::from_min_max(egui::pos2(lo, rect.top()), egui::pos2(hi, rect.bottom())),
             0.0,
-            LOOP_BAR_FILL,
+            remap(LOOP_BAR_FILL),
         );
     }
     let mid_y = rect.center().y;
     let handle_w = 7.0_f32.min(rect.width());
-    let outline = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x64, 0x64, 0x64));
+    let outline = egui::Stroke::new(1.0_f32, remap(egui::Color32::from_rgb(0x64, 0x64, 0x64)));
     // Inward-pointing triangles at each end of the shaded region.
     painter.add(egui::Shape::convex_polygon(
         vec![

@@ -63,6 +63,7 @@
 //! `#[serde(default)]`, so older projects load unchanged.
 
 use super::super::gui_parity::{self, MeterState};
+use super::super::gui_theme::{is_dark, palette, remap};
 use super::super::*;
 use super::set_env_point;
 use egui_phosphor::regular as ph;
@@ -72,11 +73,12 @@ use serde::{Deserialize, Serialize};
 // Shared bits
 // ---------------------------------------------------------------------------
 
-/// Classic light dialog background (reference `#F0F0F0`).
+/// Classic light dialog background (reference `#F0F0F0`); light-theme
+/// reference value, themed at draw sites via `palette()`/`remap()`.
 pub(crate) const CLASSIC_BG: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
-/// White list/preview pane.
+/// White list/preview pane (light-theme reference value; see above).
 pub(crate) const PANE_BG: egui::Color32 = egui::Color32::WHITE;
-/// Pane border grey.
+/// Pane border grey (light-theme reference value; see above).
 pub(crate) const PANE_BORDER: egui::Color32 = egui::Color32::from_rgb(0xA0, 0xA0, 0xA0);
 
 fn finite_or(v: f32, fallback: f32) -> f32 {
@@ -916,8 +918,8 @@ pub(crate) fn plugin_chooser_ui(
     ui.horizontal_top(|ui| {
         // Category tree.
         egui::Frame::new()
-            .fill(PANE_BG)
-            .stroke(egui::Stroke::new(1.0_f32, PANE_BORDER))
+            .fill(palette().sunken)
+            .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(180.0, 300.0),
@@ -970,8 +972,8 @@ pub(crate) fn plugin_chooser_ui(
             });
             ui.strong(format!("Audio FX — {}", state.filter.label()));
             egui::Frame::new()
-                .fill(PANE_BG)
-                .stroke(egui::Stroke::new(1.0_f32, PANE_BORDER))
+                .fill(palette().sunken)
+                .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
                 .show(ui, |ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(340.0, 264.0),
@@ -1516,6 +1518,8 @@ pub(crate) fn piano_strip_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> V
         );
         let fill = if state.pressed_note == Some(note) {
             egui::Color32::from_rgb(0x89, 0xBD, 0xE6)
+        } else if is_dark() {
+            egui::Color32::from_gray(0x3C)
         } else {
             egui::Color32::WHITE
         };
@@ -1523,7 +1527,7 @@ pub(crate) fn piano_strip_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> V
         painter.rect_stroke(
             key,
             0.0,
-            egui::Stroke::new(1.0_f32, PANE_BORDER),
+            egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
             egui::StrokeKind::Inside,
         );
         if note % 12 == 0 {
@@ -1532,7 +1536,7 @@ pub(crate) fn piano_strip_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> V
                 egui::Align2::CENTER_BOTTOM,
                 note_name(note),
                 egui::FontId::proportional(10.0),
-                egui::Color32::from_gray(90),
+                remap(egui::Color32::from_gray(90)),
             );
         }
     }
@@ -1649,8 +1653,8 @@ pub(crate) fn soft_synth_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> Ve
 
     ui.label("Available voices:");
     egui::Frame::new()
-        .fill(PANE_BG)
-        .stroke(egui::Stroke::new(1.0_f32, PANE_BORDER))
+        .fill(palette().sunken)
+        .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("full-c-synth-voices")
@@ -2050,7 +2054,7 @@ pub(crate) fn draw_speaker_layout(painter: &egui::Painter, rect: egui::Rect, gai
         painter.circle_stroke(
             centre,
             radius,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)),
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(70))),
         );
         painter.text(
             centre,
@@ -2064,7 +2068,7 @@ pub(crate) fn draw_speaker_layout(painter: &egui::Painter, rect: egui::Rect, gai
             egui::Align2::CENTER_TOP,
             gain_db_label(values[i]),
             egui::FontId::proportional(9.0),
-            egui::Color32::from_gray(70),
+            remap(egui::Color32::from_gray(70)),
         );
     }
 }
@@ -2095,12 +2099,17 @@ pub(crate) fn surround_panner_ui(
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(240.0, 240.0), egui::Sense::click_and_drag());
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, PANE_BG);
+            painter.rect_filled(rect, 0.0, palette().sunken);
             // Dashed-feel grid: quarter lines (reference shows a dotted grid).
             for i in 1..4 {
                 let fx = rect.left() + rect.width() * i as f32 / 4.0;
                 let fy = rect.top() + rect.height() * i as f32 / 4.0;
-                let grid = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xD8, 0xB0, 0x90));
+                let grid_colour = if is_dark() {
+                    egui::Color32::from_rgb(0x6E, 0x54, 0x3E)
+                } else {
+                    egui::Color32::from_rgb(0xD8, 0xB0, 0x90)
+                };
+                let grid = egui::Stroke::new(1.0_f32, grid_colour);
                 painter.line_segment(
                     [egui::pos2(fx, rect.top()), egui::pos2(fx, rect.bottom())],
                     grid,
@@ -2142,7 +2151,7 @@ pub(crate) fn surround_panner_ui(
             painter.rect_stroke(
                 rect,
                 0.0,
-                egui::Stroke::new(1.0_f32, PANE_BORDER),
+                egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
                 egui::StrokeKind::Inside,
             );
             if resp.dragged() || resp.clicked() {
@@ -2510,19 +2519,19 @@ pub(crate) fn draw_waveform_preview(
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(width, height.max(40.0)), egui::Sense::click());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, PANE_BG);
+    painter.rect_filled(rect, 0.0, palette().sunken);
     // Vertical gridlines every eighth (one bar of an 8-beat loop).
     for i in 1..8 {
         let x = rect.left() + rect.width() * i as f32 / 8.0;
         painter.line_segment(
             [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(220)),
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(220))),
         );
     }
     let mid = rect.center().y;
     painter.line_segment(
         [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(160))),
     );
     if peaks.is_empty() {
         painter.text(
@@ -2530,7 +2539,7 @@ pub(crate) fn draw_waveform_preview(
             egui::Align2::CENTER_CENTER,
             "No waveform (no loadable audio source)",
             egui::FontId::default(),
-            egui::Color32::GRAY,
+            remap(egui::Color32::GRAY),
         );
     } else {
         let columns = rect.width().ceil().max(1.0) as usize;
@@ -2548,7 +2557,7 @@ pub(crate) fn draw_waveform_preview(
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, PANE_BORDER),
+        egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
         egui::StrokeKind::Inside,
     );
     resp
@@ -2650,7 +2659,7 @@ pub(crate) fn track_properties_ui(
                             painter.rect_stroke(
                                 rect,
                                 0.0,
-                                egui::Stroke::new(2.0_f32, egui::Color32::BLACK),
+                                egui::Stroke::new(2.0_f32, palette().text),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -3127,7 +3136,7 @@ pub(crate) fn draw_time_ruler(
     ctx: &RulerContext,
 ) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, CLASSIC_BG);
+    painter.rect_filled(rect, 0.0, palette().ruler_bg);
     let px = if px_per_beat.is_finite() && px_per_beat > 0.0 {
         px_per_beat
     } else {
@@ -3142,19 +3151,19 @@ pub(crate) fn draw_time_ruler(
                 egui::pos2(x, rect.bottom() - tick_h),
                 egui::pos2(x, rect.bottom()),
             ],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(110)),
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(110))),
         );
         painter.text(
             egui::pos2(x + 2.0, rect.top() + 1.0),
             egui::Align2::LEFT_TOP,
             &label.text,
             egui::FontId::proportional(10.0),
-            egui::Color32::from_gray(50),
+            remap(egui::Color32::from_gray(50)),
         );
     }
     painter.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        egui::Stroke::new(1.0_f32, PANE_BORDER),
+        egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
     );
 }
 

@@ -537,7 +537,7 @@ impl AlkaliApp {
                             egui::TextEdit::singleline(&mut prompt.name)
                                 .desired_width(220.0)
                                 .min_size(egui::vec2(220.0, 21.0))
-                                .background_color(egui::Color32::WHITE),
+                                .background_color(super::gui_theme::palette().field_bg),
                         );
                         resp.request_focus();
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {

@@ -22,16 +22,19 @@
 //! a true "Cancel restores previous values" behaviour should snapshot
 //! the state before opening and restore it on the cancel action.
 //!
-//! Styling is the classic light look regardless of the app theme:
-//! dialog grey `#F0F0F0`, white input fields, square corners, 1px grey
-//! borders. See [`dialog_frame`], [`field_frame`] and
-//! [`classic_light_visuals`].
+//! Styling follows the app theme via `super::gui_theme`: light is the
+//! classic reference look (dialog grey `#F0F0F0`, white input fields,
+//! square corners, 1px grey borders); dark mirrors it with dark greys
+//! and identical layout. See [`dialog_frame`], [`field_frame`] and
+//! [`dialog_visuals`].
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke, Ui};
 use serde::{Deserialize, Serialize};
+
+use super::gui_theme::{is_dark, palette, remap};
 
 /// Dialog / panel background grey.
 pub const DIALOG_GREY: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
@@ -44,21 +47,69 @@ pub const SELECTION_BLUE: Color32 = Color32::from_rgb(180, 210, 234);
 /// Primary text colour on the classic light background.
 pub const TEXT_BLACK: Color32 = Color32::BLACK;
 
+// The constants above are the light-theme reference values. Chrome
+// code uses these themed accessors instead, so every dialog renders
+// dark in dark mode with identical layout (light values unchanged).
+
+/// Dialog / panel face (`#F0F0F0` light).
+fn face() -> Color32 {
+    palette().face
+}
+
+/// Input-field / list background (white light).
+fn field() -> Color32 {
+    palette().field_bg
+}
+
+/// 1px chrome border (grey 160 light, grey 80 dark).
+fn border() -> Color32 {
+    remap(BORDER_GREY)
+}
+
+/// Primary text colour (black light).
+fn text() -> Color32 {
+    palette().text
+}
+
+/// Selection / active highlight (light blue light).
+fn selection() -> Color32 {
+    palette().selection_soft
+}
+
+/// Button face on hover: classic buttons do not whiten on hover in
+/// light mode (only the border darkens); dark mode lightens slightly.
+fn button_hover() -> Color32 {
+    if is_dark() {
+        palette().hover
+    } else {
+        face()
+    }
+}
+
+/// Error / recording label red, brightened for dark backgrounds.
+fn error_text() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(255, 110, 110)
+    } else {
+        Color32::from_rgb(180, 30, 30)
+    }
+}
+
 /// Frame for a whole dialog window: grey fill, square corners, thin
 /// grey border, no shadow.
 pub fn dialog_frame() -> Frame {
     Frame::new()
-        .fill(DIALOG_GREY)
-        .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+        .fill(face())
+        .stroke(Stroke::new(1.0_f32, border()))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(10, 7))
 }
 
-/// Frame for an inset white field / list area inside a dialog.
+/// Frame for an inset field / list area inside a dialog.
 pub fn field_frame() -> Frame {
     Frame::new()
-        .fill(FIELD_WHITE)
-        .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+        .fill(field())
+        .stroke(Stroke::new(1.0_f32, border()))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(4, 3))
 }
@@ -66,16 +117,16 @@ pub fn field_frame() -> Frame {
 /// Frame for a labelled group box on the dialog grey.
 pub fn group_frame() -> Frame {
     Frame::new()
-        .fill(DIALOG_GREY)
-        .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+        .fill(face())
+        .stroke(Stroke::new(1.0_f32, border()))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 7))
 }
 
-/// Sunken (inset) frame: dark top/left edge, white bottom/right
+/// Sunken (inset) frame: dark top/left edge, light bottom/right
 /// edge over the 1px grey border, as on the reference list boxes,
-/// tab pages and description fields. `fill` is white for fields and
-/// dialog grey for tab pages / group boxes.
+/// tab pages and description fields. `fill` is the field colour
+/// for fields and the dialog face for tab pages / group boxes.
 fn sunken<R>(
     ui: &mut Ui,
     fill: Color32,
@@ -84,14 +135,21 @@ fn sunken<R>(
 ) -> egui::InnerResponse<R> {
     let resp = Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+        .stroke(Stroke::new(1.0_f32, border()))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(margin)
         .show(ui, add_contents);
     let r = resp.response.rect;
     let painter = ui.painter();
-    let dark = Stroke::new(1.0_f32, Color32::from_gray(128));
-    let light = Stroke::new(1.0_f32, FIELD_WHITE);
+    let dark = Stroke::new(
+        1.0_f32,
+        if is_dark() {
+            palette().border_dark
+        } else {
+            Color32::from_gray(128)
+        },
+    );
+    let light = Stroke::new(1.0_f32, palette().border_light);
     painter.line_segment([r.left_top(), r.right_top()], dark);
     painter.line_segment([r.left_top(), r.left_bottom()], dark);
     painter.line_segment(
@@ -111,30 +169,39 @@ fn sunken<R>(
     resp
 }
 
-/// White sunken list/field area (see [`sunken`]).
+/// Sunken list/field area in the field colour (see [`sunken`]).
 fn sunken_field<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
-    sunken(ui, FIELD_WHITE, Margin::symmetric(4, 3), add_contents)
+    sunken(ui, field(), Margin::symmetric(4, 3), add_contents)
 }
 
-/// Grey sunken tab-page / group area (see [`sunken`]).
+/// Sunken tab-page / group area in the face colour (see [`sunken`]).
 fn sunken_group<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
-    sunken(ui, DIALOG_GREY, Margin::symmetric(8, 7), add_contents)
+    sunken(ui, face(), Margin::symmetric(8, 7), add_contents)
 }
 
-/// The classic light [`egui::Visuals`] used inside every dialog here:
-/// `#F0F0F0` panels, white fields, black text, square widgets.
-pub fn classic_light_visuals() -> egui::Visuals {
-    let mut v = egui::Visuals::light();
-    v.panel_fill = DIALOG_GREY;
-    v.window_fill = DIALOG_GREY;
-    v.extreme_bg_color = FIELD_WHITE;
-    v.faint_bg_color = Color32::from_rgb(232, 232, 232);
-    v.code_bg_color = FIELD_WHITE;
-    v.override_text_color = Some(TEXT_BLACK);
-    v.weak_text_color = Some(Color32::from_gray(128));
-    v.selection.bg_fill = SELECTION_BLUE;
-    v.selection.stroke = Stroke::new(1.0_f32, TEXT_BLACK);
-    v.window_stroke = Stroke::new(1.0_f32, BORDER_GREY);
+/// The [`egui::Visuals`] used inside every dialog here: classic
+/// square widgets on the dialog face, white fields and black text in
+/// light mode; the dark mirror (dark face/fields, light text) in
+/// dark mode. Layout is identical either way.
+pub fn dialog_visuals() -> egui::Visuals {
+    let p = palette();
+    // Start from the matching egui base so fields not overridden here
+    // (scrollbars, hyperlinks, text cursor) suit the theme too.
+    let mut v = if p.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = p.face;
+    v.window_fill = p.face;
+    v.extreme_bg_color = p.field_bg;
+    v.faint_bg_color = p.faint;
+    v.code_bg_color = p.field_bg;
+    v.override_text_color = Some(p.text);
+    v.weak_text_color = Some(remap(Color32::from_gray(128)));
+    v.selection.bg_fill = selection();
+    v.selection.stroke = Stroke::new(1.0_f32, p.text);
+    v.window_stroke = Stroke::new(1.0_f32, border());
     v.window_corner_radius = CornerRadius::ZERO;
     v.menu_corner_radius = CornerRadius::ZERO;
     v.window_shadow = egui::Shadow::NONE;
@@ -148,34 +215,40 @@ pub fn classic_light_visuals() -> egui::Visuals {
     ] {
         w.corner_radius = CornerRadius::ZERO;
         w.expansion = 0.0;
-        w.fg_stroke = Stroke::new(1.0_f32, TEXT_BLACK);
+        w.fg_stroke = Stroke::new(1.0_f32, p.text);
     }
-    v.widgets.noninteractive.bg_fill = DIALOG_GREY;
-    v.widgets.noninteractive.weak_bg_fill = DIALOG_GREY;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(192));
-    v.widgets.inactive.bg_fill = DIALOG_GREY;
-    v.widgets.inactive.weak_bg_fill = DIALOG_GREY;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_GREY);
-    // Classic buttons do not whiten on hover; only the border darkens.
-    v.widgets.hovered.bg_fill = DIALOG_GREY;
-    v.widgets.hovered.weak_bg_fill = DIALOG_GREY;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(90));
-    v.widgets.active.bg_fill = Color32::from_rgb(228, 228, 228);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(228, 228, 228);
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(90));
-    v.widgets.open.bg_fill = FIELD_WHITE;
-    v.widgets.open.weak_bg_fill = FIELD_WHITE;
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, BORDER_GREY);
+    v.widgets.noninteractive.bg_fill = p.face;
+    v.widgets.noninteractive.weak_bg_fill = p.face;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.separator);
+    v.widgets.inactive.bg_fill = p.face;
+    v.widgets.inactive.weak_bg_fill = p.face;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border());
+    // Classic buttons do not whiten on hover; only the border darkens
+    // (lightens, in dark mode).
+    v.widgets.hovered.bg_fill = button_hover();
+    v.widgets.hovered.weak_bg_fill = button_hover();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.weak_text);
+    v.widgets.active.bg_fill = remap(Color32::from_rgb(228, 228, 228));
+    v.widgets.active.weak_bg_fill = remap(Color32::from_rgb(228, 228, 228));
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.weak_text);
+    v.widgets.open.bg_fill = p.field_bg;
+    v.widgets.open.weak_bg_fill = p.field_bg;
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, border());
     v
 }
 
-/// Apply the classic light styling (visuals + tight spacing) to a
+/// Back-compat alias for [`dialog_visuals`] (now theme-aware).
+pub fn classic_light_visuals() -> egui::Visuals {
+    dialog_visuals()
+}
+
+/// Apply the classic dialog styling (themed visuals + tight spacing) to a
 /// dialog's `Ui`. Called at the top of every dialog body here; also
 /// handy for caller-supplied sub-UIs such as the preferences keyboard
 /// section.
 pub fn style_dialog_ui(ui: &mut Ui) {
     let style = ui.style_mut();
-    style.visuals = classic_light_visuals();
+    style.visuals = dialog_visuals();
     // Reference dialogs are Tahoma/MS Sans Serif 8pt: 11px text,
     // ~17px checkbox/radio row pitch, 21px fields and combos.
     for (id, size) in [
@@ -223,11 +296,7 @@ pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> 
     // inside vertical layouts, unlike the reference buttons.
     let text_w = ui
         .painter()
-        .layout_no_wrap(
-            label.to_string(),
-            egui::FontId::proportional(11.0),
-            TEXT_BLACK,
-        )
+        .layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), text())
         .size()
         .x;
     let size = egui::vec2((text_w + 16.0).max(75.0), 23.0);
@@ -238,8 +307,8 @@ pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> 
             ui.add_enabled(
                 enabled,
                 egui::Button::new(egui::RichText::new(label).size(11.0))
-                    .fill(DIALOG_GREY)
-                    .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+                    .fill(face())
+                    .stroke(Stroke::new(1.0_f32, border()))
                     .corner_radius(CornerRadius::ZERO)
                     .min_size(size),
             )
@@ -249,7 +318,8 @@ pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> 
 }
 
 /// Classic tab strip: 20px tabs sharing 1px borders, the selected
-/// tab 22px, white, and merging into the sunken page below it.
+/// tab 22px, tab-active coloured, and merging into the sunken page
+/// below it.
 /// Returns the index clicked this frame, if any.
 pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
     let mut clicked = None;
@@ -259,11 +329,7 @@ pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> O
             let active = i == selected;
             let text_w = ui
                 .painter()
-                .layout_no_wrap(
-                    label.to_string(),
-                    egui::FontId::proportional(11.0),
-                    TEXT_BLACK,
-                )
+                .layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), text())
                 .size()
                 .x;
             let size = egui::vec2(text_w + 14.0, if active { 22.0 } else { 20.0 });
@@ -278,9 +344,13 @@ pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> O
             painter.rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                if active { FIELD_WHITE } else { DIALOG_GREY },
+                if active {
+                    palette().tab_active
+                } else {
+                    palette().tab_inactive
+                },
             );
-            let border = Stroke::new(1.0_f32, BORDER_GREY);
+            let border = Stroke::new(1.0_f32, border());
             painter.line_segment([rect.left_top(), rect.right_top()], border);
             painter.line_segment([rect.left_top(), rect.left_bottom()], border);
             painter.line_segment([rect.right_top(), rect.right_bottom()], border);
@@ -292,7 +362,7 @@ pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> O
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::proportional(11.0),
-                TEXT_BLACK,
+                text(),
             );
             if resp.clicked() {
                 clicked = Some(i);
@@ -318,13 +388,13 @@ fn bottom_right_buttons<const N: usize>(ui: &mut Ui, labels: [&str; N]) -> [bool
     clicked
 }
 
-/// White single-line text field of the given width.
+/// Single-line text field of the given width, in the field colour.
 fn text_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(text)
             .desired_width(width)
             .min_size(egui::vec2(width, 21.0))
-            .background_color(FIELD_WHITE),
+            .background_color(field()),
     )
 }
 
@@ -344,10 +414,10 @@ fn combo_str(
         .unwrap_or(value.as_str())
         .to_string();
     let mut changed = false;
-    ui.style_mut().visuals.widgets.inactive.bg_fill = FIELD_WHITE;
-    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = FIELD_WHITE;
-    ui.style_mut().visuals.widgets.hovered.bg_fill = FIELD_WHITE;
-    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.inactive.bg_fill = field();
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = field();
+    ui.style_mut().visuals.widgets.hovered.bg_fill = field();
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = field();
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
         .width(width)
@@ -358,14 +428,14 @@ fn combo_str(
                 }
             }
         });
-    ui.style_mut().visuals.widgets.inactive.bg_fill = DIALOG_GREY;
-    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = DIALOG_GREY;
-    ui.style_mut().visuals.widgets.hovered.bg_fill = DIALOG_GREY;
-    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.inactive.bg_fill = face();
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = face();
+    ui.style_mut().visuals.widgets.hovered.bg_fill = button_hover();
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = button_hover();
     changed
 }
 
-/// Combo box editing an `i32` from fixed values, white-faced like
+/// Combo box editing an `i32` from fixed values, field-faced like
 /// [`combo_str`]. Returns true when the value changed.
 fn combo_i32(ui: &mut Ui, id: &str, value: &mut i32, options: &[i32], width: f32) -> bool {
     let mut text = value.to_string();
@@ -774,6 +844,11 @@ pub struct SyncEffects {
 pub struct PrefsEffects {
     // General
     pub autosave_interval: Option<std::time::Duration>,
+    /// Theme choice: `"light"`, `"dark"` or `"auto"` (follow system).
+    pub theme_mode: String,
+    /// `theme_mode` resolved to light? For `"auto"` this is the last
+    /// resolved value; the coordinator resolves `"auto"` against the
+    /// OS theme and writes the result back to `theme_light`.
     pub theme_light: bool,
     pub open_last_project: bool,
     pub show_splash: bool,
@@ -876,8 +951,14 @@ pub struct PrefsState {
     /// Enable autosave / crash-recovery snapshots.
     pub autosave: bool,
     pub autosave_minutes: u32,
-    /// Classic light theme (true) vs dark theme.
+    /// Classic light theme (true) vs dark theme. Kept in sync with
+    /// `theme_mode`; for `"auto"` it holds the last resolved value.
     pub theme_light: bool,
+    /// Theme choice: `"light"`, `"dark"` or `"auto"` (follow system).
+    /// Missing in older settings files: derived from `theme_light`
+    /// by [`PrefsState::reconcile_theme`] during `normalize`.
+    #[serde(default)]
+    pub theme_mode: String,
     pub open_last_project: bool,
     pub show_splash: bool,
     pub draw_event_contents: bool,
@@ -1004,6 +1085,7 @@ impl Default for PrefsState {
             autosave: true,
             autosave_minutes: 5,
             theme_light: true,
+            theme_mode: "light".to_string(),
             open_last_project: true,
             show_splash: true,
             draw_event_contents: true,
@@ -1083,6 +1165,7 @@ impl PrefsState {
     /// ranges. Called on load and before applying, so hand-edited or
     /// older settings files cannot put the app in a bad state.
     pub fn normalize(&mut self) {
+        self.reconcile_theme();
         self.autosave_minutes = self.autosave_minutes.clamp(1, 120);
         self.undo_depth = self.undo_depth.min(10_000);
         self.recent_projects = self.recent_projects.min(32);
@@ -1328,12 +1411,62 @@ impl PrefsState {
         (self.buffer_seconds * self.sample_rate as f32).round() as usize
     }
 
+    /// Make `theme_mode` and `theme_light` agree. A missing/invalid
+    /// mode (older settings file) or a mode that disagrees with
+    /// `theme_light` (the coordinator syncing the live theme into
+    /// the dialog on open) is derived from `theme_light`; `"auto"`
+    /// is left alone, with `theme_light` as its last resolved value.
+    pub fn reconcile_theme(&mut self) {
+        match self.theme_mode.as_str() {
+            "auto" => {}
+            "light" if self.theme_light => {}
+            "dark" if !self.theme_light => {}
+            _ => {
+                self.theme_mode = if self.theme_light {
+                    "light".to_string()
+                } else {
+                    "dark".to_string()
+                };
+            }
+        }
+    }
+
+    /// Set the theme choice (`"light"` / `"dark"` / `"auto"`),
+    /// keeping `theme_light` in sync (`"auto"` resolves against the
+    /// currently active theme until the coordinator re-resolves it).
+    pub fn set_theme_mode(&mut self, mode: &str) {
+        match mode {
+            "dark" => {
+                self.theme_mode = "dark".to_string();
+                self.theme_light = false;
+            }
+            "auto" => {
+                self.theme_mode = "auto".to_string();
+                self.theme_light = !is_dark();
+            }
+            _ => {
+                self.theme_mode = "light".to_string();
+                self.theme_light = true;
+            }
+        }
+    }
+
     /// Snapshot of every behavioural effect; see [`PrefsEffects`].
     pub fn effects(&self) -> PrefsEffects {
         PrefsEffects {
             autosave_interval: self
                 .autosave
                 .then(|| std::time::Duration::from_secs(self.autosave_minutes as u64 * 60)),
+            // Report a mode consistent with theme_light even if
+            // normalize() has not run since an external sync.
+            theme_mode: match self.theme_mode.as_str() {
+                "auto" => "auto",
+                "light" if self.theme_light => "light",
+                "dark" if !self.theme_light => "dark",
+                _ if self.theme_light => "light",
+                _ => "dark",
+            }
+            .to_string(),
             theme_light: self.theme_light,
             open_last_project: self.open_last_project,
             show_splash: self.show_splash,
@@ -1436,10 +1569,10 @@ fn combo_device(
     } else {
         value.clone()
     };
-    ui.style_mut().visuals.widgets.inactive.bg_fill = FIELD_WHITE;
-    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = FIELD_WHITE;
-    ui.style_mut().visuals.widgets.hovered.bg_fill = FIELD_WHITE;
-    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = FIELD_WHITE;
+    ui.style_mut().visuals.widgets.inactive.bg_fill = field();
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = field();
+    ui.style_mut().visuals.widgets.hovered.bg_fill = field();
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = field();
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
         .width(width)
@@ -1453,10 +1586,10 @@ fn combo_device(
                 ui.selectable_value(value, current.clone(), format!("{current} (not present)"));
             }
         });
-    ui.style_mut().visuals.widgets.inactive.bg_fill = DIALOG_GREY;
-    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = DIALOG_GREY;
-    ui.style_mut().visuals.widgets.hovered.bg_fill = DIALOG_GREY;
-    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = DIALOG_GREY;
+    ui.style_mut().visuals.widgets.inactive.bg_fill = face();
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = face();
+    ui.style_mut().visuals.widgets.hovered.bg_fill = button_hover();
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = button_hover();
 }
 
 /// Folder text field with a Browse button (native folder picker).
@@ -1603,7 +1736,7 @@ fn prefs_video(ui: &mut Ui) {
         });
     ui.add_space(4.0);
     ui.label("Details:");
-    sunken(ui, DIALOG_GREY, Margin::symmetric(4, 3), |ui| {
+    sunken(ui, face(), Margin::symmetric(4, 3), |ui| {
         ui.allocate_exact_size(egui::vec2(388.0, 64.0), egui::Sense::hover());
     });
 }
@@ -1679,7 +1812,24 @@ fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&
     egui::CollapsingHeader::new("More options")
         .default_open(false)
         .show(ui, |ui| {
-            ui.checkbox(&mut s.theme_light, "Use classic light theme");
+            s.reconcile_theme();
+            ui.horizontal(|ui| {
+                ui.label("Theme:");
+                if combo_str(
+                    ui,
+                    "prefs-theme-mode",
+                    &mut s.theme_mode,
+                    &[
+                        ("light", "Light"),
+                        ("dark", "Dark"),
+                        ("auto", "Auto (system)"),
+                    ],
+                    140.0,
+                ) {
+                    let mode = s.theme_mode.clone();
+                    s.set_theme_mode(&mode);
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("Undo history depth (0 = unlimited):");
                 ui.add(egui::DragValue::new(&mut s.undo_depth).range(0..=10_000));
@@ -2213,7 +2363,7 @@ fn prefs_other(ui: &mut Ui, s: &mut PrefsState) {
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::ZERO,
-                    Stroke::new(1.0_f32, BORDER_GREY),
+                    Stroke::new(1.0_f32, border()),
                     egui::StrokeKind::Inside,
                 );
             });
@@ -2499,7 +2649,7 @@ pub fn show_render_as(
                             egui::TextEdit::multiline(&mut state.description)
                                 .desired_width(235.0)
                                 .desired_rows(2)
-                                .background_color(FIELD_WHITE),
+                                .background_color(field()),
                         );
                         ui.end_row();
                     });
@@ -2888,7 +3038,15 @@ fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f3
             egui::pos2(x, rect.top() + 14.0),
             egui::vec2(bar_w, rect.height() - 28.0),
         );
-        painter.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(96));
+        painter.rect_filled(
+            bar,
+            CornerRadius::ZERO,
+            if is_dark() {
+                palette().meter_unlit
+            } else {
+                Color32::from_gray(96)
+            },
+        );
         let level = level.clamp(0.0, 1.0);
         let segments = 28;
         for seg in 0..segments {
@@ -2925,7 +3083,7 @@ fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f3
         painter.rect_stroke(
             bar,
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, BORDER_GREY),
+            Stroke::new(1.0_f32, border()),
             egui::StrokeKind::Inside,
         );
     }
@@ -2936,7 +3094,7 @@ fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f3
         egui::Align2::CENTER_CENTER,
         "-Inf.",
         font.clone(),
-        TEXT_BLACK,
+        text(),
     );
     for (i, label) in ["3", "9", "15", "21", "27", "33", "39", "45", "51", "57"]
         .iter()
@@ -2948,7 +3106,7 @@ fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f3
             egui::Align2::CENTER_CENTER,
             label,
             font.clone(),
-            TEXT_BLACK,
+            text(),
         );
     }
 }
@@ -3033,7 +3191,7 @@ pub fn show_record_full(
                             egui::TextEdit::singleline(&mut state.position)
                                 .desired_width(75.0)
                                 .min_size(egui::vec2(75.0, 21.0))
-                                .background_color(FIELD_WHITE),
+                                .background_color(field()),
                         );
                     });
                     ui.add_space(4.0);
@@ -3069,10 +3227,10 @@ pub fn show_record_full(
                     });
                 });
                 if let Err(err) = state.plan(lists.beats_per_measure, lists.project_name) {
-                    ui.colored_label(Color32::from_rgb(180, 30, 30), err);
+                    ui.colored_label(error_text(), err);
                 }
                 if state.recording {
-                    ui.colored_label(Color32::from_rgb(180, 30, 30), "Recording...");
+                    ui.colored_label(error_text(), "Recording...");
                 }
             });
             ui.add_space(6.0);
@@ -3369,6 +3527,7 @@ mod tests {
             autosave: false,
             autosave_minutes: 17,
             theme_light: false,
+            theme_mode: "dark".to_string(),
             open_last_project: false,
             show_splash: false,
             draw_event_contents: false,
@@ -3456,6 +3615,35 @@ mod tests {
         assert_eq!(p.autosave_minutes, 5);
         assert_eq!(p.grid, "Ruler Marks");
         assert_eq!(p.playback_device, NO_DEVICE);
+    }
+
+    #[test]
+    fn prefs_theme_mode_sync_and_migration() {
+        // Older settings: no theme_mode, theme_light carries the choice.
+        let p = PrefsState::from_json(r#"{"theme_light": false}"#).unwrap();
+        assert_eq!(p.theme_mode, "dark");
+        assert!(!p.theme_light);
+        assert_eq!(p.effects().theme_mode, "dark");
+        assert!(!p.effects().theme_light);
+        // External sync of theme_light wins over a stale mode.
+        let mut p = PrefsState {
+            theme_light: false,
+            ..PrefsState::default()
+        };
+        p.normalize();
+        assert_eq!(p.theme_mode, "dark");
+        // Choosing a mode keeps theme_light synced; auto is sticky.
+        p.set_theme_mode("light");
+        assert!(p.theme_light);
+        p.set_theme_mode("auto");
+        p.normalize();
+        assert_eq!(p.theme_mode, "auto");
+        assert_eq!(p.effects().theme_mode, "auto");
+        p.set_theme_mode("dark");
+        assert_eq!((p.theme_mode.as_str(), p.theme_light), ("dark", false));
+        // Round-trip persists the mode.
+        let p = PrefsState::from_json(&p.to_json()).unwrap();
+        assert_eq!(p.theme_mode, "dark");
     }
 
     #[test]

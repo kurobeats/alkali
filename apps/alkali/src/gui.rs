@@ -25,6 +25,8 @@ mod gui_parity;
 mod gui_piano_step;
 #[path = "gui_prefs_wire.rs"]
 mod gui_prefs_wire;
+#[path = "gui_theme.rs"]
+mod gui_theme;
 use gui_ext::is_explorer_media;
 
 const TOTAL_BEATS: f32 = 64.0;
@@ -1386,6 +1388,10 @@ struct Project {
     vca_gains: [f32; 4],
     #[serde(default = "default_light_theme")]
     light_theme: bool,
+    /// "light" | "dark" | "auto"; absent in old projects (then
+    /// `light_theme` decides, see apply_project).
+    #[serde(default = "default_theme_mode")]
+    theme_mode: String,
     #[serde(default)]
     show_timecode: bool,
     #[serde(default)]
@@ -1434,6 +1440,9 @@ fn default_loop_region() -> (f32, f32) {
 fn default_light_theme() -> bool {
     true
 }
+fn default_theme_mode() -> String {
+    "light".into()
+}
 fn default_vca_gains() -> [f32; 4] {
     [1.0; 4]
 }
@@ -1477,7 +1486,10 @@ pub struct AlkaliApp {
     metronome: bool,
     last_autosave: std::time::Instant,
     editor_params: Vec<alkali_plugins::ParamInfo>,
+    /// Compat mirror of `theme_mode != Dark` (Preferences checkbox,
+    /// old project files); drawing reads gui_theme::palette().
     light_theme: bool,
+    theme_mode: gui_theme::ThemeMode,
     vca_gains: [f32; 4],
     show_timecode: bool,
     punch_enabled: bool,
@@ -1915,6 +1927,7 @@ impl Default for AlkaliApp {
             last_autosave: std::time::Instant::now(),
             editor_params: vec![],
             light_theme: true,
+            theme_mode: gui_theme::ThemeMode::Light,
             vca_gains: [1.0; 4],
             show_timecode: false,
             punch_enabled: false,
@@ -4229,6 +4242,7 @@ impl AlkaliApp {
             punch_enabled: self.punch_enabled,
             vca_gains: self.vca_gains,
             light_theme: self.light_theme,
+            theme_mode: self.theme_mode.as_str().into(),
             show_timecode: self.show_timecode,
             key_bindings: self.key_bindings.clone(),
             time_markers: self.time_markers.clone(),
@@ -4275,7 +4289,15 @@ impl AlkaliApp {
         self.loop_region = p.loop_region;
         self.punch_enabled = p.punch_enabled;
         self.vca_gains = p.vca_gains;
-        self.light_theme = p.light_theme;
+        // Old projects have no theme_mode (serde default "light");
+        // honour their light_theme=false as Dark.
+        let mode = gui_theme::ThemeMode::from_str(&p.theme_mode);
+        let mode = if mode == gui_theme::ThemeMode::Light && !p.light_theme {
+            gui_theme::ThemeMode::Dark
+        } else {
+            mode
+        };
+        self.set_theme_mode(mode);
         self.show_timecode = p.show_timecode;
         self.key_bindings = p.key_bindings;
         self.time_markers = p.time_markers;
@@ -5166,8 +5188,11 @@ fn tool_btn(
         .frame(selected);
     if selected {
         btn = btn
-            .fill(egui::Color32::from_rgb(204, 232, 255))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140)));
+            .fill(gui_theme::palette().pressed)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                gui_theme::remap(egui::Color32::from_gray(140)),
+            ));
     }
     ui.add_enabled(enabled, btn)
         .on_hover_text(tooltip)
@@ -5179,9 +5204,10 @@ fn bold_font(size: f32) -> egui::FontId {
 }
 fn sunken(painter: &egui::Painter, rect: egui::Rect, fill: egui::Color32) {
     painter.rect_filled(rect, 0.0, fill);
-    let dark = egui::Color32::from_rgb(105, 105, 105);
-    let mid = egui::Color32::from_rgb(160, 160, 160);
-    let light = egui::Color32::WHITE;
+    let pal = gui_theme::palette();
+    let dark = pal.border_dark;
+    let mid = pal.border_mid;
+    let light = pal.border_light;
     painter.line_segment(
         [rect.left_top(), rect.right_top()],
         egui::Stroke::new(1.0_f32, mid),
@@ -5221,47 +5247,71 @@ fn sunken(painter: &egui::Painter, rect: egui::Rect, fill: egui::Color32) {
 }
 
 impl AlkaliApp {
+    /// Set the theme mode and keep the compat mirrors in sync:
+    /// `light_theme` and the Preferences checkbox are both
+    /// `mode != Dark` (Auto counts as light there; the resolved
+    /// dark/light for drawing comes from apply_theme).
+    fn set_theme_mode(&mut self, mode: gui_theme::ThemeMode) {
+        self.theme_mode = mode;
+        self.light_theme = mode != gui_theme::ThemeMode::Dark;
+        self.dialog_state.prefs.theme_light = self.light_theme;
+        self.dialog_state.prefs.theme_mode = mode.as_str().into();
+    }
+
+    /// Called every frame (cheap: one atomic store + Visuals/style
+    /// rebuild, as before). Resolves Auto against the OS theme and
+    /// publishes the result via gui_theme::set_dark so palette() /
+    /// remap() in this file and the sibling modules agree.
     fn apply_theme(&self, ctx: &egui::Context) {
-        let mut v = if self.light_theme {
-            egui::Visuals::light()
-        } else {
+        let dark = self
+            .theme_mode
+            .resolve_dark(ctx.system_theme().map(|t| t == egui::Theme::Dark));
+        gui_theme::set_dark(dark);
+        // Keep egui's own theme slot in step so set_visuals /
+        // global_style_mut below land on the active style.
+        ctx.set_theme(match self.theme_mode {
+            gui_theme::ThemeMode::Light => egui::ThemePreference::Light,
+            gui_theme::ThemeMode::Dark => egui::ThemePreference::Dark,
+            gui_theme::ThemeMode::Auto => egui::ThemePreference::System,
+        });
+        let pal = gui_theme::palette();
+        let mut v = if dark {
             egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
         };
-        if self.light_theme {
-            let panel = egui::Color32::from_rgb(240, 240, 240);
-            let sel = egui::Color32::from_rgb(180, 210, 234);
-            v.panel_fill = panel;
-            v.window_fill = panel;
-            v.extreme_bg_color = egui::Color32::WHITE;
-            v.faint_bg_color = egui::Color32::from_rgb(232, 232, 232);
-            v.code_bg_color = egui::Color32::WHITE;
-            v.override_text_color = Some(egui::Color32::BLACK);
-            v.weak_text_color = Some(egui::Color32::from_gray(90));
-            v.selection.bg_fill = egui::Color32::from_rgb(0, 120, 215);
-            v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-            v.window_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160));
-            v.widgets.noninteractive.bg_fill = panel;
-            v.widgets.noninteractive.weak_bg_fill = panel;
-            v.widgets.noninteractive.bg_stroke =
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(192));
-            v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-            v.widgets.inactive.bg_fill = panel; // flat classic buttons; grooves drawn manually
-            v.widgets.inactive.weak_bg_fill = panel;
-            v.widgets.inactive.bg_stroke =
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160));
-            v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-            v.widgets.hovered.bg_fill = egui::Color32::WHITE;
-            v.widgets.hovered.weak_bg_fill = egui::Color32::WHITE;
-            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(120));
-            v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-            v.widgets.active.bg_fill = sel;
-            v.widgets.active.weak_bg_fill = sel;
-            v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90));
-            v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-            v.widgets.open.bg_fill = egui::Color32::WHITE;
-            v.widgets.open.weak_bg_fill = egui::Color32::WHITE;
-            v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
-        }
+        v.panel_fill = pal.face;
+        v.window_fill = pal.face;
+        v.extreme_bg_color = pal.sunken;
+        v.faint_bg_color = pal.faint;
+        v.code_bg_color = pal.sunken;
+        v.text_edit_bg_color = Some(pal.field_bg);
+        v.override_text_color = Some(pal.text);
+        v.weak_text_color = Some(pal.weak_text);
+        v.selection.bg_fill = pal.selection;
+        v.selection.stroke = egui::Stroke::new(1.0_f32, pal.text);
+        v.window_stroke = egui::Stroke::new(1.0_f32, pal.border_mid);
+        v.widgets.noninteractive.bg_fill = pal.face;
+        v.widgets.noninteractive.weak_bg_fill = pal.face;
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, pal.separator);
+        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
+        // Flat classic buttons; grooves drawn manually.
+        v.widgets.inactive.bg_fill = pal.face;
+        v.widgets.inactive.weak_bg_fill = pal.face;
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, pal.border_mid);
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
+        v.widgets.hovered.bg_fill = pal.hover;
+        v.widgets.hovered.weak_bg_fill = pal.hover;
+        v.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(120)));
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
+        v.widgets.active.bg_fill = pal.selection_soft;
+        v.widgets.active.weak_bg_fill = pal.selection_soft;
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, pal.weak_text);
+        v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
+        v.widgets.open.bg_fill = pal.hover;
+        v.widgets.open.weak_bg_fill = pal.hover;
+        v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
         v.window_corner_radius = egui::CornerRadius::ZERO;
         v.menu_corner_radius = egui::CornerRadius::ZERO;
         v.window_shadow = egui::Shadow::NONE;
@@ -5718,6 +5768,18 @@ impl AlkaliApp {
                 if menu_item_marked(ui, "Status Bar", "", self.show_status_bar, false) {
                     self.show_status_bar = !self.show_status_bar;
                 }
+                ui.menu_button("Theme", |ui| {
+                    for (mode, label) in [
+                        (gui_theme::ThemeMode::Light, "Light"),
+                        (gui_theme::ThemeMode::Dark, "Dark"),
+                        (gui_theme::ThemeMode::Auto, "Auto"),
+                    ] {
+                        if menu_item_marked(ui, label, "", self.theme_mode == mode, true) {
+                            self.set_theme_mode(mode);
+                            self.status = format!("Theme: {label}");
+                        }
+                    }
+                });
                 ui.separator();
                 if menu_item(ui, "Focus to Track View", "Alt+0", true) {
                     self.act(ctx, "window.track_view");
@@ -6334,7 +6396,7 @@ impl AlkaliApp {
                     egui::Align2::LEFT_TOP,
                     format!("{:.3}", self.bpm),
                     egui::FontId::proportional(11.0),
-                    egui::Color32::BLACK,
+                    gui_theme::palette().text,
                 );
                 if tresp.dragged() {
                     self.bpm = (self.bpm + tresp.drag_delta().x as f64 * 0.1)
@@ -6378,19 +6440,11 @@ impl AlkaliApp {
                 let (bar, resp) =
                     ui.allocate_exact_size(egui::vec2(bar_w, 14.0), egui::Sense::click_and_drag());
                 let painter = ui.painter_at(bar);
-                painter.rect_filled(
-                    bar,
-                    0.0,
-                    if self.light_theme {
-                        egui::Color32::WHITE
-                    } else {
-                        egui::Color32::from_gray(35)
-                    },
-                );
+                painter.rect_filled(bar, 0.0, gui_theme::palette().sunken);
                 painter.rect_stroke(
                     bar,
                     0.0,
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(170)),
+                    egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(170))),
                     egui::StrokeKind::Inside,
                 );
                 let thumb_frac = (visible / total.max(1.0)).clamp(0.05, 1.0);
@@ -6406,7 +6460,7 @@ impl AlkaliApp {
                         egui::vec2(thumb_w, 12.0),
                     ),
                     0.0,
-                    egui::Color32::from_gray(216),
+                    gui_theme::remap(egui::Color32::from_gray(216)),
                 );
                 if (resp.dragged() || resp.clicked()) && max_start > 0.0 {
                     if let Some(pos) = resp.interact_pointer_pos() {
@@ -6608,7 +6662,6 @@ impl AlkaliApp {
         volume: &mut f32,
         muted: &mut bool,
         solo: &mut bool,
-        light: bool,
         level: (f32, f32),
         meter: &mut gui_parity::MeterState,
     ) -> bool {
@@ -6668,11 +6721,7 @@ impl AlkaliApp {
                     );
                 }
                 let painter = ui.painter_at(rect);
-                let text_col = if light {
-                    egui::Color32::BLACK
-                } else {
-                    egui::Color32::WHITE
-                };
+                let text_col = gui_theme::palette().text;
                 for db in [
                     3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57,
                 ] {
@@ -6873,7 +6922,11 @@ impl AlkaliApp {
     fn apply_prefs_effects(&mut self, persist: bool) {
         self.dialog_state.prefs.normalize();
         let fx = self.dialog_state.prefs.effects();
-        self.light_theme = fx.theme_light;
+        // Prefs carry the full mode; effects() derives it from
+        // theme_light for old settings, and set_theme_mode keeps
+        // prefs in sync so unrelated calls (grid spacing, quick
+        // fade, ...) re-apply the same mode instead of clobbering.
+        self.set_theme_mode(gui_theme::ThemeMode::from_str(&fx.theme_mode));
         self.snap_enabled = fx.snap_enabled;
         self.snap_grid_only = fx.snap_grid_only;
         self.grid_snap = self.dialog_state.prefs.grid_beats(self.per_bar());
@@ -8161,7 +8214,9 @@ impl AlkaliApp {
             // Sync live settings into the dialog once, on open, so
             // per-frame sync never fights the user's edits. Snapshot
             // for Cancel-restore; refresh device/port lists.
+            // Theme mirrors: dark => theme_light false; mode as-is.
             self.dialog_state.prefs.theme_light = self.light_theme;
+            self.dialog_state.prefs.theme_mode = self.theme_mode.as_str().into();
             self.dialog_state.prefs.snap = self.snap_enabled;
             self.dialog_state.prefs.ripple_edits = self.ripple;
             self.dialog_state.prefs.lock_envelopes_to_events = self.lock_envelopes;
@@ -9643,11 +9698,14 @@ impl AlkaliApp {
                                 )
                                 .min_size(egui::vec2(0.0, 18.0))
                                 .fill(if sel {
-                                    egui::Color32::WHITE
+                                    gui_theme::palette().tab_active
                                 } else {
-                                    egui::Color32::from_rgb(240, 240, 240)
+                                    gui_theme::palette().tab_inactive
                                 })
-                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)));
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    gui_theme::palette().border_mid,
+                                ));
                                 if ui.add(btn).clicked() {
                                     self.dock_tab = tab;
                                 }
@@ -9694,7 +9752,6 @@ impl AlkaliApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
                                     ui.set_min_height(body_h);
-                                    let light = self.light_theme;
                                     let mut ctx_at: Option<(usize, egui::Pos2)> = None;
                                     if Self::mixer_strip_ui(
                                         ui,
@@ -9702,7 +9759,6 @@ impl AlkaliApp {
                                         &mut self.preview_volume,
                                         &mut self.preview_muted,
                                         &mut self.preview_solo,
-                                        light,
                                         self.preview_peak,
                                         &mut self.preview_meter,
                                     ) {
@@ -9724,7 +9780,6 @@ impl AlkaliApp {
                                             &mut tr.volume,
                                             &mut tr.muted,
                                             &mut tr.solo,
-                                            light,
                                             level,
                                             &mut self.bus_meters[bi],
                                         ) {
@@ -9742,7 +9797,6 @@ impl AlkaliApp {
                                         &mut self.master_volume,
                                         &mut self.master_muted,
                                         &mut self.master_solo,
-                                        light,
                                         self.master_peak,
                                         &mut self.master_meter,
                                     ) {
@@ -9772,18 +9826,10 @@ impl AlkaliApp {
         // sunken white panes, 16px rows, info line underneath. No
         // extra buttons or helper text.
         let avail = ui.available_size();
-        let light = self.light_theme;
-        let ink = if light {
-            egui::Color32::BLACK
-        } else {
-            egui::Color32::WHITE
-        };
-        let pane_fill = if light {
-            egui::Color32::WHITE
-        } else {
-            egui::Color32::from_gray(28)
-        };
-        let sel_fill = egui::Color32::from_rgb(0, 120, 215);
+        let pal = gui_theme::palette();
+        let ink = pal.text;
+        let pane_fill = pal.sunken;
+        let sel_fill = pal.selection;
         let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
         let painter = ui.painter_at(rect);
         // --- Path combo row (y 0..23) ---
@@ -9832,11 +9878,11 @@ impl AlkaliApp {
             egui::pos2(combo.right() - 17.0, combo.top() + 2.0),
             egui::vec2(15.0, 19.0),
         );
-        painter.rect_filled(dd, 0.0, egui::Color32::from_rgb(240, 240, 240));
+        painter.rect_filled(dd, 0.0, pal.face);
         painter.rect_stroke(
             dd,
             0.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+            egui::Stroke::new(1.0_f32, pal.border_mid),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -9892,11 +9938,11 @@ impl AlkaliApp {
             );
             bx += btn_w + 2.0;
             if selected {
-                painter.rect_filled(r, 0.0, egui::Color32::from_rgb(204, 232, 255));
+                painter.rect_filled(r, 0.0, pal.pressed);
                 painter.rect_stroke(
                     r,
                     0.0,
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0, 120, 215)),
+                    egui::Stroke::new(1.0_f32, pal.selection),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -9908,7 +9954,7 @@ impl AlkaliApp {
                 if enabled {
                     col
                 } else {
-                    egui::Color32::from_gray(170)
+                    gui_theme::remap(egui::Color32::from_gray(170))
                 },
             );
             ui.interact(r, ui.id().with(("explorer-btn", tip)), egui::Sense::click())
@@ -10093,7 +10139,7 @@ impl AlkaliApp {
                     tree_painter.rect_filled(
                         egui::Rect::from_min_size(egui::pos2(cx, yy), egui::vec2(1.0, 1.0)),
                         0.0,
-                        egui::Color32::from_gray(160),
+                        gui_theme::remap(egui::Color32::from_gray(160)),
                     );
                     yy += 2.0;
                 }
@@ -10105,7 +10151,7 @@ impl AlkaliApp {
                             egui::vec2(1.0, 1.0),
                         ),
                         0.0,
-                        egui::Color32::from_gray(160),
+                        gui_theme::remap(egui::Color32::from_gray(160)),
                     );
                     xx += 2.0;
                 }
@@ -10115,11 +10161,11 @@ impl AlkaliApp {
                     egui::pos2(tree_rect.left() + indent - 13.0, y + 3.5),
                     egui::vec2(9.0, 9.0),
                 );
-                tree_painter.rect_filled(bxr, 0.0, egui::Color32::WHITE);
+                tree_painter.rect_filled(bxr, 0.0, pal.sunken);
                 tree_painter.rect_stroke(
                     bxr,
                     0.0,
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140)),
+                    egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(140))),
                     egui::StrokeKind::Inside,
                 );
                 tree_painter.text(
@@ -10157,7 +10203,7 @@ impl AlkaliApp {
                 egui::Align2::LEFT_TOP,
                 label,
                 egui::FontId::proportional(11.0),
-                if selected { egui::Color32::WHITE } else { ink },
+                if selected { pal.selection_text } else { ink },
             );
             let row_rect = egui::Rect::from_min_size(
                 egui::pos2(tree_rect.left() + 2.0, y),
@@ -10275,7 +10321,7 @@ impl AlkaliApp {
                 egui::Align2::LEFT_TOP,
                 &stem,
                 egui::FontId::proportional(11.0),
-                if selected { egui::Color32::WHITE } else { ink },
+                if selected { pal.selection_text } else { ink },
             );
             let row_rect = egui::Rect::from_min_size(
                 egui::pos2(file_rect.left() + 2.0, y),
@@ -10386,7 +10432,6 @@ impl AlkaliApp {
 
 impl AlkaliApp {
     fn tools_dump_ui(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
                 ui.heading("Alkali");
                 let beat = self.player.as_ref().map(|p| {
@@ -10441,11 +10486,12 @@ impl AlkaliApp {
                 ui.toggle_value(&mut self.metronome, format!("{} Click", ph::METRONOME));
                 ui.toggle_value(&mut self.show_timecode, "TC");
                 ui.toggle_value(&mut self.punch_enabled, "Punch");
-                if ui.toggle_value(&mut self.light_theme, "Light").changed() {
-                    ctx.set_visuals(if self.light_theme {
-                        egui::Visuals::light()
+                let mut light = self.theme_mode != gui_theme::ThemeMode::Dark;
+                if ui.toggle_value(&mut light, "Light").changed() {
+                    self.set_theme_mode(if light {
+                        gui_theme::ThemeMode::Light
                     } else {
-                        egui::Visuals::dark()
+                        gui_theme::ThemeMode::Dark
                     });
                 }
                 if ui.button("Render WAV").clicked() {
@@ -11071,11 +11117,7 @@ impl eframe::App for AlkaliApp {
             }
         }
         let panel_frame = egui::Frame::new()
-            .fill(if self.light_theme {
-                egui::Color32::from_rgb(240, 240, 240)
-            } else {
-                egui::Color32::from_gray(27)
-            })
+            .fill(gui_theme::palette().face)
             .inner_margin(egui::Margin::symmetric(4, 0));
         egui::Panel::top("menu")
             .exact_size(18.0)
@@ -11712,8 +11754,11 @@ impl eframe::App for AlkaliApp {
                     .order(egui::Order::Tooltip)
                     .show(ctx, |ui| {
                         egui::Frame::new()
-                            .fill(egui::Color32::WHITE)
-                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(120)))
+                            .fill(gui_theme::palette().sunken)
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                gui_theme::remap(egui::Color32::from_gray(120)),
+                            ))
                             .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
                                 ui.label(name);
@@ -11765,13 +11810,10 @@ impl eframe::App for AlkaliApp {
             self.video_thumbs.insert(source, thumbs);
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(if self.light_theme {
-                egui::Color32::from_rgb(240, 240, 240)
-            } else {
-                egui::Color32::from_gray(27)
-            }))
+            .frame(egui::Frame::new().fill(gui_theme::palette().face))
             .show_inside(root_ui, |ui| {
-                let light = self.light_theme;
+                let pal = gui_theme::palette();
+                let light = !pal.dark;
                 self.timeline_rect = Some(ui.max_rect());
                 let header_w = 258.0f32;
                 let avail = ui.available_size();
@@ -11806,26 +11848,10 @@ impl eframe::App for AlkaliApp {
                 let grid_y = rect.top() + readout_h;
                 let master_h = 46.0f32;
                 let master_y = (rect.bottom() - master_h).max(grid_y + tracks_h);
-                let ink = if light {
-                    egui::Color32::BLACK
-                } else {
-                    egui::Color32::WHITE
-                };
-                let panel_bg = if light {
-                    egui::Color32::from_rgb(240, 240, 240)
-                } else {
-                    egui::Color32::from_gray(38)
-                };
-                let empty_bg = if light {
-                    egui::Color32::from_rgb(200, 200, 200)
-                } else {
-                    egui::Color32::from_gray(45)
-                };
-                let grid_col = if light {
-                    egui::Color32::from_rgb(192, 192, 192)
-                } else {
-                    egui::Color32::from_gray(70)
-                };
+                let ink = pal.text;
+                let panel_bg = pal.face;
+                let empty_bg = pal.empty_bg;
+                let grid_col = pal.separator;
                 let beat = self.playhead_beat();
                 let secs = beat_to_seconds(&self.play_markers, self.bpm, beat);
                 // --- Readout band (left 258px) + ruler ---
@@ -11903,8 +11929,8 @@ impl eframe::App for AlkaliApp {
                     egui::pos2(grid_x, rect.top() + 13.0),
                     egui::pos2(rect.right(), rect.top() + 29.0),
                 );
-                painter.rect_filled(loop_bar, 0.0, panel_bg);
-                painter.rect_filled(ruler, 0.0, panel_bg);
+                painter.rect_filled(loop_bar, 0.0, pal.ruler_bg);
+                painter.rect_filled(ruler, 0.0, pal.ruler_bg);
                 // Loop region shading + yellow triangle handles (loop bar only).
                 let lx = grid_x + (self.loop_region.0 - view_start) * px_per_beat;
                 let rx = grid_x + (self.loop_region.1 - view_start) * px_per_beat;
@@ -11915,11 +11941,7 @@ impl eframe::App for AlkaliApp {
                             egui::pos2(rx.min(rect.right()), loop_bar.bottom()),
                         ),
                         0.0,
-                        if light {
-                            egui::Color32::from_rgb(160, 160, 160)
-                        } else {
-                            egui::Color32::from_gray(90)
-                        },
+                        gui_theme::remap(egui::Color32::from_rgb(160, 160, 160)),
                     );
                     for hx in [lx, rx] {
                         if hx >= grid_x && hx <= rect.right() {
@@ -12002,11 +12024,7 @@ impl eframe::App for AlkaliApp {
                             ],
                             egui::Stroke::new(
                                 1.0_f32,
-                                if light {
-                                    egui::Color32::from_gray(100)
-                                } else {
-                                    egui::Color32::from_gray(160)
-                                },
+                                gui_theme::remap(egui::Color32::from_gray(100)),
                             ),
                         );
                         let bar_no = (b as f32 / per_bar) as i32;
@@ -12030,7 +12048,7 @@ impl eframe::App for AlkaliApp {
                         egui::pos2(rect.left(), grid_y - 1.0),
                         egui::pos2(rect.right(), grid_y - 1.0),
                     ],
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                    egui::Stroke::new(1.0_f32, pal.border_mid),
                 );
                 // --- Timeline background ---
                 // Track rows area.
@@ -12108,16 +12126,10 @@ impl eframe::App for AlkaliApp {
                     }
                     let collapsed = self.collapsed_tracks[ti];
                     let selected_track = ti == self.current_track;
-                    let header_bg = if light {
-                        if selected_track {
-                            egui::Color32::from_rgb(180, 210, 234)
-                        } else {
-                            egui::Color32::from_rgb(240, 240, 240)
-                        }
-                    } else if selected_track {
-                        egui::Color32::from_gray(70)
+                    let header_bg = if selected_track {
+                        pal.selection_soft
                     } else {
-                        egui::Color32::from_gray(38)
+                        pal.face
                     };
                     painter.rect_filled(
                         egui::Rect::from_min_size(
@@ -12133,7 +12145,7 @@ impl eframe::App for AlkaliApp {
                             egui::vec2(header_w, row_h),
                         ),
                         0.0,
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(192)),
+                        egui::Stroke::new(1.0_f32, pal.separator),
                         egui::StrokeKind::Inside,
                     );
                     let header_resp = ui.interact(
@@ -12167,7 +12179,10 @@ impl eframe::App for AlkaliApp {
                         painter.rect_stroke(
                             r,
                             0.0,
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140)),
+                            egui::Stroke::new(
+                                1.0_f32,
+                                gui_theme::remap(egui::Color32::from_gray(140)),
+                            ),
                             egui::StrokeKind::Inside,
                         );
                         painter.text(
@@ -12199,7 +12214,7 @@ impl eframe::App for AlkaliApp {
                     painter.rect_stroke(
                         chip,
                         0.0,
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(120)),
+                        egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(120))),
                         egui::StrokeKind::Inside,
                     );
                     let chip_label = if track.kind == "bus" {
@@ -12287,7 +12302,7 @@ impl eframe::App for AlkaliApp {
                                     egui::vec2(name_w, 16.0),
                                 ),
                                 0.0,
-                                egui::Color32::WHITE,
+                                pal.sunken,
                             );
                         }
                         painter.text(
@@ -12323,7 +12338,10 @@ impl eframe::App for AlkaliApp {
                         painter.rect_stroke(
                             fx_rect,
                             0.0,
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140)),
+                            egui::Stroke::new(
+                                1.0_f32,
+                                gui_theme::remap(egui::Color32::from_gray(140)),
+                            ),
                             egui::StrokeKind::Inside,
                         );
                         painter.text(
@@ -12380,11 +12398,7 @@ impl eframe::App for AlkaliApp {
                     painter.rect_filled(
                         mute_rect,
                         0.0,
-                        if track.muted {
-                            egui::Color32::WHITE
-                        } else {
-                            panel_bg
-                        },
+                        if track.muted { pal.sunken } else { panel_bg },
                     );
                     painter.text(
                         mute_rect.center(),
@@ -12413,11 +12427,7 @@ impl eframe::App for AlkaliApp {
                     painter.rect_filled(
                         solo_rect,
                         0.0,
-                        if track.solo {
-                            egui::Color32::WHITE
-                        } else {
-                            panel_bg
-                        },
+                        if track.solo { pal.sunken } else { panel_bg },
                     );
                     painter.text(
                         solo_rect.center(),
@@ -12490,7 +12500,10 @@ impl eframe::App for AlkaliApp {
                                 egui::pos2(rect.left() + 150.0, y + 33.0),
                                 egui::pos2(rect.left() + 246.0, y + 33.0),
                             ],
-                            egui::Stroke::new(4.0_f32, egui::Color32::from_rgb(208, 208, 208)),
+                            egui::Stroke::new(
+                                4.0_f32,
+                                gui_theme::remap(egui::Color32::from_rgb(208, 208, 208)),
+                            ),
                         );
                         let mut slider_ui = ui.new_child(
                             egui::UiBuilder::new()
@@ -12558,9 +12571,9 @@ impl eframe::App for AlkaliApp {
                             || self.selected_events.contains(&(ti, ei));
                         let ev_bg = if track.kind == "midi" {
                             if is_selected {
-                                egui::Color32::from_rgb(180, 210, 234)
+                                pal.selection_soft
                             } else {
-                                egui::Color32::WHITE
+                                pal.sunken
                             }
                         } else if is_selected {
                             // 50% white blend, as observed in the reference.
@@ -12635,7 +12648,7 @@ impl eframe::App for AlkaliApp {
                                     let wave_col = if is_selected {
                                         base.gamma_multiply(0.55)
                                     } else {
-                                        egui::Color32::WHITE
+                                        pal.event_waveform
                                     };
                                     let px_per_peak =
                                         (track.loop_beats * px_per_beat) / peaks.len() as f32;
@@ -12831,7 +12844,7 @@ impl eframe::App for AlkaliApp {
                         egui::vec2(header_w, master_h),
                     ),
                     0.0,
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(192)),
+                    egui::Stroke::new(1.0_f32, pal.separator),
                     egui::StrokeKind::Inside,
                 );
                 painter.rect_filled(
@@ -12864,7 +12877,7 @@ impl eframe::App for AlkaliApp {
                     m_mute,
                     0.0,
                     if self.master_muted {
-                        egui::Color32::WHITE
+                        pal.sunken
                     } else {
                         panel_bg
                     },
@@ -12895,7 +12908,7 @@ impl eframe::App for AlkaliApp {
                     m_solo,
                     0.0,
                     if self.master_solo {
-                        egui::Color32::WHITE
+                        pal.sunken
                     } else {
                         panel_bg
                     },
@@ -12938,7 +12951,7 @@ impl eframe::App for AlkaliApp {
                         );
                     }
                 }
-                // Playhead (black in light theme) over ruler + tracks + master.
+                // Playhead over ruler + tracks + master.
                 let px = grid_x + (beat - view_start) * px_per_beat;
                 if px >= grid_x && px <= rect.right() {
                     painter.line_segment(
@@ -12946,7 +12959,7 @@ impl eframe::App for AlkaliApp {
                             egui::pos2(px, rect.top() + 4.0),
                             egui::pos2(px, master_y + master_h),
                         ],
-                        egui::Stroke::new(1.0_f32, ink),
+                        egui::Stroke::new(1.0_f32, pal.playhead),
                     );
                 }
                 // --- Pointer interaction over the grid ---
@@ -13301,6 +13314,13 @@ pub fn run() -> eframe::Result<()> {
             egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
             cc.egui_ctx.set_fonts(fonts);
             let mut app = AlkaliApp::default();
+            // Screenshot hook: ALKALI_THEME=dark|light|auto wins over
+            // the persisted preference/project for this run.
+            if let Ok(theme) = std::env::var("ALKALI_THEME") {
+                app.set_theme_mode(gui_theme::ThemeMode::from_str(
+                    theme.trim().to_ascii_lowercase().as_str(),
+                ));
+            }
             // Startup preferences: reopen last project, scan plug-ins,
             // splash screen (suppressed in demo/screenshot mode).
             let demo = std::env::var("ALKALI_DEMO").ok();
@@ -14745,7 +14765,38 @@ mod tests {
         assert!(!app.snap_enabled);
         assert!(app.ripple);
         assert!(!app.light_theme);
+        assert_eq!(app.theme_mode, gui_theme::ThemeMode::Dark);
         assert!(app.ext.prefs.ripple_edits);
+    }
+
+    #[test]
+    fn theme_mode_survives_project_roundtrip_and_prefs() {
+        let mut app = AlkaliApp::default();
+        app.set_theme_mode(gui_theme::ThemeMode::Auto);
+        assert!(app.light_theme && app.dialog_state.prefs.theme_light);
+        // Unrelated prefs apply must not clobber Auto.
+        app.apply_prefs_effects(false);
+        assert_eq!(app.theme_mode, gui_theme::ThemeMode::Auto);
+        let snapshot = app.snapshot();
+        assert!(snapshot.contains("\"theme_mode\":\"auto\""));
+        let mut restored = AlkaliApp::default();
+        restored.restore(&snapshot);
+        assert_eq!(restored.theme_mode, gui_theme::ThemeMode::Auto);
+        // Choosing Auto in Preferences reaches the live mode.
+        app.dialog_state.prefs.set_theme_mode("auto");
+        app.apply_prefs_effects(false);
+        assert_eq!(app.theme_mode, gui_theme::ThemeMode::Auto);
+        // Dark roundtrips; old JSON without theme_mode honours
+        // light_theme=false.
+        app.set_theme_mode(gui_theme::ThemeMode::Dark);
+        let mut restored = AlkaliApp::default();
+        restored.restore(&app.snapshot());
+        assert_eq!(restored.theme_mode, gui_theme::ThemeMode::Dark);
+        assert!(!restored.light_theme);
+        let old = app.snapshot().replace(",\"theme_mode\":\"dark\"", "");
+        let mut restored = AlkaliApp::default();
+        restored.restore(&old);
+        assert_eq!(restored.theme_mode, gui_theme::ThemeMode::Dark);
     }
 
     #[test]

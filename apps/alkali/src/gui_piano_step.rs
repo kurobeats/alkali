@@ -29,6 +29,8 @@
 use eframe::egui;
 use egui_phosphor::regular as ph;
 
+use super::gui_theme::{is_dark, palette, remap};
+
 // ---------------------------------------------------------------------------
 // Notes
 // ---------------------------------------------------------------------------
@@ -639,7 +641,7 @@ pub fn show_piano_roll(
 
     // ---- Painting -------------------------------------------------
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
+    painter.rect_filled(rect, 0.0, palette().face);
 
     // Octave bands + black-key row shading (pale tints, reference 16).
     const BANDS: [egui::Color32; 3] = [
@@ -654,14 +656,18 @@ pub fn show_piano_roll(
             egui::vec2(layout.grid.width(), state.row_height),
         );
         let band = BANDS[((pitch / 12) % 3) as usize];
-        painter.rect_filled(row, 0.0, band);
+        painter.rect_filled(row, 0.0, remap(band));
         if is_black_key(pitch) {
-            painter.rect_filled(row, 0.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 14));
+            painter.rect_filled(
+                row,
+                0.0,
+                remap(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 14)),
+            );
         }
         if pitch % 12 == 0 {
             painter.line_segment(
                 [row.left_bottom(), row.right_bottom()],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xB8)),
+                egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xB8))),
             );
         }
     }
@@ -686,9 +692,9 @@ pub fn show_piano_roll(
             egui::Stroke::new(
                 1.0_f32,
                 if is_bar {
-                    egui::Color32::from_gray(0x98)
+                    remap(egui::Color32::from_gray(0x98))
                 } else {
-                    egui::Color32::from_gray(0xC8)
+                    remap(egui::Color32::from_gray(0xC8))
                 },
             ),
         );
@@ -698,13 +704,20 @@ pub fn show_piano_roll(
                 egui::Align2::LEFT_TOP,
                 format_mbt(beat as f32, state.beats_per_bar),
                 egui::FontId::proportional(9.0),
-                egui::Color32::BLACK,
+                palette().text,
             );
         }
     }
 
     // Piano keys: white rows full width, black keys shorter/dark,
-    // C labels at the right of the column (reference 16).
+    // C labels at the right of the column (reference 16). In dark mode
+    // the white keys go mid-grey; black keys stay near-black either way.
+    let white_key = if is_dark() {
+        egui::Color32::from_gray(0x3C)
+    } else {
+        egui::Color32::WHITE
+    };
+    let black_key = egui::Color32::from_gray(0x18);
     for pitch in state.low_pitch..=state.high_pitch {
         let y = state.y_for_pitch(pitch, layout.grid);
         let key = egui::Rect::from_min_size(
@@ -712,18 +725,18 @@ pub fn show_piano_roll(
             egui::vec2(layout.keys.width(), state.row_height),
         );
         if is_black_key(pitch) {
-            painter.rect_filled(key, 0.0, egui::Color32::WHITE);
+            painter.rect_filled(key, 0.0, white_key);
             let black = egui::Rect::from_min_size(
                 key.min,
                 egui::vec2(layout.keys.width() * 0.62, state.row_height),
             );
-            painter.rect_filled(black, 0.0, egui::Color32::from_gray(0x18));
+            painter.rect_filled(black, 0.0, black_key);
         } else {
-            painter.rect_filled(key, 0.0, egui::Color32::WHITE);
+            painter.rect_filled(key, 0.0, white_key);
         }
         painter.line_segment(
             [key.left_bottom(), key.right_bottom()],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xC0)),
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xC0))),
         );
         if pitch % 12 == 0 {
             painter.text(
@@ -731,7 +744,7 @@ pub fn show_piano_roll(
                 egui::Align2::RIGHT_CENTER,
                 note_name(pitch),
                 egui::FontId::proportional(9.0),
-                egui::Color32::BLACK,
+                palette().text,
             );
         }
     }
@@ -769,25 +782,25 @@ pub fn show_piano_roll(
     painter.rect_stroke(
         layout.grid,
         0.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xA0)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xA0))),
         egui::StrokeKind::Inside,
     );
 
     // Velocity lane: scale labels left, red stems (reference 16).
     let lane = layout.velocity;
-    painter.rect_filled(lane, 0.0, egui::Color32::WHITE);
+    painter.rect_filled(lane, 0.0, palette().sunken);
     for (value, frac) in [(127u8, 1.0f32), (64, 64.0 / 127.0), (0, 0.0)] {
         let y = lane.bottom() - 3.0 - frac * (lane.height() - 6.0);
         painter.line_segment(
             [egui::pos2(lane.left(), y), egui::pos2(lane.right(), y)],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xD8)),
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xD8))),
         );
         painter.text(
             egui::pos2(layout.keys.right() - 3.0, y),
             egui::Align2::RIGHT_CENTER,
             value.to_string(),
             egui::FontId::proportional(9.0),
-            egui::Color32::BLACK,
+            palette().text,
         );
     }
     painter.text(
@@ -795,7 +808,7 @@ pub fn show_piano_roll(
         egui::Align2::LEFT_TOP,
         "Velocity",
         egui::FontId::proportional(9.0),
-        egui::Color32::BLACK,
+        palette().text,
     );
     for (index, note) in notes.iter().enumerate() {
         let x = state.x_for_beat(note.beat, layout.grid);
@@ -822,7 +835,7 @@ pub fn show_piano_roll(
     painter.rect_stroke(
         lane,
         0.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xA0)),
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xA0))),
         egui::StrokeKind::Inside,
     );
 

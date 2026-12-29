@@ -40,30 +40,40 @@ use eframe::egui;
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke, Ui};
 use egui_phosphor::regular as ph;
 
-// Classic light palette (mirrors gui_dialogs).
-const DIALOG_GREY: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
-const FIELD_WHITE: Color32 = Color32::WHITE;
-const BORDER_GREY: Color32 = Color32::from_gray(160);
-const SELECTION_BLUE: Color32 = Color32::from_rgb(180, 210, 234);
+use super::gui_theme::{is_dark, palette, remap};
+
+/// Error/warning red, brightened on the dark face.
+fn error_red() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(255, 110, 110)
+    } else {
+        Color32::from_rgb(180, 30, 30)
+    }
+}
 
 fn dialog_frame() -> Frame {
     Frame::new()
-        .fill(DIALOG_GREY)
-        .stroke(Stroke::new(1.0_f32, BORDER_GREY))
+        .fill(palette().face)
+        .stroke(Stroke::new(1.0_f32, remap(Color32::from_gray(160))))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::same(8))
 }
 
 fn style_ui(ui: &mut Ui) {
+    let pal = palette();
     let style = ui.style_mut();
-    let mut v = egui::Visuals::light();
-    v.panel_fill = DIALOG_GREY;
-    v.window_fill = DIALOG_GREY;
-    v.extreme_bg_color = FIELD_WHITE;
-    v.override_text_color = Some(Color32::BLACK);
-    v.selection.bg_fill = SELECTION_BLUE;
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::BLACK);
-    v.window_stroke = Stroke::new(1.0_f32, BORDER_GREY);
+    let mut v = if pal.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = pal.face;
+    v.window_fill = pal.face;
+    v.extreme_bg_color = pal.field_bg;
+    v.override_text_color = Some(pal.text);
+    v.selection.bg_fill = pal.selection_soft;
+    v.selection.stroke = Stroke::new(1.0_f32, pal.text);
+    v.window_stroke = Stroke::new(1.0_f32, remap(Color32::from_gray(160)));
     v.window_corner_radius = CornerRadius::ZERO;
     v.menu_corner_radius = CornerRadius::ZERO;
     v.window_shadow = egui::Shadow::NONE;
@@ -77,17 +87,17 @@ fn style_ui(ui: &mut Ui) {
     ] {
         w.corner_radius = CornerRadius::ZERO;
         w.expansion = 0.0;
-        w.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
+        w.fg_stroke = Stroke::new(1.0_f32, pal.text);
     }
-    v.widgets.noninteractive.bg_fill = DIALOG_GREY;
-    v.widgets.noninteractive.weak_bg_fill = DIALOG_GREY;
-    v.widgets.inactive.bg_fill = DIALOG_GREY;
-    v.widgets.inactive.weak_bg_fill = DIALOG_GREY;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_GREY);
-    v.widgets.hovered.bg_fill = FIELD_WHITE;
-    v.widgets.hovered.weak_bg_fill = FIELD_WHITE;
-    v.widgets.active.bg_fill = SELECTION_BLUE;
-    v.widgets.active.weak_bg_fill = SELECTION_BLUE;
+    v.widgets.noninteractive.bg_fill = pal.face;
+    v.widgets.noninteractive.weak_bg_fill = pal.face;
+    v.widgets.inactive.bg_fill = pal.face;
+    v.widgets.inactive.weak_bg_fill = pal.face;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, remap(Color32::from_gray(160)));
+    v.widgets.hovered.bg_fill = pal.hover;
+    v.widgets.hovered.weak_bg_fill = pal.hover;
+    v.widgets.active.bg_fill = pal.selection_soft;
+    v.widgets.active.weak_bg_fill = pal.selection_soft;
     style.visuals = v;
     style.spacing.item_spacing = egui::vec2(6.0, 4.0);
     style.spacing.button_padding = egui::vec2(6.0, 2.0);
@@ -258,9 +268,9 @@ pub fn show_drop_choice(ctx: &egui::Context, state: &mut DropChoiceState) -> Opt
                     let button = egui::Button::new(label)
                         .corner_radius(CornerRadius::ZERO)
                         .fill(if selected {
-                            SELECTION_BLUE
+                            palette().selection_soft
                         } else {
-                            DIALOG_GREY
+                            palette().face
                         })
                         .min_size(egui::vec2(198.0, 22.0));
                     let resp = ui.add(button);
@@ -475,7 +485,7 @@ pub fn show_delete_confirm(
             ui.label(state.path.to_string_lossy().as_ref());
             if state.in_use {
                 ui.colored_label(
-                    Color32::from_rgb(180, 30, 30),
+                    error_red(),
                     "This file is used by the current project. Tracks using it \
                      will lose their media.",
                 );
@@ -561,7 +571,7 @@ pub fn show_rename(ctx: &egui::Context, state: &mut RenameState) -> Option<Explo
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut state.new_name)
                     .desired_width(380.0)
-                    .background_color(FIELD_WHITE),
+                    .background_color(palette().field_bg),
             );
             if state.focus_pending {
                 edit.request_focus();
@@ -571,7 +581,7 @@ pub fn show_rename(ctx: &egui::Context, state: &mut RenameState) -> Option<Explo
                 confirm = true;
             }
             if let Some(error) = &state.error {
-                ui.colored_label(Color32::from_rgb(180, 30, 30), error);
+                ui.colored_label(error_red(), error);
             }
             ui.separator();
             ui.horizontal(|ui| {
