@@ -69,6 +69,10 @@ struct SettingsFile {
     /// falls back to the standalone preferences file, then defaults.
     #[serde(default)]
     prefs: Option<super::gui_dialogs::PrefsState>,
+    #[serde(default)]
+    pub favorites: Vec<String>,
+    #[serde(default)]
+    pub key_bindings: Option<super::KeyBindings>,
 }
 
 pub struct ExtState {
@@ -79,6 +83,8 @@ pub struct ExtState {
     /// Persisted preferences; the dialog edits a copy and writes back
     /// here on Apply (see AlkaliApp::apply_prefs_effects).
     pub prefs: super::gui_dialogs::PrefsState,
+    pub favorites: Vec<String>,
+    pub key_bindings: super::KeyBindings,
     pub show_beatmapper: bool,
     pub show_recording: bool,
     pub recovery_prompt: bool,
@@ -124,6 +130,8 @@ impl ExtState {
             recent: file.recent,
             recent_limit,
             device: file.device,
+            favorites: file.favorites,
+            key_bindings: file.key_bindings.unwrap_or_default(),
             prefs,
             show_beatmapper: false,
             show_recording: false,
@@ -151,6 +159,8 @@ impl ExtState {
         let file = SettingsFile {
             recent: self.recent.clone(),
             device: self.device.clone(),
+            favorites: self.favorites.clone(),
+            key_bindings: Some(self.key_bindings.clone()),
             prefs: Some(self.prefs.clone()),
         };
         if let Ok(s) = serde_json::to_string_pretty(&file) {
@@ -158,7 +168,10 @@ impl ExtState {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(path, s);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
     pub fn note_recent(&mut self, path: &str) {
@@ -461,20 +474,16 @@ impl AlkaliApp {
                 .add_filter("Alkali project", &["json"])
                 .pick_file()
             {
-                self.project_path = path.to_string_lossy().into_owned();
-                self.load();
+                self.open_project_path(path.to_string_lossy().into_owned());
             }
             ui.close();
         }
         if ui.button("Save project as...").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Alkali project", &["json"])
-                .set_file_name("alkali-project.json")
-                .save_file()
-            {
-                self.project_path = path.to_string_lossy().into_owned();
-                self.save();
-            }
+            self.save_as_dialog();
+            ui.close();
+        }
+        if ui.button("Pack project (.zip)...").clicked() {
+            self.pack_project_dialog();
             ui.close();
         }
         if ui.button("Import audio...").clicked() {
@@ -513,8 +522,7 @@ impl AlkaliApp {
         }
         for path in recent {
             if ui.button(&path).clicked() {
-                self.project_path = path;
-                self.load();
+                self.open_project_path(path);
                 ui.close();
             }
         }
@@ -555,9 +563,11 @@ impl AlkaliApp {
                 .unwrap_or_default();
             if ui.button(name).clicked() {
                 if let Ok(s) = std::fs::read_to_string(&path) {
-                    self.push_undo();
-                    self.restore(&s);
-                    self.status = format!("New project from template {}", path.display());
+                    self.request_action(super::PendingAction::Replace {
+                        json: s,
+                        path: String::new(),
+                        status: format!("New project from template {}", path.display()),
+                    });
                 }
                 ui.close();
             }
@@ -602,7 +612,7 @@ impl AlkaliApp {
         }
     }
 
-    fn open_packed_dialog(&mut self) {
+    pub(crate) fn open_packed_dialog(&mut self) {
         let Some(zip_path) = rfd::FileDialog::new()
             .add_filter("Packed project", &["zip"])
             .pick_file()
@@ -617,15 +627,42 @@ impl AlkaliApp {
             .parent()
             .map(|p| p.join(format!("{stem}-unpacked")))
             .unwrap_or_else(|| std::path::PathBuf::from(format!("{stem}-unpacked")));
-        match unpack_project_zip(&zip_path, &dest) {
-            Ok(json) => {
-                self.push_undo();
-                self.restore(&json);
-                self.project_path = dest.join("project.json").to_string_lossy().into_owned();
-                self.ext.note_recent(&self.project_path.clone());
-                self.status = format!("Unpacked to {} (media paths rewritten)", dest.display());
+        if dest.exists() && std::fs::read_dir(&dest).is_ok_and(|mut d| d.next().is_some()) {
+            // Never silently overwrite an earlier extraction: pick a
+            // fresh numbered folder instead and say so.
+            let mut n = 2;
+            let mut alt = dest.clone();
+            while alt.exists() {
+                alt = zip_path
+                    .parent()
+                    .map(|p| p.join(format!("{stem}-unpacked-{n}")))
+                    .unwrap_or_else(|| std::path::PathBuf::from(format!("{stem}-unpacked-{n}")));
+                n += 1;
             }
-            Err(e) => self.status = format!("Unpack failed: {e}"),
+            self.status = format!(
+                "{} already exists; unpacking to {} instead",
+                dest.display(),
+                alt.display()
+            );
+            return self.unpack_to(&zip_path, &alt);
+        }
+        self.unpack_to(&zip_path, &dest);
+    }
+
+    fn unpack_to(&mut self, zip_path: &std::path::Path, dest: &std::path::Path) {
+        match unpack_project_zip(zip_path, dest) {
+            Ok(json) => {
+                let path = dest.join("project.json").to_string_lossy().into_owned();
+                self.request_action(super::PendingAction::Replace {
+                    json,
+                    path,
+                    status: format!("Unpacked to {} (media paths rewritten)", dest.display()),
+                });
+            }
+            Err(e) => {
+                self.status = format!("Unpack failed: {e}");
+                self.error_dialog = Some(format!("Unpack failed: {e}"));
+            }
         }
     }
 
@@ -652,7 +689,11 @@ impl AlkaliApp {
         if !self.ext.recovery_checked {
             self.ext.recovery_checked = true;
             let autosave = std::path::Path::new("alkali-autosave.json");
-            let project = std::path::Path::new(&self.project_path);
+            let project = std::path::Path::new(if self.project_path.is_empty() {
+                "alkali-project.json"
+            } else {
+                &self.project_path
+            });
             let newer = match (
                 std::fs::metadata(autosave).and_then(|m| m.modified()),
                 std::fs::metadata(project).and_then(|m| m.modified()),
@@ -669,8 +710,11 @@ impl AlkaliApp {
                 ui.horizontal(|ui| {
                     if ui.button("Restore autosave").clicked() {
                         if let Ok(s) = std::fs::read_to_string("alkali-autosave.json") {
-                            self.restore(&s);
-                            self.status = "Recovered autosave".into();
+                            self.request_action(super::PendingAction::Replace {
+                                json: s,
+                                path: String::new(),
+                                status: "Recovered autosave (unsaved)".into(),
+                            });
                         }
                         self.ext.recovery_prompt = false;
                     }

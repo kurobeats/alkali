@@ -99,6 +99,11 @@ pub(crate) struct FullCState {
     pub plugin_chooser: PluginChooserState,
     /// Track index the chooser chain was loaded from (reload on change).
     pub plugin_chooser_track: Option<usize>,
+    /// Chain as seeded when the chooser opened; Cancel/X/Esc restore it
+    /// so a cancelled edit session truly cancels (and reopening reseeds).
+    pub plugin_chooser_snapshot: Option<PluginChain>,
+    /// Name of the pinned target track when the chooser opened.
+    pub plugin_chooser_target_name: String,
     pub synth: SoftSynthState,
     /// Track index the synth state was loaded from (reload on change).
     pub synth_track: Option<usize>,
@@ -547,6 +552,25 @@ impl ChainSlot {
     }
 }
 
+/// Slider spec for a built-in effect: (label, default, min, max). The
+/// amount is stored on the slot as param id 0 and is what
+/// [`PluginChain::apply_to_track`] writes into the track FX fields, so
+/// removing/bypassing the slot (or lowering the slider) really does
+/// turn the effect down/off. Packaged chains scale their preset.
+pub(crate) fn builtin_param_spec(name: &str) -> Option<(&'static str, f64, f64, f64)> {
+    Some(match name {
+        "Reverb" | "Delay" | "Convolution" => ("Mix", 0.25, 0.0, 0.8),
+        "Chorus" | "Flanger" | "Phaser" => ("Mix", 0.3, 0.0, 0.9),
+        "Drive" => ("Drive", 0.3, 0.0, 1.0),
+        "Ring Modulator" => ("Mix", 0.2, 0.0, 1.0),
+        "Auto-Pan" => ("Depth", 0.5, 0.0, 1.0),
+        "EQ" => ("Mid (dB)", 1.5, -15.0, 15.0),
+        "Compressor" => ("Clip gain", 0.9, 0.1, 1.0),
+        "Vocal Chain" | "Master Chain" | "Drum Chain" => ("Amount", 1.0, 0.0, 1.0),
+        _ => return None,
+    })
+}
+
 /// An ordered plug-in chain (the chooser's top strip in the reference).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PluginChain {
@@ -559,7 +583,13 @@ impl PluginChain {
     /// Append a plug-in; returns its slot index. Duplicates are allowed
     /// (two delays in a row is a legitimate chain).
     pub(crate) fn add(&mut self, entry: PluginEntry) -> usize {
-        self.slots.push(ChainSlot::new(entry));
+        let mut slot = ChainSlot::new(entry);
+        if slot.entry.format == PluginFormat::Builtin {
+            if let Some((_, default, _, _)) = builtin_param_spec(&slot.entry.name) {
+                slot.param_values = vec![(0, default)];
+            }
+        }
+        self.slots.push(slot);
         self.selected = Some(self.slots.len() - 1);
         self.slots.len() - 1
     }
@@ -620,6 +650,29 @@ impl PluginChain {
     /// Non-bypassed slots, in chain order.
     pub(crate) fn active_slots(&self) -> impl Iterator<Item = &ChainSlot> {
         self.slots.iter().filter(|s| !s.bypassed)
+    }
+
+    /// Active third-party slots beyond the first: the engine renders a
+    /// single legacy insert, so these are stored but not audible yet.
+    /// Built-ins are always audible (they drive the track FX fields).
+    pub(crate) fn inaudible_active_count(&self) -> usize {
+        self.active_slots()
+            .filter(|s| s.entry.format != PluginFormat::Builtin)
+            .count()
+            .saturating_sub(1)
+    }
+
+    /// Amount stored on a built-in slot (param id 0), or its default.
+    pub(crate) fn builtin_amount(slot: &ChainSlot) -> f64 {
+        let default = builtin_param_spec(&slot.entry.name)
+            .map(|(_, d, _, _)| d)
+            .unwrap_or(0.0);
+        slot.param_values
+            .iter()
+            .find(|(id, _)| *id == 0)
+            .map(|(_, v)| *v)
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
     }
 
     /// Store preset state on a slot (name + parameter values + state blob).
@@ -695,70 +748,88 @@ impl PluginChain {
     }
 
     /// Write the chain back to a track. The whole chain (including
-    /// bypassed slots) persists in `plugin_chain_json`; the first
-    /// non-bypassed slot is mirrored into the legacy single-insert
-    /// fields (an empty or fully bypassed chain clears those, so the
-    /// engine renders no insert). Returns the number of active slots
-    /// that could not be stored — always 0 now the chain field exists;
-    /// kept so callers can keep reporting honestly if that changes.
+    /// bypassed slots) persists in `plugin_chain_json`.
+    ///
+    /// Built-in FX are derived from the chain every apply: the
+    /// chain-driven fields are first reset to their defaults, then
+    /// each active built-in slot writes its stored amount. Removing
+    /// or bypassing a built-in therefore really turns it off (the old
+    /// max/min-only merge left e.g. reverb at 0.25 forever). Note this
+    /// means OK replaces built-in FX set elsewhere (Tools sliders);
+    /// the chooser UI says so.
+    ///
+    /// The first active *third-party* slot is mirrored into the legacy
+    /// single-insert fields the engine reads — a built-in in front of
+    /// it no longer silences it. Returns how many further active
+    /// third-party slots are stored but not audible yet, so callers
+    /// can report that honestly instead of "chain applied".
     pub(crate) fn apply_to_track(&self, track: &mut Track) -> usize {
         track.plugin_chain_json = if self.slots.is_empty() {
             String::new()
         } else {
             self.preset_json()
         };
-        // Built-in slots drive the track's built-in FX parameters so
-        // the chain is audible, not just stored. Packaged chains set
-        // a small preset of several parameters at once.
+        // Reset chain-driven built-in FX to defaults first.
+        track.fx_reverb_mix = 0.0;
+        track.fx_delay_mix = 0.0;
+        track.fx_chorus = 0.0;
+        track.fx_flange = 0.0;
+        track.fx_phaser = 0.0;
+        track.fx_drive = 0.0;
+        track.fx_conv = 0.0;
+        track.fx_ring = 0.0;
+        track.fx_autopan = 0.0;
+        track.eq_low = 0.0;
+        track.eq_mid = 0.0;
+        track.eq_high = 0.0;
+        track.clip_gain = 1.0;
         for slot in self.active_slots() {
             if slot.entry.format != PluginFormat::Builtin {
                 continue;
             }
+            let amount = Self::builtin_amount(slot) as f32;
             match slot.entry.name.as_str() {
-                "Reverb" => track.fx_reverb_mix = track.fx_reverb_mix.max(0.25),
-                "Delay" => track.fx_delay_mix = track.fx_delay_mix.max(0.25),
-                "Chorus" => track.fx_chorus = track.fx_chorus.max(0.3),
-                "Flanger" => track.fx_flange = track.fx_flange.max(0.3),
-                "Phaser" => track.fx_phaser = track.fx_phaser.max(0.3),
-                "Drive" => track.fx_drive = track.fx_drive.max(0.3),
-                "Convolution" => track.fx_conv = track.fx_conv.max(0.25),
-                "Ring Modulator" => track.fx_ring = track.fx_ring.max(0.2),
-                "Auto-Pan" => track.fx_autopan = track.fx_autopan.max(0.5),
+                "Reverb" => track.fx_reverb_mix = track.fx_reverb_mix.max(amount),
+                "Delay" => track.fx_delay_mix = track.fx_delay_mix.max(amount),
+                "Chorus" => track.fx_chorus = track.fx_chorus.max(amount),
+                "Flanger" => track.fx_flange = track.fx_flange.max(amount),
+                "Phaser" => track.fx_phaser = track.fx_phaser.max(amount),
+                "Drive" => track.fx_drive = track.fx_drive.max(amount),
+                "Convolution" => track.fx_conv = track.fx_conv.max(amount),
+                "Ring Modulator" => track.fx_ring = track.fx_ring.max(amount),
+                "Auto-Pan" => track.fx_autopan = track.fx_autopan.max(amount),
                 "EQ" => {
-                    track.eq_mid = if track.eq_mid == 0.0 {
-                        1.5
-                    } else {
-                        track.eq_mid
+                    if amount.abs() >= track.eq_mid.abs() {
+                        track.eq_mid = amount;
                     }
                 }
-                "Compressor" => track.clip_gain = track.clip_gain.min(0.9),
+                "Compressor" => track.clip_gain = track.clip_gain.min(amount),
                 "Vocal Chain" => {
-                    track.eq_mid = 2.0;
-                    track.fx_reverb_mix = track.fx_reverb_mix.max(0.18);
-                    track.fx_delay_mix = track.fx_delay_mix.max(0.12);
-                    track.clip_gain = track.clip_gain.min(0.9);
+                    track.eq_mid = 2.0 * amount;
+                    track.fx_reverb_mix = track.fx_reverb_mix.max(0.18 * amount);
+                    track.fx_delay_mix = track.fx_delay_mix.max(0.12 * amount);
+                    track.clip_gain = track.clip_gain.min(1.0 - 0.1 * amount);
                 }
                 "Master Chain" => {
-                    track.eq_low = 1.0;
-                    track.eq_high = 1.0;
-                    track.fx_reverb_mix = track.fx_reverb_mix.max(0.1);
+                    track.eq_low = amount;
+                    track.eq_high = amount;
+                    track.fx_reverb_mix = track.fx_reverb_mix.max(0.1 * amount);
                 }
                 "Drum Chain" => {
-                    track.eq_low = 2.0;
-                    track.fx_drive = track.fx_drive.max(0.15);
-                    track.fx_reverb_mix = track.fx_reverb_mix.max(0.12);
+                    track.eq_low = 2.0 * amount;
+                    track.fx_drive = track.fx_drive.max(0.15 * amount);
+                    track.fx_reverb_mix = track.fx_reverb_mix.max(0.12 * amount);
                 }
                 _ => {}
             }
         }
-        match self.active_slots().next() {
+        match self
+            .active_slots()
+            .find(|slot| slot.entry.format != PluginFormat::Builtin)
+        {
             Some(slot) => {
                 track.plugin_path = slot.entry.path.clone();
-                track.plugin_id = if slot.entry.format == PluginFormat::Builtin {
-                    String::new()
-                } else {
-                    slot.entry.id.clone()
-                };
+                track.plugin_id = slot.entry.id.clone();
                 track.param_values = slot.param_values.clone();
                 track.plugin_state_b64 = slot.state_b64.clone();
             }
@@ -769,12 +840,13 @@ impl PluginChain {
                 track.plugin_state_b64.clear();
             }
         }
-        0
+        self.inaudible_active_count()
     }
 }
 
-/// Chooser window state.
-#[derive(Clone, Debug)]
+/// Chooser window state. Not `Clone`: it owns the background-scan
+/// channel so scanning never freezes the UI thread.
+#[derive(Debug)]
 pub(crate) struct PluginChooserState {
     pub entries: Vec<PluginEntry>,
     pub errors: Vec<String>,
@@ -788,6 +860,19 @@ pub(crate) struct PluginChooserState {
     /// Instrument names disabled in Preferences > VST Instruments;
     /// hidden from the chooser (effects are never hidden).
     pub disabled_instruments: Vec<String>,
+    /// Pinned target track name, shown in the header (set by the
+    /// window fn when the chooser opens).
+    pub target_name: String,
+    /// Note under the header, e.g. current track differs from target.
+    pub target_note: String,
+    /// Transient user-visible notice (preset IO result, confirmations).
+    pub notice: Option<String>,
+    /// Background scan in flight, if any.
+    scan_rx: Option<std::sync::mpsc::Receiver<ScanReport>>,
+    /// Search field has been autofocused for this opening.
+    search_focused: bool,
+    /// Empty-chain OK was clicked once; second click confirms clearing.
+    confirm_clear_insert: bool,
 }
 
 impl Default for PluginChooserState {
@@ -802,6 +887,12 @@ impl Default for PluginChooserState {
             scanned: false,
             preset_name: String::new(),
             disabled_instruments: Vec::new(),
+            target_name: String::new(),
+            target_note: String::new(),
+            notice: None,
+            scan_rx: None,
+            search_focused: false,
+            confirm_clear_insert: false,
         }
     }
 }
@@ -814,6 +905,51 @@ impl PluginChooserState {
         self.errors = report.errors;
         self.scanned = true;
         self.selected_entry = None;
+    }
+
+    /// Start a scan on a background thread; the UI polls with
+    /// [`Self::poll_scan`] and stays responsive meanwhile.
+    pub(crate) fn start_scan(&mut self) {
+        if self.scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_all_plugins());
+        });
+        self.scan_rx = Some(rx);
+        self.notice = Some("Scanning CLAP / VST3 plug-ins...".into());
+    }
+
+    pub(crate) fn scanning(&self) -> bool {
+        self.scan_rx.is_some()
+    }
+
+    /// Collect a finished background scan. Returns
+    /// `Some((found, errors))` on the frame it lands.
+    pub(crate) fn poll_scan(&mut self) -> Option<(usize, usize)> {
+        let rx = self.scan_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(report) => {
+                self.scan_rx = None;
+                self.entries = report.entries;
+                self.errors = report.errors;
+                self.scanned = true;
+                self.selected_entry = None;
+                self.notice = Some(format!(
+                    "Scan complete: {} plug-ins, {} errors",
+                    self.entries.len(),
+                    self.errors.len()
+                ));
+                Some((self.entries.len(), self.errors.len()))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.notice = Some("Scan failed: scanner thread stopped".into());
+                Some((self.entries.len(), self.errors.len() + 1))
+            }
+        }
     }
 
     /// Indices visible under the current filter + search text, name-sorted.
@@ -851,7 +987,20 @@ impl PluginChooserState {
     /// Add the currently selected entry to the chain.
     pub(crate) fn add_selected(&mut self) -> Option<usize> {
         let entry = self.entries.get(self.selected_entry?)?.clone();
+        self.confirm_clear_insert = false;
         Some(self.chain.add(entry))
+    }
+
+    /// Apply the preset-name edit buffer to the selected slot (so
+    /// typing a name then clicking OK does not lose it).
+    pub(crate) fn commit_preset_name(&mut self) {
+        if let Some(i) = self.chain.selected {
+            if let Some(slot) = self.chain.slots.get_mut(i) {
+                if slot.preset_name != self.preset_name {
+                    slot.preset_name = self.preset_name.clone();
+                }
+            }
+        }
     }
 }
 
@@ -877,44 +1026,101 @@ pub(crate) enum PluginChooserAction {
     Close,
 }
 
-/// Draw the plug-in chooser body: chain strip on top, category tree on
-/// the left, plug-in list centre, Add/Remove/OK/Cancel on the right
-/// (reference 19 layout, classic light theme, Phosphor icons).
+/// Draw the plug-in chooser body: target track + chain strip on top,
+/// category tree left, plug-in list centre (both filling the available
+/// height), slot controls right, OK/Cancel in a bottom-right footer.
+/// Built-in slots expose their amount slider here; scanning runs on a
+/// background thread with a visible progress notice.
 pub(crate) fn plugin_chooser_ui(
     ui: &mut egui::Ui,
     state: &mut PluginChooserState,
 ) -> Vec<PluginChooserAction> {
     super::super::gui_dialogs::style_dialog_ui(ui);
     let mut actions = Vec::new();
+    if let Some((found, errors)) = state.poll_scan() {
+        actions.push(PluginChooserAction::Scanned { found, errors });
+    }
+    if state.scanning() {
+        ui.ctx().request_repaint();
+    }
 
-    // Chain strip.
+    // Header: which track this applies to, then the chain strip.
     ui.horizontal(|ui| {
-        ui.label(format!("{} Plug-In Chooser", ph::SLIDERS));
+        ui.strong(format!("{} Plug-In Chooser", ph::SLIDERS));
         ui.separator();
+        if state.target_name.is_empty() {
+            ui.weak("Track: (current track)");
+        } else {
+            ui.label(format!("Track: {}", state.target_name));
+        }
+    });
+    if !state.target_note.is_empty() {
+        ui.weak(&state.target_note);
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Chain:");
         if state.chain.slots.is_empty() {
             ui.weak("No Plug-Ins in Chain");
         } else {
-            for (i, slot) in state.chain.slots.iter().enumerate() {
-                let label = if slot.bypassed {
-                    format!("({})", slot.entry.name)
-                } else {
-                    slot.entry.name.clone()
-                };
+            let slots: Vec<(String, String)> = state
+                .chain
+                .slots
+                .iter()
+                .map(|slot| {
+                    (
+                        if slot.bypassed {
+                            format!("({})", slot.entry.name)
+                        } else {
+                            slot.entry.name.clone()
+                        },
+                        slot.preset_name.clone(),
+                    )
+                })
+                .collect();
+            let count = slots.len();
+            for (i, (label, preset_name)) in slots.into_iter().enumerate() {
                 if ui
                     .selectable_label(state.chain.selected == Some(i), label)
                     .clicked()
                 {
+                    state.commit_preset_name();
                     state.chain.selected = Some(i);
-                    state.preset_name = slot.preset_name.clone();
+                    state.preset_name = preset_name;
                 }
-                if i + 1 < state.chain.slots.len() {
+                if i + 1 < count {
                     ui.label(">");
                 }
             }
         }
     });
+    let inaudible = state.chain.inaudible_active_count();
+    if inaudible > 0 {
+        ui.colored_label(
+            egui::Color32::from_rgb(0xB0, 0x5A, 0x00),
+            format!(
+                "Only the first third-party plug-in in the chain is audible; \
+                 {inaudible} further active plug-in slot(s) will be stored but not heard yet. \
+                 Built-in FX in the chain are audible."
+            ),
+        );
+    }
+    ui.weak(
+        "OK sets this track's built-in FX from the chain: removing or bypassing \
+         a built-in resets it. Cancel discards chain edits.",
+    );
+    if let Some(notice) = &state.notice {
+        ui.horizontal(|ui| {
+            if state.scanning() {
+                ui.spinner();
+            }
+            ui.label(notice);
+        });
+    }
     ui.separator();
 
+    // Lists fill the height left above the footer instead of clipping
+    // at fixed heights inside a mostly-empty window.
+    let list_h = (ui.available_height() - 64.0).clamp(150.0, 560.0);
     ui.horizontal_top(|ui| {
         // Category tree.
         egui::Frame::new()
@@ -922,12 +1128,12 @@ pub(crate) fn plugin_chooser_ui(
             .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(180.0, 300.0),
+                    egui::vec2(180.0, list_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("full-c-plugin-tree")
-                            .max_height(300.0)
+                            .max_height(list_h)
                             .show(ui, |ui| {
                                 for node in category_tree(&state.entries) {
                                     let indent = "    ".repeat(node.depth);
@@ -954,20 +1160,36 @@ pub(crate) fn plugin_chooser_ui(
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.label(ph::MAGNIFYING_GLASS);
-                ui.add(
+                let search = ui.add(
                     egui::TextEdit::singleline(&mut state.search)
                         .hint_text("Search plug-ins")
                         .desired_width(220.0),
                 );
+                if !state.search_focused {
+                    state.search_focused = true;
+                    search.request_focus();
+                }
+                // Enter in the search box adds the selected (or first
+                // visible) plug-in, like double-clicking it.
+                if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if state.selected_entry.is_none() {
+                        state.selected_entry = state.visible_indices().first().copied();
+                    }
+                    if let Some(slot) = state.add_selected() {
+                        actions.push(PluginChooserAction::Added(slot));
+                    }
+                }
+                let scan_label = if state.scanning() {
+                    format!("{} Scanning...", ph::ARROWS_CLOCKWISE)
+                } else {
+                    format!("{} Scan CLAP / VST3", ph::ARROWS_CLOCKWISE)
+                };
                 if ui
-                    .button(format!("{} Scan CLAP / VST3", ph::ARROWS_CLOCKWISE))
+                    .add_enabled(!state.scanning(), egui::Button::new(scan_label))
+                    .on_hover_text("Scan runs in the background; the window stays usable")
                     .clicked()
                 {
-                    state.rescan();
-                    actions.push(PluginChooserAction::Scanned {
-                        found: state.entries.len(),
-                        errors: state.errors.len(),
-                    });
+                    state.start_scan();
                 }
             });
             ui.strong(format!("Audio FX — {}", state.filter.label()));
@@ -976,12 +1198,12 @@ pub(crate) fn plugin_chooser_ui(
                 .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
                 .show(ui, |ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(340.0, 264.0),
+                        egui::vec2(340.0, (list_h - 56.0).max(110.0)),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("full-c-plugin-list")
-                                .max_height(264.0)
+                                .max_height((list_h - 56.0).max(110.0))
                                 .show(ui, |ui| {
                                     let visible = state.visible_indices();
                                     if visible.is_empty() {
@@ -1027,6 +1249,7 @@ pub(crate) fn plugin_chooser_ui(
 
         // Right-hand buttons + selected-slot controls.
         ui.vertical(|ui| {
+            ui.set_min_width(170.0);
             if ui
                 .add_enabled(
                     state.selected_entry.is_some(),
@@ -1048,10 +1271,17 @@ pub(crate) fn plugin_chooser_ui(
             {
                 if let Some(i) = selected {
                     state.chain.remove(i);
+                    state.confirm_clear_insert = false;
+                    state.preset_name = state
+                        .chain
+                        .selected
+                        .and_then(|s| state.chain.slots.get(s))
+                        .map(|s| s.preset_name.clone())
+                        .unwrap_or_default();
                     actions.push(PluginChooserAction::Removed(i));
                 }
             }
-            if let Some(i) = selected {
+            if let Some(i) = selected.filter(|i| *i < state.chain.slots.len()) {
                 let mut bypassed = state.chain.slots[i].bypassed;
                 if ui.checkbox(&mut bypassed, "Bypass").changed() {
                     state.chain.set_bypass(i, bypassed);
@@ -1060,6 +1290,7 @@ pub(crate) fn plugin_chooser_ui(
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(i > 0, egui::Button::new(ph::CARET_UP))
+                        .on_hover_text("Move earlier in chain")
                         .clicked()
                         && state.chain.move_slot(i, i - 1)
                     {
@@ -1070,23 +1301,39 @@ pub(crate) fn plugin_chooser_ui(
                             i + 1 < state.chain.slots.len(),
                             egui::Button::new(ph::CARET_DOWN),
                         )
+                        .on_hover_text("Move later in chain")
                         .clicked()
                         && state.chain.move_slot(i, i + 1)
                     {
                         actions.push(PluginChooserAction::Moved { from: i, to: i + 1 });
                     }
                 });
+                // Built-in amount slider: the accessible FX control.
+                // Stored on the slot; OK writes it to the track.
+                let slot_name = state.chain.slots[i].entry.name.clone();
+                let is_builtin = state.chain.slots[i].entry.format == PluginFormat::Builtin;
+                if is_builtin {
+                    if let Some((label, _, lo, hi)) = builtin_param_spec(&slot_name) {
+                        let mut amount = PluginChain::builtin_amount(&state.chain.slots[i]);
+                        ui.label(format!("{slot_name} {label}"));
+                        if ui
+                            .add(egui::Slider::new(&mut amount, lo..=hi).fixed_decimals(2))
+                            .changed()
+                        {
+                            let slot = &mut state.chain.slots[i];
+                            slot.param_values.retain(|(id, _)| *id != 0);
+                            slot.param_values.push((0, amount));
+                        }
+                    }
+                } else {
+                    ui.weak(
+                        "Third-party parameters: use the plug-in editor \
+                         after OK (first active plug-in only).",
+                    );
+                }
                 ui.label("Preset name");
                 ui.text_edit_singleline(&mut state.preset_name);
-                if ui.button("Set preset name").clicked() {
-                    let name = state.preset_name.clone();
-                    let (params, blob) = {
-                        let slot = &state.chain.slots[i];
-                        (slot.param_values.clone(), slot.state_b64.clone())
-                    };
-                    state.chain.set_preset(i, &name, params, &blob);
-                    actions.push(PluginChooserAction::PresetNamed(i, name));
-                }
+                ui.weak("Applied on OK.");
             }
             ui.separator();
             if ui
@@ -1097,6 +1344,7 @@ pub(crate) fn plugin_chooser_ui(
                 .clicked()
             {
                 state.chain.clear();
+                state.preset_name.clear();
                 actions.push(PluginChooserAction::Cleared);
             }
             if ui.button("Save chain preset...").clicked() {
@@ -1105,7 +1353,10 @@ pub(crate) fn plugin_chooser_ui(
                     .set_file_name("chain.json")
                     .save_file()
                 {
-                    let _ = std::fs::write(&path, state.chain.preset_json());
+                    state.notice = Some(match std::fs::write(&path, state.chain.preset_json()) {
+                        Ok(()) => format!("Chain preset saved to {}", path.display()),
+                        Err(e) => format!("Could not save chain preset: {e}"),
+                    });
                 }
             }
             if ui.button("Load chain preset...").clicked() {
@@ -1113,21 +1364,52 @@ pub(crate) fn plugin_chooser_ui(
                     .add_filter("Alkali chain preset", &["json"])
                     .pick_file()
                 {
-                    if let Ok(json) = std::fs::read_to_string(&path) {
-                        if let Ok(chain) = PluginChain::from_preset_json(&json) {
-                            state.chain = chain;
-                        }
-                    }
+                    state.notice = Some(match std::fs::read_to_string(&path) {
+                        Ok(json) => match PluginChain::from_preset_json(&json) {
+                            Ok(chain) => {
+                                state.chain = chain;
+                                state.confirm_clear_insert = false;
+                                format!("Chain preset loaded from {}", path.display())
+                            }
+                            Err(e) => format!("Could not load chain preset: {e}"),
+                        },
+                        Err(e) => format!("Could not read chain preset: {e}"),
+                    });
                 }
             }
-            ui.separator();
-            if ui.button(format!("{} OK", ph::CHECK)).clicked() {
+        });
+    });
+
+    // Footer: Cancel / OK bottom-right, created left-to-right so tab
+    // order matches the visual order.
+    ui.separator();
+    ui.horizontal(|ui| {
+        let spacer = (ui.available_width() - 190.0).max(0.0);
+        ui.add_space(spacer);
+        if ui.button(format!("{} Cancel", ph::X)).clicked() {
+            actions.push(PluginChooserAction::Close);
+        }
+        let ok_label = if state.confirm_clear_insert {
+            format!("{} OK — clear insert?", ph::CHECK)
+        } else {
+            format!("{} OK", ph::CHECK)
+        };
+        if ui.button(ok_label).clicked() {
+            if state.chain.slots.is_empty() && !state.confirm_clear_insert {
+                // Guard against silently clearing an existing insert;
+                // the window fn only seeds a snapshot, so ask here
+                // whenever OK would apply an empty chain.
+                state.confirm_clear_insert = true;
+                state.notice = Some(
+                    "Chain is empty: OK will clear this track's insert and built-in FX. \
+                     Click OK again to confirm."
+                        .into(),
+                );
+            } else {
+                state.commit_preset_name();
                 actions.push(PluginChooserAction::ApplyToTrack);
             }
-            if ui.button(format!("{} Cancel", ph::X)).clicked() {
-                actions.push(PluginChooserAction::Close);
-            }
-        });
+        }
     });
     actions
 }
@@ -3498,49 +3780,119 @@ pub(crate) fn synthetic_peak(beat: f32) -> (f32, f32) {
 // ---------------------------------------------------------------------------
 
 impl AlkaliApp {
-    /// Plug-In Chooser window; OK writes the chain to the current track.
+    /// Plug-In Chooser window. The target track is pinned and the
+    /// chain snapshotted when the window opens: switching tracks
+    /// while it is open neither retargets OK nor discards edits, and
+    /// Cancel / X / Esc restore the snapshot and reseed on reopen.
     pub(crate) fn plugin_chooser_window_c(&mut self, ctx: &egui::Context) {
-        // Seed the chain from the current track; reload when the
-        // current track changes so edits never land on the wrong track.
-        if self.ext.full_c.plugin_chooser_track != Some(self.current_track) {
-            if let Some(track) = self.tracks.get(self.current_track) {
-                self.ext.full_c.plugin_chooser.chain = PluginChain::from_track(track);
-            }
+        if self.ext.full_c.plugin_chooser_track.is_none() {
+            let track = self.tracks.get(self.current_track);
+            self.ext.full_c.plugin_chooser.chain =
+                track.map(PluginChain::from_track).unwrap_or_default();
+            self.ext.full_c.plugin_chooser.preset_name = self
+                .ext
+                .full_c
+                .plugin_chooser
+                .chain
+                .selected
+                .and_then(|i| self.ext.full_c.plugin_chooser.chain.slots.get(i))
+                .map(|slot| slot.preset_name.clone())
+                .unwrap_or_default();
+            self.ext.full_c.plugin_chooser_snapshot =
+                Some(self.ext.full_c.plugin_chooser.chain.clone());
             self.ext.full_c.plugin_chooser_track = Some(self.current_track);
+            self.ext.full_c.plugin_chooser_target_name = track
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "(no track)".into());
+            // Only confirm empty-chain OK when it would clear something.
+            self.ext.full_c.plugin_chooser.confirm_clear_insert =
+                self.ext.full_c.plugin_chooser.chain.slots.is_empty();
+            self.ext.full_c.plugin_chooser.search_focused = false;
+            self.ext.full_c.plugin_chooser.notice = None;
         }
+        let pinned = self
+            .ext
+            .full_c
+            .plugin_chooser_track
+            .unwrap_or(self.current_track);
+        self.ext.full_c.plugin_chooser.target_name =
+            self.ext.full_c.plugin_chooser_target_name.clone();
+        self.ext.full_c.plugin_chooser.target_note = if pinned != self.current_track {
+            let current = self
+                .tracks
+                .get(self.current_track)
+                .map(|t| t.name.as_str())
+                .unwrap_or("(none)");
+            format!("Current track is now {current}; OK still applies to the pinned target above.")
+        } else {
+            String::new()
+        };
+
+        let esc =
+            ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.egui_wants_keyboard_input();
         let mut open = true;
         let mut actions = Vec::new();
         egui::Window::new("Plug-In Chooser")
             .open(&mut open)
-            .default_pos([420.0, 160.0])
-            .default_size([1285.0, 670.0])
+            .default_pos([300.0, 110.0])
+            .default_size([830.0, 500.0])
+            .min_size([660.0, 400.0])
             .show(ctx, |ui| {
                 actions = plugin_chooser_ui(ui, &mut self.ext.full_c.plugin_chooser);
             });
+
+        let mut close_cancel = esc || !open;
         for action in actions {
             match action {
                 PluginChooserAction::ApplyToTrack => {
-                    self.push_undo();
-                    let chain = self.ext.full_c.plugin_chooser.chain.clone();
-                    if let Some(track) = self.tracks.get_mut(self.current_track) {
-                        let dropped = chain.apply_to_track(track);
-                        self.status = if dropped > 0 {
-                            format!("Plug-in chain applied ({dropped} slots could not be stored)")
-                        } else {
-                            format!("Plug-in chain applied ({} slots)", chain.slots.len())
-                        };
+                    let target_ok = self
+                        .tracks
+                        .get(pinned)
+                        .is_some_and(|t| t.name == self.ext.full_c.plugin_chooser_target_name);
+                    if target_ok {
+                        self.push_undo();
+                        let chain = self.ext.full_c.plugin_chooser.chain.clone();
+                        if let Some(track) = self.tracks.get_mut(pinned) {
+                            let inaudible = chain.apply_to_track(track);
+                            self.status = if inaudible > 0 {
+                                format!(
+                                    "Plug-in chain applied to {} ({} slots; built-ins + first plug-in audible, {inaudible} further plug-in slot(s) stored but not audible yet)",
+                                    self.ext.full_c.plugin_chooser_target_name,
+                                    chain.slots.len()
+                                )
+                            } else {
+                                format!(
+                                    "Plug-in chain applied to {} ({} slots)",
+                                    self.ext.full_c.plugin_chooser_target_name,
+                                    chain.slots.len()
+                                )
+                            };
+                        }
+                    } else {
+                        self.status =
+                            "Plug-in chooser target track changed; nothing applied".into();
                     }
+                    self.ext.full_c.plugin_chooser_track = None;
+                    self.ext.full_c.plugin_chooser_snapshot = None;
                     self.show_plugin_chooser = false;
+                    close_cancel = false;
                 }
-                PluginChooserAction::Close => self.show_plugin_chooser = false,
+                PluginChooserAction::Close => close_cancel = true,
                 PluginChooserAction::Scanned { found, errors } => {
                     self.status = format!("Plug-in scan: {found} found, {errors} errors");
                 }
                 _ => {}
             }
         }
-        if !open {
+        if close_cancel {
+            // Cancel truly cancels: restore the opening snapshot and
+            // clear the pin so reopening reseeds from the track.
+            if let Some(snapshot) = self.ext.full_c.plugin_chooser_snapshot.take() {
+                self.ext.full_c.plugin_chooser.chain = snapshot;
+            }
+            self.ext.full_c.plugin_chooser_track = None;
             self.show_plugin_chooser = false;
+            self.status = "Plug-in chooser cancelled; chain unchanged".into();
         }
     }
 
@@ -3924,8 +4276,9 @@ mod tests {
         let mut chain = PluginChain::default();
         chain.add(entries[0].clone());
         chain.add(entries[1].clone());
-        // Whole chain persists; first active slot mirrors to legacy fields.
-        assert_eq!(chain.apply_to_track(&mut track), 0);
+        // Whole chain persists; first active third-party slot mirrors
+        // to legacy fields, the second is stored but inaudible (1).
+        assert_eq!(chain.apply_to_track(&mut track), 1);
         assert_eq!(track.plugin_id, "id.Big Verb");
         assert_eq!(track.plugin_path, entries[0].path);
         assert_eq!(PluginChain::from_track(&track).slots.len(), 2);
@@ -3956,6 +4309,55 @@ mod tests {
         assert_eq!(seeded.slots.len(), 1);
         assert_eq!(seeded.slots[0].entry.format, PluginFormat::Clap);
         assert_eq!(seeded.slots[0].param_values, vec![(1, 2.0)]);
+    }
+
+    #[test]
+    fn builtin_removal_and_bypass_reset_fx() {
+        let mut track = blank_track("T", "loop", [1, 2, 3]);
+        track.fx_reverb_mix = 0.6;
+        track.clip_gain = 0.5;
+        let builtins = builtin_plugin_entries();
+        let reverb = builtins.iter().find(|e| e.name == "Reverb").unwrap();
+        let comp = builtins.iter().find(|e| e.name == "Compressor").unwrap();
+        let mut chain = PluginChain::default();
+        chain.add(reverb.clone());
+        chain.add(comp.clone());
+        // Amounts seeded from defaults, not max-merged with old values.
+        assert_eq!(PluginChain::builtin_amount(&chain.slots[0]), 0.25);
+        chain.apply_to_track(&mut track);
+        assert_eq!(track.fx_reverb_mix, 0.25);
+        assert_eq!(track.clip_gain, 0.9);
+        // Slider amount is honoured.
+        chain.slots[0].param_values = vec![(0, 0.5)];
+        chain.apply_to_track(&mut track);
+        assert_eq!(track.fx_reverb_mix, 0.5);
+        // Bypass resets; removal resets; empty chain resets all.
+        chain.set_bypass(0, true);
+        chain.apply_to_track(&mut track);
+        assert_eq!(track.fx_reverb_mix, 0.0);
+        chain.remove(1);
+        chain.apply_to_track(&mut track);
+        assert_eq!(track.clip_gain, 1.0, "compressor removal restores gain");
+        chain.clear();
+        track.eq_mid = 3.0;
+        chain.apply_to_track(&mut track);
+        assert_eq!(track.eq_mid, 0.0);
+    }
+
+    #[test]
+    fn builtin_first_does_not_silence_third_party() {
+        let mut track = blank_track("T", "loop", [1, 2, 3]);
+        let entries = fake_entries();
+        let mut chain = PluginChain::default();
+        chain.add(PluginEntry::builtin("Reverb", "Reverb"));
+        chain.add(entries[0].clone());
+        chain.add(entries[1].clone());
+        // Built-in audible via FX fields, first plug-in via legacy
+        // insert, second plug-in honestly reported inaudible.
+        assert_eq!(chain.apply_to_track(&mut track), 1);
+        assert_eq!(track.fx_reverb_mix, 0.25);
+        assert_eq!(track.plugin_id, "id.Big Verb");
+        assert_eq!(chain.inaudible_active_count(), 1);
     }
 
     #[test]

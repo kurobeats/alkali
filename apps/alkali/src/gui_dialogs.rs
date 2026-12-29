@@ -482,9 +482,32 @@ fn dialog_window<'a>(
     if modal {
         window = window
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .movable(false);
+            .movable(false)
+            .order(egui::Order::Foreground);
     }
     window
+}
+
+/// Esc pressed this frame (modal dialogs own it: Cancel).
+pub fn esc_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+/// Enter pressed while not typing in a text field (default button).
+pub fn enter_pressed(ctx: &egui::Context) -> bool {
+    !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+}
+/// Request focus once per dialog opening (tracked by `id` + open edge).
+fn focus_once(ctx: &egui::Context, id: &str, resp: &egui::Response) {
+    let key = egui::Id::new(("dialog-focus", id));
+    let done = ctx.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+    if !done {
+        resp.request_focus();
+        ctx.data_mut(|d| d.insert_temp(key, true));
+    }
+}
+fn clear_focus_once(ctx: &egui::Context, id: &str) {
+    let key = egui::Id::new(("dialog-focus", id));
+    ctx.data_mut(|d| d.insert_temp(key, false));
 }
 
 /// Note-name labels for a key root of 0..=11 (C = 0).
@@ -1690,6 +1713,12 @@ pub fn show_preferences_with(
             action = PrefsAction::Applied;
         }
     });
+    if esc_pressed(ctx) {
+        close = true;
+    } else if enter_pressed(ctx) {
+        action = PrefsAction::Applied;
+        close = true;
+    }
     if close {
         *open = false;
     }
@@ -1711,6 +1740,7 @@ pub fn show_preferences(
 /// the Details box are present but disabled, since video is out of
 /// scope for this application.
 fn prefs_video(ui: &mut Ui) {
+    ui.label("Video is out of scope in Alkali; these settings have no effect.");
     let mut frame_numbers = "Frame numbers".to_string();
     let mut monitor = "(None)".to_string();
     egui::Grid::new("prefs-video-grid")
@@ -2431,7 +2461,7 @@ pub const RENDER_FORMATS: [(&str, &str); 6] = [
     ("wav", "Wave (*.wav)"),
     ("flac", "FLAC (*.flac)"),
     ("mp3", "MP3 Audio (*.mp3)"),
-    ("ogg", "Ogg Opus (*.ogg)"),
+    ("ogg", "Ogg Opus (*.opus)"),
     ("aiff", "AIFF (*.aif)"),
     ("opus", "Opus (*.opus)"),
 ];
@@ -2441,7 +2471,7 @@ pub fn render_format_description(format: &str) -> &'static str {
     match format {
         "flac" => "Render lossless FLAC audio.",
         "mp3" => "Render MP3 audio.",
-        "ogg" => "Render Ogg Vorbis audio.",
+        "ogg" => "Render Ogg Opus audio (.opus).",
         "aiff" => "Render AIFF audio.",
         "opus" => "Render Opus audio.",
         _ => "Render 44,100 Hz, 16 Bit, Stereo PCM wave file.",
@@ -2497,7 +2527,8 @@ impl RenderAsState {
         match self.format.as_str() {
             "flac" => "flac",
             "mp3" => "mp3",
-            "ogg" => "ogg",
+            // Opus bytes must not be named .ogg (players expect Vorbis).
+            "ogg" => "opus",
             "aiff" => "aif",
             "opus" => "opus",
             _ => "wav",
@@ -2509,15 +2540,17 @@ impl RenderAsState {
     pub fn file_name_with_extension(&self) -> String {
         let ext = self.extension();
         let name = self.filename.trim();
-        if name
-            .rsplit('.')
-            .next()
-            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-        {
-            name.to_string()
-        } else {
-            format!("{name}.{ext}")
-        }
+        let stem = match name.rsplit_once('.') {
+            Some((stem, e))
+                if ["wav", "flac", "mp3", "ogg", "opus", "aif", "aiff"]
+                    .iter()
+                    .any(|k| e.eq_ignore_ascii_case(k)) =>
+            {
+                stem
+            }
+            _ => name,
+        };
+        format!("{stem}.{ext}")
     }
 }
 
@@ -2578,7 +2611,11 @@ pub fn show_render_as(
                         ui.add_space(226.0);
                         ui.label("Date modified");
                     });
+                    if names.len() > 50 {
+                        ui.weak(format!("(showing 50 of {} entries)", names.len()));
+                    }
                     for name in names.iter().take(50) {
+                        let is_dir = dir.join(name).is_dir();
                         let modified = std::fs::metadata(dir.join(name))
                             .and_then(|m| m.modified())
                             .ok()
@@ -2587,9 +2624,10 @@ pub fn show_render_as(
                             .unwrap_or_default();
                         ui.horizontal(|ui| {
                             if ui
-                                .add_sized(
-                                    [252.0, 15.0],
-                                    egui::Button::selectable(state.filename == *name, name),
+                                .add_enabled(
+                                    !is_dir,
+                                    egui::Button::selectable(state.filename == *name, name)
+                                        .min_size(egui::vec2(252.0, 15.0)),
                                 )
                                 .clicked()
                             {
@@ -2611,7 +2649,8 @@ pub fn show_render_as(
                     .spacing([8.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("File name:");
-                        text_field(ui, &mut state.filename, 235.0);
+                        let resp = text_field(ui, &mut state.filename, 235.0);
+                        focus_once(ui.ctx(), "render-as", &resp);
                         ui.end_row();
 
                         ui.label("Save as type:");
@@ -2707,8 +2746,14 @@ pub fn show_render_as(
             });
         });
     });
+    if action.is_none() && esc_pressed(ctx) {
+        action = Some(RenderAction::Cancel);
+    } else if action.is_none() && enter_pressed(ctx) && !state.filename.trim().is_empty() {
+        action = Some(RenderAction::Save);
+    }
     if action.is_some() {
         *open = false;
+        clear_focus_once(ctx, "render-as");
     }
     action
 }
@@ -3156,7 +3201,9 @@ pub fn show_record_full(
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("File name:");
-                            if text_field(ui, &mut state.filename, 272.0).changed() {
+                            let name_resp = text_field(ui, &mut state.filename, 272.0);
+                            focus_once(ui.ctx(), "record", &name_resp);
+                            if name_resp.changed() {
                                 // An edited name wins over the take template.
                                 state.take_template.clear();
                             }
@@ -3226,6 +3273,21 @@ pub fn show_record_full(
                         }
                     });
                 });
+                let no_device = if state.midi {
+                    lists.midi_inputs.is_empty()
+                } else {
+                    lists.input_devices.is_empty()
+                } && state.device == NO_DEVICE;
+                if no_device {
+                    ui.colored_label(
+                        error_text(),
+                        if state.midi {
+                            "No MIDI input device found — connect one, then reopen Record."
+                        } else {
+                            "No input device found — connect a microphone/interface, then reopen Record."
+                        },
+                    );
+                }
                 if let Err(err) = state.plan(lists.beats_per_measure, lists.project_name) {
                     ui.colored_label(error_text(), err);
                 }
@@ -3236,9 +3298,15 @@ pub fn show_record_full(
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                let valid = state
-                    .plan(lists.beats_per_measure, lists.project_name)
-                    .is_ok();
+                let no_device = if state.midi {
+                    lists.midi_inputs.is_empty()
+                } else {
+                    lists.input_devices.is_empty()
+                } && state.device == NO_DEVICE;
+                let valid = !no_device
+                    && state
+                        .plan(lists.beats_per_measure, lists.project_name)
+                        .is_ok();
                 if state.recording {
                     if dialog_button(ui, "Stop").clicked() {
                         state.recording = false;
@@ -3332,12 +3400,52 @@ pub fn show_record_full(
                         ui.label("Count-in (bars):");
                         ui.add(egui::DragValue::new(&mut state.count_in_bars).range(0..=16));
                         ui.end_row();
+                        ui.label("Punch record:");
+                        ui.checkbox(&mut state.punch_enabled, "Keep only punch region");
+                        ui.end_row();
+                        ui.label("Punch in (beat):");
+                        ui.add_enabled(
+                            state.punch_enabled,
+                            egui::DragValue::new(&mut state.punch_in_beat).range(0.0..=100_000.0),
+                        );
+                        ui.end_row();
+                        ui.label("Punch out (beat):");
+                        ui.add_enabled(
+                            state.punch_enabled,
+                            egui::DragValue::new(&mut state.punch_out_beat).range(0.0..=100_000.0),
+                        );
+                        ui.end_row();
                     });
             });
         }
     });
+    if action.is_none() && esc_pressed(ctx) {
+        state.recording = false;
+        action = Some(RecordAction::Cancel);
+        close = true;
+    } else if action.is_none() && enter_pressed(ctx) {
+        let no_device = if state.midi {
+            lists.midi_inputs.is_empty()
+        } else {
+            lists.input_devices.is_empty()
+        } && state.device == NO_DEVICE;
+        if state.recording {
+            state.recording = false;
+            action = Some(RecordAction::Stop);
+            close = true;
+        } else if !no_device
+            && state
+                .plan(lists.beats_per_measure, lists.project_name)
+                .is_ok()
+        {
+            state.filename = state.take_file_name(lists.project_name);
+            state.recording = true;
+            action = Some(RecordAction::Start);
+        }
+    }
     if close {
         *open = false;
+        clear_focus_once(ctx, "record");
     }
     action
 }
@@ -3507,6 +3615,12 @@ pub fn show_tempo_key(
             });
         });
     });
+    if !close && esc_pressed(ctx) {
+        close = true;
+    } else if !close && enter_pressed(ctx) {
+        confirmed = true;
+        close = true;
+    }
     if close {
         *open = false;
     }
@@ -3520,6 +3634,22 @@ pub fn show_tempo_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ogg_format_is_named_opus_not_ogg() {
+        let mut r = RenderAsState {
+            filename: "mix.ogg".into(),
+            format: "ogg".into(),
+            ..Default::default()
+        };
+        assert_eq!(r.extension(), "opus");
+        assert_eq!(r.file_name_with_extension(), "mix.opus");
+        r.filename = "mix".into();
+        assert_eq!(r.file_name_with_extension(), "mix.opus");
+        r.format = "wav".into();
+        r.filename = "mix.opus".into();
+        assert_eq!(r.file_name_with_extension(), "mix.wav");
+    }
 
     fn mutated_prefs() -> PrefsState {
         let mut p = PrefsState {

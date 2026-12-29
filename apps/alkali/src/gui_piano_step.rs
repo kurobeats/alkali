@@ -161,6 +161,18 @@ pub fn format_mbt(beat: f32, beats_per_bar: u32) -> String {
     )
 }
 
+/// Format a *duration* in beats (not a position): "1.00 beats",
+/// "0.25 beats". `format_mbt` on a duration gives nonsense like
+/// "1.1.250" for a quarter note.
+pub fn format_duration_beats(beats: f32) -> String {
+    let beats = if beats.is_finite() {
+        beats.max(0.0)
+    } else {
+        0.0
+    };
+    format!("{beats:.2} beats")
+}
+
 /// Snap a beat position to a grid (`snap_beats <= 0` disables).
 pub fn snap_beat(beat: f32, snap_beats: f32) -> f32 {
     if snap_beats > 0.0 && beat.is_finite() {
@@ -276,8 +288,14 @@ pub struct PianoRollState {
     pub px_per_beat: f32,
     /// Beat at the left edge of the grid.
     pub scroll_beat: f32,
-    /// Snap grid in beats (0.25 = 16ths in 4/4); 0 disables.
+    /// Snap grid in beats (0.25 = 16ths in 4/4); 0 disables. The
+    /// caller overwrites this from the global grid every frame, so the
+    /// toolbar combo edits `snap_choice` instead (see
+    /// [`Self::effective_snap`]).
     pub snap_beats: f32,
+    /// Toolbar snap override: `None` follows `snap_beats` (global
+    /// grid), `Some(0.0)` is Off, `Some(s)` snaps to `s` beats.
+    pub snap_choice: Option<f32>,
     /// Length of newly drawn notes, in beats.
     pub note_length: f32,
     /// Velocity of newly drawn notes.
@@ -289,6 +307,24 @@ pub struct PianoRollState {
     drag: Option<(usize, bool, f32)>,
     /// Velocity-lane drag target.
     velocity_drag: Option<usize>,
+    /// Undo for the current drag/erase/velocity gesture has already
+    /// been reported; further frames report SelectionChanged (which
+    /// still writes notes back) so one drag = one undo step.
+    gesture_undo_reported: bool,
+    /// Panel closed via its Close button (caller height follows
+    /// `total_height`, so the timeline gets its space back).
+    pub closed: bool,
+    /// `set_range_around` has seeded the range once; later calls are
+    /// track switches and must not reset the user's range.
+    range_seeded: bool,
+    /// A track switch happened; restore that track's saved range on
+    /// the next `show_piano_roll` (keyed by notes fingerprint, since
+    /// the caller passes no track id).
+    pending_range_restore: bool,
+    /// Saved (low, high, row_height) per notes fingerprint.
+    range_by_notes: Vec<(u64, u8, u8, f32)>,
+    /// Last pitch auditioned during a keys-column glissando.
+    glissando_pitch: Option<u8>,
 }
 
 impl Default for PianoRollState {
@@ -301,12 +337,19 @@ impl Default for PianoRollState {
             px_per_beat: 48.0,
             scroll_beat: 0.0,
             snap_beats: 0.25,
+            snap_choice: None,
             note_length: 0.5,
             velocity: 100,
             beats_per_bar: 4,
             selected: None,
             drag: None,
             velocity_drag: None,
+            gesture_undo_reported: false,
+            closed: false,
+            range_seeded: false,
+            pending_range_restore: false,
+            range_by_notes: Vec::new(),
+            glissando_pitch: None,
         }
     }
 }
@@ -316,27 +359,147 @@ impl PianoRollState {
         (self.high_pitch.max(self.low_pitch) - self.low_pitch) as usize + 1
     }
 
+    /// Cap on panel height so Ctrl+wheel row height cannot crush the
+    /// timeline (the caller sizes the panel from `total_height`).
+    pub const MAX_PANEL_HEIGHT: f32 = 520.0;
+
+    /// Row height actually used, capped so the panel fits
+    /// [`Self::MAX_PANEL_HEIGHT`].
+    pub fn effective_row_height(&self) -> f32 {
+        let budget = Self::MAX_PANEL_HEIGHT - 26.0 - PIANO_RULER_HEIGHT - PIANO_VELOCITY_HEIGHT;
+        self.row_height
+            .clamp(6.0, 28.0)
+            .min((budget / self.row_count().max(1) as f32).max(6.0))
+    }
+
     /// Total height [`show_piano_roll`] will allocate (toolbar +
-    /// ruler + grid + velocity lane).
+    /// ruler + grid + velocity lane), capped; small when closed.
     pub fn total_height(&self) -> f32 {
-        26.0 + PIANO_RULER_HEIGHT
-            + self.row_count() as f32 * self.row_height
-            + PIANO_VELOCITY_HEIGHT
+        if self.closed {
+            return 30.0;
+        }
+        (26.0
+            + PIANO_RULER_HEIGHT
+            + self.row_count() as f32 * self.effective_row_height()
+            + PIANO_VELOCITY_HEIGHT)
+            .min(Self::MAX_PANEL_HEIGHT)
+    }
+
+    /// Snap actually applied: toolbar override if chosen, else the
+    /// caller-supplied global grid.
+    pub fn effective_snap(&self) -> f32 {
+        self.snap_choice.unwrap_or(self.snap_beats)
     }
 
     /// Centre the visible range on `pitch`, spanning `rows` rows.
+    /// The caller calls this on every track switch; only the first
+    /// call seeds the range. Later calls mark a pending restore so
+    /// each track keeps its own range (see `show_piano_roll`) and
+    /// reopen a closed panel.
     pub fn set_range_around(&mut self, pitch: u8, rows: u8) {
+        self.closed = false;
+        if self.range_seeded {
+            self.pending_range_restore = true;
+            return;
+        }
+        self.range_seeded = true;
         let rows = rows.clamp(12, 88);
         let low = (pitch as i32 - rows as i32 / 2).clamp(0, 127 - rows as i32 + 1);
         self.low_pitch = low as u8;
         self.high_pitch = (low + rows as i32 - 1) as u8;
     }
 
+    /// Force-centre the range (Fit / explicit user action), bypassing
+    /// the seed-once guard in [`Self::set_range_around`].
+    pub fn centre_range(&mut self, pitch: u8, rows: u8) {
+        self.range_seeded = false;
+        self.set_range_around(pitch, rows);
+    }
+
+    /// Scroll the visible pitch range by `delta_rows` (positive =
+    /// higher pitches), preserving the row count.
+    pub fn scroll_range(&mut self, delta_rows: i32) {
+        let rows = self.row_count() as i32;
+        let low = (self.low_pitch as i32 + delta_rows).clamp(0, (128 - rows).max(0));
+        self.low_pitch = low as u8;
+        self.high_pitch = (low + rows - 1).min(127) as u8;
+    }
+
+    /// Fit the visible range to the notes (with a small margin),
+    /// keeping at least an octave. No-op with no notes.
+    pub fn fit_to_notes(&mut self, notes: &[PianoNote]) {
+        if notes.is_empty() {
+            return;
+        }
+        let lo = notes.iter().map(|n| n.pitch).min().unwrap_or(60) as i32;
+        let hi = notes.iter().map(|n| n.pitch).max().unwrap_or(60) as i32;
+        let rows = (hi - lo + 5).clamp(12, 64);
+        self.centre_range(((lo + hi) / 2).clamp(0, 127) as u8, rows as u8);
+        // centre_range may shift at the edges; guarantee visibility.
+        if (self.low_pitch as i32) > lo {
+            self.scroll_range(lo - self.low_pitch as i32);
+        }
+        if (self.high_pitch as i32) < hi {
+            self.scroll_range(hi - self.high_pitch as i32);
+        }
+    }
+
+    fn notes_key(notes: &[PianoNote]) -> u64 {
+        // FNV-1a over note fields: identifies a track's note set well
+        // enough to restore its saved pitch range on switch-back.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            hash ^= v;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(notes.len() as u64);
+        for n in notes {
+            mix(n.beat.to_bits() as u64);
+            mix(n.pitch as u64);
+            mix(n.velocity as u64);
+            mix(n.length.to_bits() as u64);
+        }
+        hash
+    }
+
+    /// Track-switch bookkeeping called by `show_piano_roll`: restore
+    /// this note set's saved range (or fit its notes), then record
+    /// the current range against it.
+    fn sync_range_for_notes(&mut self, notes: &[PianoNote]) {
+        let key = Self::notes_key(notes);
+        if self.pending_range_restore {
+            self.pending_range_restore = false;
+            match self.range_by_notes.iter().find(|(k, ..)| *k == key) {
+                Some(&(_, low, high, row_height)) => {
+                    self.low_pitch = low;
+                    self.high_pitch = high;
+                    self.row_height = row_height;
+                }
+                None => {
+                    // New track: fit its notes so e.g. a bass line at
+                    // C2 is visible instead of an empty middle-C grid.
+                    if !notes.is_empty() {
+                        self.fit_to_notes(notes);
+                    }
+                }
+            }
+        }
+        if let Some(entry) = self.range_by_notes.iter_mut().find(|(k, ..)| *k == key) {
+            *entry = (key, self.low_pitch, self.high_pitch, self.row_height);
+        } else {
+            self.range_by_notes
+                .push((key, self.low_pitch, self.high_pitch, self.row_height));
+            if self.range_by_notes.len() > 32 {
+                self.range_by_notes.remove(0);
+            }
+        }
+    }
+
     fn clamp_view(&mut self, total_beats: f32) {
         if self.high_pitch < self.low_pitch {
             std::mem::swap(&mut self.low_pitch, &mut self.high_pitch);
         }
-        self.row_height = self.row_height.clamp(6.0, 28.0);
+        self.row_height = self.effective_row_height();
         self.px_per_beat = self.px_per_beat.clamp(4.0, 400.0);
         self.scroll_beat = self.scroll_beat.clamp(0.0, total_beats.max(0.0));
     }
@@ -376,6 +539,20 @@ impl PianoRollState {
         )
     }
 
+    /// Report a drag-gesture action: the first change of a gesture
+    /// reports the real action (caller pushes one undo snapshot);
+    /// later frames report SelectionChanged, which the caller still
+    /// writes notes back for but does not push undo for. One drag =
+    /// one undo step instead of dozens.
+    fn gesture_action(&mut self, real: PianoAction) -> PianoAction {
+        if self.gesture_undo_reported {
+            PianoAction::SelectionChanged(self.selected)
+        } else {
+            self.gesture_undo_reported = true;
+            real
+        }
+    }
+
     /// Velocity (1..=127) for a y inside the velocity lane.
     pub fn velocity_at_y(&self, y: f32, lane: egui::Rect) -> u8 {
         let frac = ((lane.bottom() - 3.0 - y) / (lane.height() - 6.0).max(1.0)).clamp(0.0, 1.0);
@@ -407,6 +584,7 @@ pub fn show_piano_roll(
     notes: &mut Vec<PianoNote>,
     total_beats: f32,
 ) -> Option<PianoAction> {
+    state.sync_range_for_notes(notes);
     state.clamp_view(total_beats);
     if let Some(sel) = state.selected {
         if sel >= notes.len() {
@@ -414,6 +592,15 @@ pub fn show_piano_roll(
         }
     }
     let mut action = None;
+    if state.closed {
+        ui.horizontal(|ui| {
+            ui.label(format!("{} Piano roll (closed)", ph::PIANO_KEYS));
+            if ui.button("Reopen").clicked() {
+                state.closed = false;
+            }
+        });
+        return None;
+    }
 
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("{} Piano roll", ph::PIANO_KEYS)).strong());
@@ -432,12 +619,14 @@ pub fn show_piano_roll(
         ui.separator();
         ui.label("Snap:");
         egui::ComboBox::from_id_salt("piano-snap")
-            .selected_text(match state.snap_beats {
-                0.0 => "Off".to_string(),
-                1.0 => "1 beat".to_string(),
-                s => format!("1/{}", (4.0 / s).round() as u32),
+            .selected_text(match state.snap_choice {
+                None => "Grid".to_string(),
+                Some(0.0) => "Off".to_string(),
+                Some(1.0) => "1 beat".to_string(),
+                Some(s) => format!("1/{}", (4.0 / s).round() as u32),
             })
             .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.snap_choice, None, "Grid (follow timeline)");
                 for (snap, label) in [
                     (0.0, "Off"),
                     (1.0, "1 beat"),
@@ -445,18 +634,43 @@ pub fn show_piano_roll(
                     (0.25, "1/16"),
                     (0.125, "1/32"),
                 ] {
-                    ui.selectable_value(&mut state.snap_beats, snap, label);
+                    ui.selectable_value(&mut state.snap_choice, Some(snap), label);
                 }
             });
         ui.label("Length:");
         ui.add(
             egui::DragValue::new(&mut state.note_length)
                 .range(0.05..=16.0)
-                .speed(0.05),
+                .speed(0.05)
+                .suffix(" beats"),
         );
         ui.label("Velocity:");
         ui.add(egui::DragValue::new(&mut state.velocity).range(1..=127));
+        if ui
+            .button("Fit notes")
+            .on_hover_text("Fit pitch range to this track's notes")
+            .clicked()
+        {
+            state.fit_to_notes(notes);
+        }
+        if ui
+            .button(ph::CARET_UP)
+            .on_hover_text("Scroll pitch range up an octave (wheel over keys scrolls)")
+            .clicked()
+        {
+            state.scroll_range(12);
+        }
+        if ui
+            .button(ph::CARET_DOWN)
+            .on_hover_text("Scroll pitch range down an octave (wheel over keys scrolls)")
+            .clicked()
+        {
+            state.scroll_range(-12);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(ph::X).on_hover_text("Close piano roll").clicked() {
+                state.closed = true;
+            }
             ui.monospace(format!(
                 "{} - {}",
                 note_name(state.low_pitch),
@@ -478,8 +692,27 @@ pub fn show_piano_roll(
     let keys_resp = ui.interact(
         layout.keys,
         ui.id().with("piano-keys"),
-        egui::Sense::click(),
+        egui::Sense::click_and_drag(),
     );
+    // Vertical pitch scrollbar on the grid's right edge.
+    let scrollbar_rect = egui::Rect::from_min_max(
+        egui::pos2(layout.grid.right() - 12.0, layout.grid.top()),
+        layout.grid.right_bottom(),
+    );
+    let scrollbar_resp = ui.interact(
+        scrollbar_rect,
+        ui.id().with("piano-pitch-scrollbar"),
+        egui::Sense::click_and_drag(),
+    );
+    if scrollbar_resp.dragged() || scrollbar_resp.clicked() {
+        if let Some(pos) = scrollbar_resp.interact_pointer_pos() {
+            // Top of track = highest pitches.
+            let rows = state.row_count() as i32;
+            let frac = ((pos.y - scrollbar_rect.top()) / scrollbar_rect.height()).clamp(0.0, 1.0);
+            let low = ((1.0 - frac) * (128 - rows).max(0) as f32).round() as i32;
+            state.scroll_range(low - state.low_pitch as i32);
+        }
+    }
     let vel_resp = ui.interact(
         layout.velocity,
         ui.id().with("piano-velocity"),
@@ -506,19 +739,95 @@ pub fn show_piano_roll(
         }
     }
 
-    // Keys column: click auditions the pitch.
-    if keys_resp.clicked() {
+    // Keys column: wheel scrolls the pitch range; click/drag
+    // auditions (glissando across keys).
+    if keys_resp.hovered() {
+        let delta = ui.input(|i| i.smooth_scroll_delta.y);
+        if delta != 0.0 {
+            state.scroll_range((delta / 12.0).round() as i32);
+        }
+    }
+    if keys_resp.clicked() || keys_resp.dragged() {
         if let Some(pos) = keys_resp.interact_pointer_pos() {
-            action = Some(PianoAction::AuditionPitch(
-                state.pitch_at_y(pos.y, layout.grid),
-            ));
+            let pitch = state.pitch_at_y(pos.y, layout.grid);
+            if keys_resp.clicked() || state.glissando_pitch != Some(pitch) {
+                state.glissando_pitch = Some(pitch);
+                action = Some(PianoAction::AuditionPitch(pitch));
+            }
+        }
+    }
+    if keys_resp.drag_stopped() {
+        state.glissando_pitch = None;
+    }
+
+    // Keyboard for the selected note while hovering the grid:
+    // Delete removes, arrows nudge (Shift = octave / bar).
+    if grid_resp.hovered() && !ui.ctx().egui_wants_keyboard_input() {
+        let keys: Vec<(egui::Key, egui::Modifiers)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (key, modifiers) in keys {
+            let Some(index) = state.selected.filter(|i| *i < notes.len()) else {
+                break;
+            };
+            match key {
+                egui::Key::Delete | egui::Key::Backspace => {
+                    let note = notes.remove(index);
+                    state.selected = None;
+                    action = Some(PianoAction::NoteDeleted { index, note });
+                }
+                egui::Key::ArrowLeft | egui::Key::ArrowRight => {
+                    let step = if modifiers.shift {
+                        state.beats_per_bar.max(1) as f32
+                    } else if state.effective_snap() > 0.0 {
+                        state.effective_snap()
+                    } else {
+                        0.25
+                    };
+                    let dir = if key == egui::Key::ArrowRight {
+                        step
+                    } else {
+                        -step
+                    };
+                    let note = &mut notes[index];
+                    note.beat = (note.beat + dir).clamp(0.0, (total_beats - note.length).max(0.0));
+                    action = Some(PianoAction::NoteMoved { index, note: *note });
+                }
+                egui::Key::ArrowUp | egui::Key::ArrowDown => {
+                    let step = if modifiers.shift { 12 } else { 1 };
+                    let dir = if key == egui::Key::ArrowUp {
+                        step
+                    } else {
+                        -step
+                    };
+                    let note = &mut notes[index];
+                    note.pitch = (note.pitch as i32 + dir).clamp(0, 127) as u8;
+                    action = Some(PianoAction::NoteMoved { index, note: *note });
+                }
+                _ => {}
+            }
         }
     }
 
-    // Grid editing.
-    if let Some(pos) = grid_resp.interact_pointer_pos() {
+    // Grid editing (not when the pitch scrollbar owns the pointer).
+    if let Some(pos) = grid_resp
+        .interact_pointer_pos()
+        .filter(|pos| pos.x < layout.grid.right() - 12.0)
+    {
         let hit = piano_hit_note(state, notes, layout.grid, pos);
         if grid_resp.drag_started() {
+            state.gesture_undo_reported = false;
             if let Some(index) = hit {
                 if state.tool != PianoTool::Erase {
                     let note = notes[index];
@@ -538,7 +847,8 @@ pub fn show_piano_roll(
                     if let Some(index) = hit {
                         let note = notes.remove(index);
                         state.selected = None;
-                        action = Some(PianoAction::NoteDeleted { index, note });
+                        action =
+                            Some(state.gesture_action(PianoAction::NoteDeleted { index, note }));
                     }
                 }
                 _ => {
@@ -547,18 +857,24 @@ pub fn show_piano_roll(
                             if resize {
                                 let end = snap_beat(
                                     state.beat_at_x(pos.x, layout.grid),
-                                    state.snap_beats,
+                                    state.effective_snap(),
                                 );
                                 note.length = (end - note.beat).clamp(0.05, total_beats);
-                                action = Some(PianoAction::NoteResized { index, note: *note });
+                                let note = *note;
+                                action = Some(
+                                    state.gesture_action(PianoAction::NoteResized { index, note }),
+                                );
                             } else {
                                 note.beat = snap_beat(
                                     state.beat_at_x(pos.x, layout.grid) - grab_offset,
-                                    state.snap_beats,
+                                    state.effective_snap(),
                                 )
                                 .clamp(0.0, (total_beats - note.length).max(0.0));
                                 note.pitch = state.pitch_at_y(pos.y, layout.grid);
-                                action = Some(PianoAction::NoteMoved { index, note: *note });
+                                let note = *note;
+                                action = Some(
+                                    state.gesture_action(PianoAction::NoteMoved { index, note }),
+                                );
                             }
                         }
                     }
@@ -567,6 +883,7 @@ pub fn show_piano_roll(
         }
         if grid_resp.drag_stopped() {
             state.drag = None;
+            state.gesture_undo_reported = false;
         }
         if grid_resp.double_clicked() && state.tool == PianoTool::Select {
             if let Some(index) = hit {
@@ -581,19 +898,30 @@ pub fn show_piano_roll(
                     state.selected = None;
                     action = Some(PianoAction::NoteDeleted { index, note });
                 }
-                (PianoTool::Draw, None) => {
+                (PianoTool::Draw, _) => {
                     let note = PianoNote {
-                        beat: snap_beat(state.beat_at_x(pos.x, layout.grid), state.snap_beats)
-                            .clamp(0.0, total_beats),
+                        beat: snap_beat(
+                            state.beat_at_x(pos.x, layout.grid),
+                            state.effective_snap(),
+                        )
+                        .clamp(0.0, (total_beats - state.note_length).max(0.0)),
                         pitch: state.pitch_at_y(pos.y, layout.grid),
                         velocity: state.velocity,
                         length: state.note_length,
                     }
                     .normalized();
-                    notes.push(note);
-                    let index = notes.len() - 1;
-                    state.selected = Some(index);
-                    action = Some(PianoAction::NoteAdded { index, note });
+                    if let Some(index) = notes
+                        .iter()
+                        .position(|n| n.pitch == note.pitch && (n.beat - note.beat).abs() < 1e-4)
+                    {
+                        state.selected = Some(index);
+                        action = Some(PianoAction::SelectionChanged(Some(index)));
+                    } else {
+                        notes.push(note);
+                        let index = notes.len() - 1;
+                        state.selected = Some(index);
+                        action = Some(PianoAction::NoteAdded { index, note });
+                    }
                 }
                 (_, hit) => {
                     if state.selected != hit {
@@ -606,6 +934,9 @@ pub fn show_piano_roll(
     }
 
     // Velocity lane: drag a stem to set that note's velocity.
+    if vel_resp.drag_started() {
+        state.gesture_undo_reported = false;
+    }
     if vel_resp.drag_started() || vel_resp.clicked() {
         if let Some(pos) = vel_resp.interact_pointer_pos() {
             let beat = state.beat_at_x(pos.x, layout.grid);
@@ -619,8 +950,7 @@ pub fn show_piano_roll(
                         .partial_cmp(&(b.1.beat - beat).abs())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .map(|(i, _)| i)
-                .or(state.selected.filter(|i| *i < notes.len()));
+                .map(|(i, _)| i);
         }
     }
     if vel_resp.dragged() || vel_resp.clicked() {
@@ -628,15 +958,15 @@ pub fn show_piano_roll(
             if let Some(note) = notes.get_mut(index) {
                 note.velocity = state.velocity_at_y(pos.y, layout.velocity);
                 state.selected = Some(index);
-                action = Some(PianoAction::VelocityChanged {
-                    index,
-                    velocity: note.velocity,
-                });
+                let velocity = note.velocity;
+                action =
+                    Some(state.gesture_action(PianoAction::VelocityChanged { index, velocity }));
             }
         }
     }
     if vel_resp.drag_stopped() {
         state.velocity_drag = None;
+        state.gesture_undo_reported = false;
     }
 
     // ---- Painting -------------------------------------------------
@@ -785,6 +1115,21 @@ pub fn show_piano_roll(
         egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xA0))),
         egui::StrokeKind::Inside,
     );
+    // Pitch scrollbar: thumb = visible range within 0..=127.
+    {
+        let track = egui::Rect::from_min_max(
+            egui::pos2(layout.grid.right() - 12.0, layout.grid.top()),
+            layout.grid.right_bottom(),
+        );
+        painter.rect_filled(track, 0.0, remap(egui::Color32::from_gray(0xE8)));
+        let frac_h = state.row_count() as f32 / 128.0;
+        let frac_top = 1.0 - (state.high_pitch as f32 + 1.0) / 128.0;
+        let thumb = egui::Rect::from_min_size(
+            egui::pos2(track.left() + 1.0, track.top() + frac_top * track.height()),
+            egui::vec2(10.0, (frac_h * track.height()).max(16.0)),
+        );
+        painter.rect_filled(thumb, 2.0, remap(egui::Color32::from_gray(0xB0)));
+    }
 
     // Velocity lane: scale labels left, red stems (reference 16).
     let lane = layout.velocity;
@@ -923,9 +1268,19 @@ impl StepDivision {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepEntry {
     pub note: PianoNote,
-    /// MIDI channel 1..=16.
+    /// MIDI channel 0..=15 (displayed 1..=16). Stored 0-based to
+    /// match the track's `midi_channel`, which the caller assigns
+    /// directly from this field — 1-based storage played everything
+    /// one channel high.
     pub channel: u8,
     pub off_velocity: u8,
+}
+
+impl StepEntry {
+    /// Channel as shown to the user, 1..=16.
+    pub fn channel_display(&self) -> u8 {
+        self.channel.min(15) + 1
+    }
 }
 
 /// What [`show_step_record`] / [`StepRecordState::handle_key`] ask
@@ -1002,7 +1357,7 @@ pub struct StepRecordState {
     pub velocity: u8,
     /// Note-off velocity recorded with entries.
     pub off_velocity: u8,
-    /// MIDI channel 1..=16 recorded with entries.
+    /// MIDI channel 0..=15 recorded with entries (displayed +1).
     pub channel: u8,
     /// Advance `current_beat` after inserting a note.
     pub auto_advance: bool,
@@ -1013,6 +1368,13 @@ pub struct StepRecordState {
     pub entries: Vec<StepEntry>,
     /// Selected table row, if any.
     pub selected: Option<usize>,
+    /// Track name pinned when the dialog first showed; a change
+    /// mid-entry requires confirmation before OK commits elsewhere.
+    pinned_track: Option<String>,
+    /// Cancel/Clear/target-change two-click confirmations.
+    confirm_discard: bool,
+    confirm_clear: bool,
+    confirm_target_change: bool,
 }
 
 impl Default for StepRecordState {
@@ -1026,12 +1388,16 @@ impl Default for StepRecordState {
             pitch: 60,
             velocity: 64,
             off_velocity: 0,
-            channel: 1,
+            channel: 0,
             auto_advance: true,
             beats_per_bar: 4,
             base_pitch: 60,
             entries: Vec::new(),
             selected: None,
+            pinned_track: None,
+            confirm_discard: false,
+            confirm_clear: false,
+            confirm_target_change: false,
         }
     }
 }
@@ -1065,10 +1431,12 @@ impl StepRecordState {
         .normalized();
         self.entries.push(StepEntry {
             note,
-            channel: self.channel.clamp(1, 16),
+            channel: self.channel.min(15),
             off_velocity: self.off_velocity,
         });
         self.selected = Some(self.entries.len() - 1);
+        self.confirm_discard = false;
+        self.confirm_clear = false;
         if self.auto_advance {
             self.current_beat += self.step_size.beats();
         }
@@ -1115,6 +1483,16 @@ impl StepRecordState {
     pub fn clear_all(&mut self) {
         self.entries.clear();
         self.selected = None;
+        self.confirm_clear = false;
+        self.confirm_discard = false;
+    }
+
+    /// Distinct entry channels (0-based), sorted.
+    pub fn entry_channels(&self) -> Vec<u8> {
+        let mut channels: Vec<u8> = self.entries.iter().map(|e| e.channel.min(15)).collect();
+        channels.sort_unstable();
+        channels.dedup();
+        channels
     }
 
     /// Feed a live MIDI note-on: inserts it (and advances) like
@@ -1146,6 +1524,16 @@ impl StepRecordState {
             return Some(StepRecordAction::Inserted(note));
         }
         match key {
+            egui::Key::Escape => {
+                if self.entries.is_empty() || self.confirm_discard {
+                    Some(StepRecordAction::Cancelled)
+                } else {
+                    // First Esc arms the discard confirmation (the
+                    // dialog shows it); second Esc discards.
+                    self.confirm_discard = true;
+                    Some(StepRecordAction::EntriesChanged)
+                }
+            }
             egui::Key::Enter => Some(StepRecordAction::Inserted(self.insert_note())),
             egui::Key::Space => {
                 let (beat, length) = self.insert_rest();
@@ -1184,13 +1572,13 @@ impl StepRecordState {
 }
 
 /// Step-recording dialog body (reference 18). The caller owns the
-/// window; `track_name` and `input_port` are display labels (the
-/// caller maps them to its track/port selection). Entries accumulate
-/// in the state; OK reports them as
-/// [`StepRecordAction::Committed`] for the caller to merge into the
-/// track. Keyboard entry is routed by the caller through
-/// [`StepRecordState::handle_key`], live MIDI through
-/// [`StepRecordState::midi_note_input`].
+/// window; `track_name` and `input_port` are display labels. Entries
+/// accumulate in the state; OK reports them as
+/// [`StepRecordAction::Committed`]. The target track is pinned on
+/// first show: if the caller later passes a different track name,
+/// OK requires confirmation. Cancel/Clear with entries require a
+/// second confirming click. Keyboard entry is routed by the caller
+/// through [`StepRecordState::handle_key`].
 pub fn show_step_record(
     ui: &mut egui::Ui,
     state: &mut StepRecordState,
@@ -1198,6 +1586,16 @@ pub fn show_step_record(
     input_port: &str,
 ) -> Option<StepRecordAction> {
     let mut action = None;
+    if state.pinned_track.is_none() {
+        state.pinned_track = Some(track_name.to_string());
+    }
+    let pinned = state.pinned_track.clone().unwrap_or_default();
+    let target_changed = pinned != track_name;
+    if target_changed && state.entries.is_empty() {
+        // Nothing entered yet: follow the new track silently.
+        state.pinned_track = Some(track_name.to_string());
+    }
+    let target_changed = state.pinned_track.as_deref() != Some(track_name);
 
     ui.horizontal(|ui| {
         ui.label("Track:");
@@ -1206,6 +1604,18 @@ pub fn show_step_record(
         ui.label("Input port:");
         ui.monospace(input_port);
     });
+    ui.weak(
+        "OK commits to this track if it is a MIDI track; otherwise OK creates a new MIDI track.",
+    );
+    if target_changed {
+        ui.colored_label(
+            egui::Color32::from_rgb(0xB0, 0x5A, 0x00),
+            format!(
+                "Track changed from {pinned} to {track_name} while entering. \
+                 OK will ask before committing to the new target."
+            ),
+        );
+    }
     ui.horizontal(|ui| {
         ui.label("Step size:");
         egui::ComboBox::from_id_salt("step-size")
@@ -1236,7 +1646,18 @@ pub fn show_step_record(
             state.step_by(1);
         }
         ui.label("Channel:");
-        ui.add(egui::DragValue::new(&mut state.channel).range(1..=16));
+        // Stored 0-based, displayed 1..=16.
+        ui.add(
+            egui::DragValue::new(&mut state.channel)
+                .range(0..=15)
+                .custom_formatter(|v, _| format!("{}", v as i32 + 1))
+                .custom_parser(|text| {
+                    text.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .map(|v| (v - 1.0).clamp(0.0, 15.0))
+                }),
+        );
         ui.label("Note:");
         ui.add(egui::DragValue::new(&mut state.pitch).range(0..=127));
         ui.label(format!("({})", note_name(state.pitch)));
@@ -1247,7 +1668,11 @@ pub fn show_step_record(
         ui.label("Off velocity:");
         ui.add(egui::DragValue::new(&mut state.off_velocity).range(0..=127));
         ui.label("Duration:");
-        ui.monospace(format_mbt(state.duration.beats(), state.beats_per_bar));
+        ui.monospace(format!(
+            "{} ({})",
+            state.duration.label(),
+            format_duration_beats(state.duration.beats())
+        ));
         if ui.button("Insert").clicked() {
             action = Some(StepRecordAction::Inserted(state.insert_note()));
         }
@@ -1257,45 +1682,64 @@ pub fn show_step_record(
         }
     });
 
-    ui.separator();
-    // Entered-notes table (reference columns).
-    egui::Grid::new("step-entries-header")
-        .num_columns(6)
-        .striped(true)
-        .show(ui, |ui| {
-            for heading in [
-                "M.B.T",
-                "Channel",
-                "Note",
-                "On Velocity",
-                "Off Velocity",
-                "Duration",
-            ] {
-                ui.label(egui::RichText::new(heading).strong());
+    // Keyboard entry must be discoverable, with its base pitch and a
+    // way to take focus back from the fields above.
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(format!(
+            "Computer keyboard: Z row from {} (Q row an octave up), Space = rest, \
+             Enter = insert, Backspace = delete last, Left/Right = step, \
+             Up/Down = pitch, PageUp/PageDown = base octave (now {}), Esc = cancel.",
+            note_name(state.base_pitch),
+            note_name(state.base_pitch)
+        ));
+        if ui
+            .button("Use keyboard entry")
+            .on_hover_text("Release field focus so piano keys enter notes")
+            .clicked()
+        {
+            if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                ui.ctx().memory_mut(|m| m.surrender_focus(focused));
             }
-            ui.end_row();
-        });
+        }
+    });
+    if ui.ctx().egui_wants_keyboard_input() {
+        ui.weak("A field has keyboard focus: piano keys are paused until you click \"Use keyboard entry\" or click outside the field.");
+    }
+
+    ui.separator();
+    // Entered-notes table: one grid so header and rows align; whole
+    // row clickable; durations shown as durations.
     egui::ScrollArea::vertical()
-        .max_height(160.0)
+        .max_height(190.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             egui::Grid::new("step-entries")
                 .num_columns(6)
                 .striped(true)
                 .show(ui, |ui| {
+                    for heading in [
+                        "M.B.T",
+                        "Channel",
+                        "Note",
+                        "On Velocity",
+                        "Off Velocity",
+                        "Duration",
+                    ] {
+                        ui.label(egui::RichText::new(heading).strong());
+                    }
+                    ui.end_row();
                     for (index, entry) in state.entries.iter().enumerate() {
                         let selected = state.selected == Some(index);
                         let cells = [
                             format_mbt(entry.note.beat, state.beats_per_bar),
-                            entry.channel.to_string(),
+                            entry.channel_display().to_string(),
                             format!("{} ({})", entry.note.pitch, note_name(entry.note.pitch)),
                             entry.note.velocity.to_string(),
                             entry.off_velocity.to_string(),
-                            format_mbt(entry.note.length, state.beats_per_bar),
+                            format_duration_beats(entry.note.length),
                         ];
-                        for (col, cell) in cells.into_iter().enumerate() {
-                            let response = ui.selectable_label(selected, cell);
-                            if col == 0 && response.clicked() {
+                        for cell in cells {
+                            if ui.selectable_label(selected, cell).clicked() {
                                 state.selected = Some(index);
                             }
                         }
@@ -1307,10 +1751,53 @@ pub fn show_step_record(
             }
         });
 
+    let channels = state.entry_channels();
+    if channels.len() > 1 {
+        let shown: Vec<String> = channels.iter().map(|c| (c + 1).to_string()).collect();
+        ui.colored_label(
+            egui::Color32::from_rgb(0xB0, 0x5A, 0x00),
+            format!(
+                "Entries span channels {}; a track has one channel, so OK applies the last entry's channel ({}) to the whole track. Per-note channel/off-velocity are not stored yet.",
+                shown.join(", "),
+                state.entries.last().map(|e| e.channel_display()).unwrap_or(1)
+            ),
+        );
+    } else if state.entries.iter().any(|e| e.off_velocity != 0) {
+        ui.weak("Off-velocity is shown here but not stored per note yet.");
+    }
+    if state.confirm_discard {
+        ui.colored_label(
+            egui::Color32::from_rgb(0xB0, 0x00, 0x00),
+            format!(
+                "Discard {} entered note(s)? Click Cancel again (or Esc) to discard, or keep entering to stay.",
+                state.entries.len()
+            ),
+        );
+    }
+    if state.confirm_target_change {
+        ui.colored_label(
+            egui::Color32::from_rgb(0xB0, 0x00, 0x00),
+            format!("Commit to {track_name} instead of {pinned}? Click OK again to confirm."),
+        );
+    }
+
+    // Footer left-to-right (tab order = visual order).
     ui.horizontal(|ui| {
-        if ui.button("Clear All").clicked() {
-            state.clear_all();
-            action = Some(StepRecordAction::EntriesChanged);
+        let clear_label = if state.confirm_clear {
+            "Clear All — sure?"
+        } else {
+            "Clear All"
+        };
+        if ui
+            .add_enabled(!state.entries.is_empty(), egui::Button::new(clear_label))
+            .clicked()
+        {
+            if state.confirm_clear {
+                state.clear_all();
+                action = Some(StepRecordAction::EntriesChanged);
+            } else {
+                state.confirm_clear = true;
+            }
         }
         let delete = ui.add_enabled(
             state.selected.is_some_and(|i| i < state.entries.len()),
@@ -1319,14 +1806,40 @@ pub fn show_step_record(
         if delete.clicked() && state.delete_selected().is_some() {
             action = Some(StepRecordAction::EntriesChanged);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Cancel").clicked() {
+        let spacer = (ui.available_width() - 190.0).max(0.0);
+        ui.add_space(spacer);
+        let cancel_label = if state.confirm_discard {
+            "Discard notes"
+        } else {
+            "Cancel"
+        };
+        if ui.button(cancel_label).clicked() {
+            if state.entries.is_empty() || state.confirm_discard {
                 action = Some(StepRecordAction::Cancelled);
+            } else {
+                state.confirm_discard = true;
             }
-            if ui.button("OK").clicked() {
+        }
+        let ok_label = if state.confirm_target_change {
+            "OK — new target"
+        } else {
+            "OK"
+        };
+        if ui
+            .add_enabled(!state.entries.is_empty(), egui::Button::new(ok_label))
+            .on_hover_text(if state.entries.is_empty() {
+                "Enter at least one note first"
+            } else {
+                "Commit entered notes"
+            })
+            .clicked()
+        {
+            if target_changed && !state.confirm_target_change {
+                state.confirm_target_change = true;
+            } else {
                 action = Some(StepRecordAction::Committed(state.entries.clone()));
             }
-        });
+        }
     });
 
     action
@@ -1494,7 +2007,8 @@ mod tests {
         );
         assert_eq!(state.current_beat, 5.0, "auto-advance by step size");
         assert_eq!(state.entries.len(), 1);
-        assert_eq!(state.entries[0].channel, 1);
+        assert_eq!(state.entries[0].channel, 0, "stored 0-based");
+        assert_eq!(state.entries[0].channel_display(), 1);
 
         // Step size and duration are independent.
         state.step_size = StepDivision::Eighth;
@@ -1531,6 +2045,116 @@ mod tests {
         state.current_beat = 0.25;
         state.step_by(-4);
         assert_eq!(state.current_beat, 0.0);
+    }
+
+    #[test]
+    fn piano_snap_choice_survives_caller_overwrite() {
+        let mut state = PianoRollState {
+            snap_beats: 0.25,
+            ..PianoRollState::default()
+        };
+        assert_eq!(state.effective_snap(), 0.25, "follows grid by default");
+        state.snap_choice = Some(0.0);
+        state.snap_beats = 1.0; // caller overwrites from global grid
+        assert_eq!(state.effective_snap(), 0.0, "Off sticks");
+        state.snap_choice = Some(0.125);
+        state.snap_beats = 0.5;
+        assert_eq!(state.effective_snap(), 0.125, "1/32 sticks");
+    }
+
+    #[test]
+    fn piano_range_scroll_fit_persist_and_cap() {
+        let mut state = PianoRollState::default();
+        state.set_range_around(60, 24);
+        let (low, high) = (state.low_pitch, state.high_pitch);
+        // Track switch must not reset the range.
+        state.set_range_around(60, 24);
+        assert_eq!((state.low_pitch, state.high_pitch), (low, high));
+        // Scroll preserves row count and clamps.
+        state.scroll_range(-12);
+        assert_eq!(state.low_pitch, low - 12);
+        state.scroll_range(-1000);
+        assert_eq!(state.low_pitch, 0);
+        state.scroll_range(1000);
+        assert_eq!(state.high_pitch, 127);
+        // Fit makes a bass line visible.
+        let bass = vec![PianoNote::new(0.0, 36), PianoNote::new(1.0, 41)];
+        state.fit_to_notes(&bass);
+        assert!(state.low_pitch <= 36 && state.high_pitch >= 41);
+        // Per-track restore via notes fingerprint.
+        let mut state = PianoRollState::default();
+        state.set_range_around(60, 24);
+        let track_a = vec![PianoNote::new(0.0, 60)];
+        state.sync_range_for_notes(&track_a);
+        state.scroll_range(-12);
+        state.sync_range_for_notes(&track_a);
+        let a_low = state.low_pitch;
+        state.set_range_around(60, 24); // switch to bass track
+        state.sync_range_for_notes(&bass);
+        assert!(
+            state.low_pitch <= 36,
+            "bass fitted, got {}",
+            state.low_pitch
+        );
+        state.set_range_around(60, 24); // switch back
+        state.sync_range_for_notes(&track_a);
+        assert_eq!(state.low_pitch, a_low, "track A range restored");
+        // Panel height capped even at max row height; closed is small.
+        state.row_height = 28.0;
+        assert!(state.total_height() <= PianoRollState::MAX_PANEL_HEIGHT);
+        state.closed = true;
+        assert!(state.total_height() < 40.0);
+        state.set_range_around(60, 24);
+        assert!(!state.closed, "track switch reopens");
+    }
+
+    #[test]
+    fn piano_gesture_coalesces_undo() {
+        let mut state = PianoRollState {
+            selected: Some(0),
+            ..PianoRollState::default()
+        };
+        let moved = PianoAction::NoteMoved {
+            index: 0,
+            note: PianoNote::new(1.0, 60),
+        };
+        assert_eq!(state.gesture_action(moved), moved, "first reports real");
+        assert_eq!(
+            state.gesture_action(moved),
+            PianoAction::SelectionChanged(Some(0)),
+            "later frames write back without undo"
+        );
+    }
+
+    #[test]
+    fn step_channel_zero_based_and_escape_confirm() {
+        let mut state = StepRecordState::new(0.0);
+        assert_eq!(state.channel, 0);
+        state.channel = 15;
+        state.insert_note();
+        assert_eq!(state.entries[0].channel, 15);
+        assert_eq!(state.entries[0].channel_display(), 16);
+        state.channel = 2;
+        state.insert_note();
+        assert_eq!(state.entry_channels(), vec![2, 15]);
+        // First Esc arms confirmation, second cancels.
+        let none = egui::Modifiers::NONE;
+        assert_eq!(
+            state.handle_key(egui::Key::Escape, none),
+            Some(StepRecordAction::EntriesChanged)
+        );
+        assert_eq!(
+            state.handle_key(egui::Key::Escape, none),
+            Some(StepRecordAction::Cancelled)
+        );
+        // Empty: Esc cancels immediately.
+        let mut empty = StepRecordState::new(0.0);
+        assert_eq!(
+            empty.handle_key(egui::Key::Escape, none),
+            Some(StepRecordAction::Cancelled)
+        );
+        assert_eq!(format_duration_beats(0.25), "0.25 beats");
+        assert_eq!(format_duration_beats(1.0), "1.00 beats");
     }
 
     #[test]

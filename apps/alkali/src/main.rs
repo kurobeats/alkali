@@ -566,8 +566,12 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
         .iter()
         .flat_map(|tr| tr.events.iter().map(|e| e.position_beats + e.length_beats))
         .fold(0.0f64, f64::max);
+    if !proj.tempo_bpm.is_finite() || proj.tempo_bpm <= 0.0 {
+        return Err(format!("invalid project tempo: {}", proj.tempo_bpm));
+    }
     let frames = (total_beats * 60.0 / proj.tempo_bpm * SR as f64) as usize;
     let mut mix = vec![0.0f32; frames * 2];
+    let mut missing: Vec<String> = Vec::new();
     for track in &proj.tracks {
         let Some(media) = &track.media_path else {
             continue;
@@ -578,7 +582,7 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
             .unwrap_or_default();
         let file = dir.join(&name);
         let Ok(wav_bytes) = std::fs::read(&file) else {
-            eprintln!("missing media: {name}");
+            missing.push(name.clone());
             continue;
         };
         if name.to_lowercase().ends_with(".mid") {
@@ -663,6 +667,13 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
         loop_meta: None,
     };
     std::fs::write(out, write_wav(&wav)).map_err(|e| format!("could not write {out}: {e}"))?;
+    if !missing.is_empty() {
+        return Err(format!(
+            "Rendered {out} WITHOUT {} missing media file(s): {}",
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
     Ok(format!(
         "Rendered {out}: {:.0} BPM, {total_beats:.0} beats, {:.1}s",
         proj.tempo_bpm,
@@ -670,9 +681,14 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
     ))
 }
 
+const USAGE: &str = "Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]\n  alkali import-legacy <project-file>\n  alkali render-legacy <project-file> [out.wav]";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("--help") | Some("-h") | Some("help") => {
+            println!("{USAGE}");
+        }
         Some("demo") => {
             let out = args.get(2).map(String::as_str).unwrap_or("alkali-demo.wav");
             let bpm = match args.get(3) {
@@ -711,6 +727,10 @@ fn main() {
             }
         }
         Some("info") => {
+            if args.get(2).is_none() {
+                eprintln!("usage: alkali info <file.wav>");
+                std::process::exit(2);
+            }
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match read_wav_file(path) {
                 Ok(wav) => {
@@ -740,6 +760,10 @@ fn main() {
             }
         }
         Some("beatmap") => {
+            if args.get(2).is_none() {
+                eprintln!("usage: alkali beatmap <file.wav>");
+                std::process::exit(2);
+            }
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match read_wav_file(path) {
                 Ok(wav) => {
@@ -803,6 +827,10 @@ fn main() {
             }
         }
         Some("import-legacy") => {
+            if args.get(2).is_none() {
+                eprintln!("usage: alkali import-legacy <project-file>");
+                std::process::exit(2);
+            }
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match import_legacy_report(path) {
                 Ok((report, _)) => print!("{report}"),
@@ -813,6 +841,10 @@ fn main() {
             }
         }
         Some("convert") => {
+            if args.get(3).is_none() {
+                eprintln!("usage: alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]");
+                std::process::exit(2);
+            }
             let inp = args.get(2).map(String::as_str).unwrap_or("");
             let outp = args.get(3).map(String::as_str).unwrap_or("");
             let bitrate = args
@@ -828,6 +860,10 @@ fn main() {
             }
         }
         Some("render-legacy") => {
+            if args.get(2).is_none() {
+                eprintln!("usage: alkali render-legacy <project-file> [out.wav]");
+                std::process::exit(2);
+            }
             let path = args.get(2).map(String::as_str).unwrap_or("");
             let out = args
                 .get(3)
@@ -842,7 +878,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]\n  alkali import-legacy <project-file>\n  alkali render-legacy <project-file> [out.wav]");
+            eprintln!("unknown command\n{USAGE}");
             std::process::exit(1);
         }
     }

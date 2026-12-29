@@ -248,8 +248,27 @@ pub fn show_drop_choice(ctx: &egui::Context, state: &mut DropChoiceState) -> Opt
         }
     });
 
+    let is_midi_file = {
+        let lower = state.path.to_string_lossy().to_lowercase();
+        lower.ends_with(".mid") || lower.ends_with(".midi")
+    };
+    let valid = |kind: DropType| {
+        if is_midi_file {
+            kind == DropType::Midi
+        } else {
+            kind != DropType::Midi
+        }
+    };
+    if chosen.is_some_and(|k| !valid(k)) {
+        chosen = None;
+    }
+    let screen = ctx.content_rect();
+    let pos = egui::pos2(
+        state.pos.x.min(screen.right() - 226.0).max(screen.left()),
+        state.pos.y.min(screen.bottom() - 150.0).max(screen.top()),
+    );
     let response = egui::Area::new(egui::Id::new("explorer-drop-choice"))
-        .fixed_pos(state.pos)
+        .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             style_ui(ui);
@@ -273,7 +292,7 @@ pub fn show_drop_choice(ctx: &egui::Context, state: &mut DropChoiceState) -> Opt
                             palette().face
                         })
                         .min_size(egui::vec2(198.0, 22.0));
-                    let resp = ui.add(button);
+                    let resp = ui.add_enabled(valid(kind), button);
                     if resp.hovered() {
                         state.highlighted = Some(kind);
                     }
@@ -467,6 +486,10 @@ pub fn show_delete_confirm(
     }
     let mut action: Option<ExplorerAction> = None;
     let mut open = true;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.open = false;
+        return Some(ExplorerAction::Cancelled);
+    }
     egui::Window::new("Confirm File Delete")
         .open(&mut open)
         .collapsible(false)
@@ -493,6 +516,17 @@ pub fn show_delete_confirm(
             ui.weak("This permanently deletes the file from disk.");
             ui.separator();
             ui.horizontal(|ui| {
+                // Cancel first: it is the safe default / first tab stop.
+                let cancel_resp = dialog_button(ui, "Cancel");
+                if !ui.ctx().egui_wants_keyboard_input() {
+                    // keep focus handling simple: Enter = Cancel
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        action = Some(ExplorerAction::Cancelled);
+                    }
+                }
+                if cancel_resp.clicked() {
+                    action = Some(ExplorerAction::Cancelled);
+                }
                 if dialog_button(ui, &format!("{} Delete", ph::TRASH)).clicked() {
                     action = Some(match delete_file(&state.path) {
                         Ok(()) => ExplorerAction::Deleted(state.path.clone()),
@@ -501,9 +535,6 @@ pub fn show_delete_confirm(
                             error: e.to_string(),
                         },
                     });
-                }
-                if dialog_button(ui, "Cancel").clicked() {
-                    action = Some(ExplorerAction::Cancelled);
                 }
             });
         });
@@ -556,6 +587,10 @@ pub fn show_rename(ctx: &egui::Context, state: &mut RenameState) -> Option<Explo
     let mut action: Option<ExplorerAction> = None;
     let mut open = true;
     let mut confirm = false;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.open = false;
+        return Some(ExplorerAction::Cancelled);
+    }
     egui::Window::new("Rename")
         .open(&mut open)
         .collapsible(false)
