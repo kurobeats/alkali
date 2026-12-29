@@ -13014,8 +13014,7 @@ pub fn run() -> eframe::Result<()> {
                 if prefs.open_last_project {
                     if let Some(last) = app.ext.recent.first().cloned() {
                         if std::path::Path::new(&last).exists() {
-                            app.project_path = last;
-                            app.load();
+                            app.open_project_path(last);
                         }
                     }
                 }
