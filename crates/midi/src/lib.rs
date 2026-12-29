@@ -8,6 +8,8 @@ pub struct Note {
     pub pitch: u8,
     pub velocity: u8,
     pub channel: u8,
+    /// Note-off (release) velocity 0..=127; 0 when unknown.
+    pub off_velocity: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +115,7 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                             pitch: n,
                             velocity: v,
                             channel: c,
+                            off_velocity: vel.min(127),
                         });
                     }
                 }

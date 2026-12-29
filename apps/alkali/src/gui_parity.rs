@@ -479,6 +479,19 @@ pub fn context_menu_items_enabled(
     items: &[(&str, &str)],
     enabled: &[bool],
 ) -> Option<usize> {
+    context_menu_items_dynamic(ui, items, enabled, &|_, fallback| fallback.to_string())
+}
+
+/// Like [`context_menu_items_enabled`], but each item's shortcut
+/// label is resolved by `shortcut_for(label, reference_fallback)` so
+/// menus reflect the user's current key bindings instead of the
+/// hardcoded reference labels in the item tables.
+pub fn context_menu_items_dynamic(
+    ui: &mut egui::Ui,
+    items: &[(&str, &str)],
+    enabled: &[bool],
+    shortcut_for: &dyn Fn(&str, &str) -> String,
+) -> Option<usize> {
     let mut clicked = None;
     ui.spacing_mut().item_spacing.y = 0.0;
     for (i, (label, shortcut)) in items.iter().enumerate() {
@@ -508,8 +521,9 @@ pub fn context_menu_items_enabled(
             ui.separator();
         }
         let mut btn = egui::Button::new(format!("      {label}")).min_size(egui::vec2(0.0, 20.0));
+        let shortcut = shortcut_for(label, shortcut);
         if !shortcut.is_empty() {
-            btn = btn.shortcut_text(*shortcut);
+            btn = btn.shortcut_text(shortcut);
         }
         let response = ui.add_enabled(enabled.get(i).copied().unwrap_or(true), btn);
         if response.clicked() {
@@ -1032,6 +1046,18 @@ impl ChopperState {
         self.duration_secs = duration_secs.max(0.0);
         self.beats = beats.max(0.0);
         self.clamp_view();
+    }
+
+    /// Forget the in-session per-source slice cache. The caller
+    /// seeds `slices` from persisted project state on a target
+    /// change and calls this so `show_chopper` treats the seeded
+    /// markers as authoritative instead of restoring its own cache
+    /// (or reseeding defaults) for the new source.
+    pub fn forget_source_cache(&mut self) {
+        self.slices_by_source.clear();
+        self.source_key = None;
+        self.pending_audition = None;
+        self.nudge_coalesce = None;
     }
 
     /// Number of segments implied by the markers.
@@ -2174,8 +2200,8 @@ pub struct BeatMapWizard {
     pub duration_secs: f64,
     /// Intro page: run the wizard on this file?
     pub use_wizard: bool,
-    /// Legacy field, no longer shown: nothing read or persisted it,
-    /// so the dead checkbox was removed from the intro page.
+    /// Intro checkbox; the caller seeds it from preferences and
+    /// persists changes when the wizard closes.
     pub auto_start_long_files: bool,
     /// First downbeat, seconds into the file.
     pub downbeat_secs: f64,
@@ -2591,11 +2617,20 @@ fn beat_map_wave(
 ) -> (egui::Rect, egui::Response) {
     let width = ui.available_width().max(80.0);
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 110.0), egui::Sense::click_and_drag());
+        ui.allocate_exact_size(egui::vec2(width, 150.0), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, palette().timeline_bg);
     let frac_x =
         |frac: f32| rect.left() + (frac - view.0) / (view.1 - view.0).max(1e-6) * rect.width();
+    // Two lanes (reference stereo pane); peaks are a mono mix, so
+    // both lanes show the same envelope.
+    let lanes = [
+        egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.center().y)),
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.center().y),
+            rect.right_bottom(),
+        ),
+    ];
     if let Some((start, end)) = region {
         let region_rect = egui::Rect::from_min_max(
             egui::pos2(frac_x(start).clamp(rect.left(), rect.right()), rect.top()),
@@ -2603,12 +2638,23 @@ fn beat_map_wave(
         );
         painter.rect_filled(region_rect, 0.0, BEATMAP_FILL);
         // White waveform inside the region, teal outside (reference).
-        paint_peaks(&painter, rect, peaks, view.0, view.1, BEATMAP_FILL);
-        let clip = painter.with_clip_rect(region_rect);
-        paint_peaks(&clip, rect, peaks, view.0, view.1, palette().event_waveform);
+        for lane in lanes {
+            paint_peaks(&painter, lane, peaks, view.0, view.1, BEATMAP_FILL);
+            let clip = painter.with_clip_rect(region_rect);
+            paint_peaks(&clip, lane, peaks, view.0, view.1, palette().event_waveform);
+        }
     } else {
-        paint_peaks(&painter, rect, peaks, view.0, view.1, BEATMAP_FILL);
+        for lane in lanes {
+            paint_peaks(&painter, lane, peaks, view.0, view.1, BEATMAP_FILL);
+        }
     }
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), rect.center().y),
+            egui::pos2(rect.right(), rect.center().y),
+        ],
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0x64))),
+    );
     painter.rect_stroke(
         rect,
         0.0,
@@ -2645,20 +2691,155 @@ fn downbeat_flag(painter: &egui::Painter, x: f32, rect: egui::Rect, label: &str)
     );
 }
 
-/// Render the current wizard page (reference 15a-15e) with Back /
-/// Next / Finish / Cancel footer. `peaks` are whole-file peak bins.
-/// Playback, file picking, and applying the result are reported as
-/// [`BeatMapAction`]s; the caller owns the window/dialog around this.
-/// Wrap in `ui.push_id` if more than one wizard is shown at once.
+/// Orange banner strip across the top of every wizard page
+/// (reference 15a-15e), drawn in Alkali branding.
+fn beat_map_banner(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    // Horizontal orange gradient bands.
+    let bands = 24;
+    for i in 0..bands {
+        let t = i as f32 / bands as f32;
+        let x0 = rect.left() + rect.width() * t;
+        let x1 = rect.left() + rect.width() * (t + 1.0 / bands as f32);
+        let colour = egui::Color32::from_rgb(
+            (0xF5 as f32 - t * 0x30 as f32) as u8,
+            (0xA0 as f32 + (t - 0.5).abs() * -0x30 as f32) as u8,
+            0x10,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
+            egui::CornerRadius::ZERO,
+            colour,
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        ph::METRONOME,
+        egui::FontId::proportional(26.0),
+        egui::Color32::from_rgb(0x7A, 0x3A, 0x00),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 52.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "beat map wizard",
+        egui::FontId::proportional(24.0),
+        egui::Color32::from_rgb(0x5A, 0x2A, 0x00),
+    );
+    painter.text(
+        egui::pos2(rect.right() - 14.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        "ALKALI",
+        egui::FontId::proportional(20.0),
+        egui::Color32::from_rgb(0x3A, 0x1E, 0x00),
+    );
+    ui.add_space(8.0);
+}
+
+/// Scrollbar strip under the wizard waveform with zoom +/- buttons
+/// at the right (reference). The thumb shows the zoom window.
+fn beat_map_scrollbar(ui: &mut egui::Ui, wiz: &mut BeatMapWizard, view: (f32, f32)) {
+    ui.horizontal(|ui| {
+        let bar_w = (ui.available_width() - 76.0).max(120.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(bar_w, 16.0), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::ZERO,
+            remap(egui::Color32::from_gray(0xE4)),
+        );
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xA0))),
+            egui::StrokeKind::Inside,
+        );
+        let thumb = egui::Rect::from_min_max(
+            egui::pos2(
+                rect.left() + rect.width() * view.0.clamp(0.0, 1.0),
+                rect.top() + 1.0,
+            ),
+            egui::pos2(
+                rect.left() + rect.width() * view.1.clamp(0.0, 1.0),
+                rect.bottom() - 1.0,
+            ),
+        );
+        painter.rect_filled(
+            thumb,
+            egui::CornerRadius::ZERO,
+            remap(egui::Color32::from_gray(0xC8)),
+        );
+        painter.rect_stroke(
+            thumb,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0x90))),
+            egui::StrokeKind::Inside,
+        );
+        if (resp.clicked() || resp.dragged()) && wiz.duration_secs > 0.0 {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                // Centre the zoom window on the click by moving the
+                // downbeat view anchor through zoom state: simplest
+                // honest behaviour is to set the downbeat there on
+                // the downbeat page only; elsewhere just zoom in.
+                if wiz.step == BeatMapStep::Downbeat {
+                    wiz.set_downbeat(frac * wiz.duration_secs);
+                }
+            }
+        }
+        if super::gui_dialogs::tool_square(ui, ph::CARET_RIGHT, "Zoom to end", true).clicked() {
+            wiz.zoom_window_secs = None;
+        }
+        if super::gui_dialogs::tool_square(ui, ph::PLUS, "Zoom in", true).clicked() {
+            wiz.zoom_waveform(0.5);
+        }
+        if super::gui_dialogs::tool_square(ui, ph::MINUS, "Zoom out", true).clicked() {
+            wiz.zoom_waveform(2.0);
+        }
+    });
+}
+
+/// Play/stop icon row under the waveform (reference transport).
+fn beat_map_transport(
+    ui: &mut egui::Ui,
+    wiz: &mut BeatMapWizard,
+    start_secs: f64,
+    end_secs: f64,
+    action: &mut Option<BeatMapAction>,
+) {
+    ui.horizontal(|ui| {
+        if super::gui_dialogs::tool_square(ui, ph::PLAY, "Preview", true).clicked() {
+            wiz.note_preview_started(ui.input(|i| i.time), start_secs, end_secs);
+            *action = Some(BeatMapAction::Preview {
+                start_secs,
+                end_secs,
+                metronome: wiz.metronome,
+            });
+        }
+        if super::gui_dialogs::tool_square(ui, ph::STOP, "Stop preview", wiz.previewing()).clicked()
+        {
+            wiz.note_preview_stopped();
+            *action = Some(BeatMapAction::StopPreview);
+        }
+    });
+}
+
+/// Render the current wizard page (reference 15a-15e) with banner,
+/// Back / Next / Finish / Cancel footer. `peaks` are whole-file
+/// peak bins. Playback, file picking, and applying the result are
+/// reported as [`BeatMapAction`]s; the caller owns the window
+/// around this. Superset controls fold into closed More sections.
 pub fn show_beat_map_wizard(
     ui: &mut egui::Ui,
     wiz: &mut BeatMapWizard,
     peaks: &[f32],
 ) -> Option<BeatMapAction> {
+    super::gui_dialogs::style_dialog_ui(ui);
     let mut action = None;
     wiz.expire_preview(ui.input(|i| i.time));
-    // Modal keyboard (Esc/Enter), unless a field/button has focus
-    // (then Enter belongs to that widget).
     if ui.ctx().memory(|m| m.focused().is_none()) && !ui.ctx().egui_wants_keyboard_input() {
         let keys: Vec<egui::Key> = ui.input(|i| {
             i.events
@@ -2677,80 +2858,85 @@ pub fn show_beat_map_wizard(
             }
         }
     }
-    ui.label(egui::RichText::new(wiz.step.title()).strong().size(15.0));
-    ui.add_space(4.0);
+    beat_map_banner(ui);
 
     match wiz.step {
         BeatMapStep::FileSelect => {
-            // Accurate intro: no claim about missing tempo info or
-            // full-length songs; short loops get short-loop text.
             if wiz.duration_secs > 0.0 && wiz.duration_secs < 30.0 {
                 ui.label(format!(
-                    "This is a short file ({:.1} s). Beat mapping it will let it                      play in sync with other tracks; a partial final measure is fine.",
+                    "This is a short file ({:.1} s). Beat mapping it will let it \
+                     play in sync with other tracks; a partial final measure is fine.",
                     wiz.duration_secs
                 ));
             } else {
                 ui.label(
-                    "Beat mapping this file will allow you to synchronize it to                      other tracks in the project. You will verify the first                      downbeat and the length of one measure.",
+                    "The Beat Map Wizard has detected that this file may be a full-length \
+                     song. Beat mapping this track will allow you to synchronize it to \
+                     other tracks in the project.",
                 );
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("File:");
-                let shown = std::path::Path::new(&wiz.file_name)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| {
-                        if wiz.file_name.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            wiz.file_name.clone()
-                        }
-                    });
-                ui.monospace(shown).on_hover_text(&wiz.file_name);
-                if wiz.duration_secs > 0.0 {
-                    ui.label(format!("({:.1} s)", wiz.duration_secs));
-                }
-                let browse_label = if wiz.browse_confirm {
-                    "Browse — replace target?"
-                } else {
-                    "Browse..."
-                };
-                if ui
-                    .button(format!("{} {browse_label}", ph::FOLDER_OPEN))
-                    .on_hover_text(
-                        "Choose a different file (this retargets the wizard to a new file/track)",
-                    )
-                    .clicked()
-                {
-                    if wiz.file_name.is_empty() || wiz.browse_confirm {
-                        wiz.browse_confirm = false;
-                        action = Some(BeatMapAction::BrowseFile);
-                    } else {
-                        wiz.browse_confirm = true;
+            ui.add_space(8.0);
+            ui.label("Would you like to use the Beat Map Wizard on this file?");
+            ui.radio_value(&mut wiz.use_wizard, true, "Yes");
+            ui.radio_value(&mut wiz.use_wizard, false, "No");
+            ui.add_space(24.0);
+            ui.checkbox(
+                &mut wiz.auto_start_long_files,
+                "Automatically start the Beat Map Wizard for long files",
+            );
+            super::gui_dialogs::more_section(ui, "beatmap-intro-more", "More: file", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("File:");
+                    let shown = std::path::Path::new(&wiz.file_name)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| {
+                            if wiz.file_name.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                wiz.file_name.clone()
+                            }
+                        });
+                    ui.monospace(shown).on_hover_text(&wiz.file_name);
+                    if wiz.duration_secs > 0.0 {
+                        ui.label(format!("({:.1} s)", wiz.duration_secs));
                     }
+                    let browse_label = if wiz.browse_confirm {
+                        "Browse — replace target?"
+                    } else {
+                        "Browse..."
+                    };
+                    if ui
+                        .button(format!("{} {browse_label}", ph::FOLDER_OPEN))
+                        .on_hover_text(
+                            "Choose a different file (this retargets the wizard to a new file/track)",
+                        )
+                        .clicked()
+                    {
+                        if wiz.file_name.is_empty() || wiz.browse_confirm {
+                            wiz.browse_confirm = false;
+                            action = Some(BeatMapAction::BrowseFile);
+                        } else {
+                            wiz.browse_confirm = true;
+                        }
+                    }
+                });
+                if wiz.browse_confirm {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xB0, 0x5A, 0x00),
+                        "Browsing replaces the current target with a new file/track instead of mapping the selected one. Click Browse again to confirm.",
+                    );
                 }
             });
-            if wiz.browse_confirm {
-                ui.colored_label(
-                    egui::Color32::from_rgb(0xB0, 0x5A, 0x00),
-                    "Browsing replaces the current target with a new file/track instead of mapping the selected one. Click Browse again to confirm.",
-                );
-            }
-            ui.add_space(6.0);
-            ui.label("Would you like to use the Beat Map Wizard on this file?");
-            ui.radio_value(&mut wiz.use_wizard, true, "Yes — beat-map it");
-            ui.radio_value(
-                &mut wiz.use_wizard,
-                false,
-                "No — continue without beat mapping",
-            );
         }
         BeatMapStep::Downbeat => {
+            ui.label(egui::RichText::new("Step 1").strong().size(15.0));
             ui.label(
-                "Verify the first downbeat: click or drag on the waveform                  (zoom in for precision), set it numerically, or Preview                  then tap along — the first tap places the downbeat.",
+                "The Beat Map Wizard has determined the location of the first downbeat. \
+                 Verify and change if necessary.",
             );
+            ui.add_space(6.0);
             let dur = wiz.duration_secs.max(1e-9);
             let (win_start, win_end) = wiz.zoom_window(wiz.downbeat_secs);
             let view = ((win_start / dur) as f32, (win_end / dur) as f32);
@@ -2774,70 +2960,60 @@ pub fn show_beat_map_wizard(
             if (rect.left()..=rect.right()).contains(&down_x) {
                 downbeat_flag(&painter, down_x, rect, "Downbeat");
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(ph::PLAY).on_hover_text("Preview from downbeat").clicked() {
-                    wiz.note_preview_started(ui.input(|i| i.time), wiz.downbeat_secs, wiz.duration_secs);
-                    action = Some(BeatMapAction::Preview {
-                        start_secs: wiz.downbeat_secs,
-                        end_secs: wiz.duration_secs,
-                        metronome: wiz.metronome,
-                    });
-                }
-                if ui
-                    .add_enabled(wiz.previewing(), egui::Button::new(ph::STOP))
-                    .on_hover_text("Stop preview")
-                    .clicked()
-                {
-                    wiz.note_preview_stopped();
-                    action = Some(BeatMapAction::StopPreview);
-                }
-                if ui
-                    .button(format!("{} Tap", ph::METRONOME))
-                    .on_hover_text(
-                        "Tap repeatedly to set tempo; during Preview the first tap places the downbeat",
-                    )
-                    .clicked()
-                {
-                    let now = ui.input(|i| i.time);
-                    wiz.tap_button(now);
-                }
-                ui.label(match wiz.taps.len() {
-                    0 => "No taps yet".to_string(),
-                    1 => "Tap 1 — keep tapping".to_string(),
-                    n => format!("{n} taps: {:.1} BPM", wiz.tempo_bpm),
-                });
-                ui.label("Downbeat (s):");
-                let mut secs = wiz.downbeat_secs;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut secs)
-                            .range(0.0..=wiz.duration_secs.max(0.0))
-                            .speed(0.001)
-                            .fixed_decimals(3),
-                    )
-                    .changed()
-                {
-                    wiz.set_downbeat(secs);
-                }
-                if ui.button("Zoom in").clicked() {
-                    wiz.zoom_waveform(0.5);
-                }
-                if ui.button("Zoom out").clicked() {
-                    wiz.zoom_waveform(2.0);
-                }
-                if ui.button("Whole file").clicked() {
-                    wiz.zoom_window_secs = None;
-                }
-                ui.weak(format!("Showing {:.2}–{:.2}s", win_start, win_end));
-            });
-            if ui.button("Reset").clicked() {
+            beat_map_scrollbar(ui, wiz, view);
+            beat_map_transport(ui, wiz, wiz.downbeat_secs, wiz.duration_secs, &mut action);
+            if super::gui_dialogs::dialog_button(ui, "Reset").clicked() {
                 wiz.reset_downbeat();
             }
+            super::gui_dialogs::more_section(
+                ui,
+                "beatmap-downbeat-more",
+                "More: tap and numeric entry",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(format!("{} Tap", ph::METRONOME))
+                            .on_hover_text(
+                                "Tap repeatedly to set tempo; during Preview the first tap places the downbeat",
+                            )
+                            .clicked()
+                        {
+                            let now = ui.input(|i| i.time);
+                            wiz.tap_button(now);
+                        }
+                        ui.label(match wiz.taps.len() {
+                            0 => "No taps yet".to_string(),
+                            1 => "Tap 1 — keep tapping".to_string(),
+                            n => format!("{n} taps: {:.1} BPM", wiz.tempo_bpm),
+                        });
+                        ui.label("Downbeat (s):");
+                        let mut secs = wiz.downbeat_secs;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut secs)
+                                    .range(0.0..=wiz.duration_secs.max(0.0))
+                                    .speed(0.001)
+                                    .fixed_decimals(3),
+                            )
+                            .changed()
+                        {
+                            wiz.set_downbeat(secs);
+                        }
+                        if ui.button("Whole file").clicked() {
+                            wiz.zoom_window_secs = None;
+                        }
+                        ui.weak(format!("Showing {:.2}–{:.2}s", win_start, win_end));
+                    });
+                },
+            );
         }
         BeatMapStep::MeasureLength => {
+            ui.label(egui::RichText::new("Step 2").strong().size(15.0));
             ui.label(
-                "Verify the length of one measure: drag the right edge of                  the highlighted measure (zoomed view), or set tempo /                  measure seconds numerically.",
+                "The Beat Map Wizard has estimated the length of one measure. \
+                 Verify and change if necessary.",
             );
+            ui.add_space(6.0);
             let dur = wiz.duration_secs.max(1e-9);
             let centre = wiz.downbeat_secs + wiz.measure_secs / 2.0;
             let (win_start, win_end) = wiz.zoom_window(centre);
@@ -2882,7 +3058,6 @@ pub fn show_beat_map_wizard(
                     wiz.zoom_waveform((delta * -0.002).exp() as f64);
                 }
             }
-            // Beat subdivisions inside the measure.
             let painter = ui.painter_at(rect);
             for beat in 0..=wiz.beats_per_measure {
                 let secs = wiz.downbeat_secs
@@ -2903,31 +3078,15 @@ pub fn show_beat_map_wizard(
                     ),
                 );
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(ph::PLAY)
-                    .on_hover_text("Preview measure")
-                    .clicked()
-                {
-                    wiz.note_preview_started(
-                        ui.input(|i| i.time),
-                        wiz.downbeat_secs,
-                        wiz.downbeat_secs + wiz.measure_secs,
-                    );
-                    action = Some(BeatMapAction::Preview {
-                        start_secs: wiz.downbeat_secs,
-                        end_secs: wiz.downbeat_secs + wiz.measure_secs,
-                        metronome: wiz.metronome,
-                    });
-                }
-                if ui
-                    .add_enabled(wiz.previewing(), egui::Button::new(ph::STOP))
-                    .on_hover_text("Stop preview")
-                    .clicked()
-                {
-                    wiz.note_preview_stopped();
-                    action = Some(BeatMapAction::StopPreview);
-                }
+            beat_map_scrollbar(ui, wiz, view);
+            beat_map_transport(
+                ui,
+                wiz,
+                wiz.downbeat_secs,
+                wiz.downbeat_secs + wiz.measure_secs,
+                &mut action,
+            );
+            ui.horizontal(|ui| {
                 ui.label("Tempo (BPM):");
                 let mut bpm = wiz.tempo_bpm;
                 if ui
@@ -2935,50 +3094,55 @@ pub fn show_beat_map_wizard(
                         egui::DragValue::new(&mut bpm)
                             .range(20.0..=400.0)
                             .speed(0.1)
-                            .fixed_decimals(2),
+                            .fixed_decimals(3),
                     )
                     .changed()
                 {
                     wiz.set_tempo_bpm(bpm);
                 }
-                ui.label("Measure (s):");
-                let mut measure = wiz.measure_secs;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut measure)
-                            .range(0.05..=60.0)
-                            .speed(0.001)
-                            .fixed_decimals(3),
-                    )
-                    .changed()
-                {
-                    wiz.set_measure_secs(measure);
-                }
-                ui.label("Beats per measure:");
-                let mut beats = wiz.beats_per_measure;
-                if ui
-                    .add(egui::DragValue::new(&mut beats).range(1..=16))
-                    .changed()
-                {
-                    wiz.set_beats_per_measure(beats);
-                }
-                if ui.button("Zoom in").clicked() {
-                    wiz.zoom_waveform(0.5);
-                }
-                if ui.button("Zoom out").clicked() {
-                    wiz.zoom_waveform(2.0);
-                }
-                if ui.button("Whole file").clicked() {
-                    wiz.zoom_window_secs = None;
-                }
             });
             ui.checkbox(&mut wiz.metronome, "Metronome");
-            if let Some(warning) = wiz.partial_measure_warning() {
-                ui.weak(warning);
-            }
+            super::gui_dialogs::more_section(
+                ui,
+                "beatmap-measure-more",
+                "More: measure length and meter",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Measure (s):");
+                        let mut measure = wiz.measure_secs;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut measure)
+                                    .range(0.05..=60.0)
+                                    .speed(0.001)
+                                    .fixed_decimals(3),
+                            )
+                            .changed()
+                        {
+                            wiz.set_measure_secs(measure);
+                        }
+                        ui.label("Beats per measure:");
+                        let mut beats = wiz.beats_per_measure;
+                        if ui
+                            .add(egui::DragValue::new(&mut beats).range(1..=16))
+                            .changed()
+                        {
+                            wiz.set_beats_per_measure(beats);
+                        }
+                        if ui.button("Whole file").clicked() {
+                            wiz.zoom_window_secs = None;
+                        }
+                    });
+                    if let Some(warning) = wiz.partial_measure_warning() {
+                        ui.weak(warning);
+                    }
+                },
+            );
         }
         BeatMapStep::GridVerify => {
+            ui.label(egui::RichText::new("Step 3").strong().size(15.0));
             ui.label("Inspect each measure to ensure accuracy.");
+            ui.add_space(6.0);
             let count = wiz.measure_count();
             wiz.verify_measure = wiz.verify_measure.clamp(1, count);
             let (start, end) = wiz.measure_range(wiz.verify_measure);
@@ -3000,8 +3164,6 @@ pub fn show_beat_map_wizard(
                         },
                     ),
                 );
-                // Beat 0 is labelled by the Downbeat flag; the final
-                // edge is the next measure only if one exists.
                 let label = if beat == 0 {
                     None
                 } else if beat == wiz.beats_per_measure {
@@ -3015,111 +3177,92 @@ pub fn show_beat_map_wizard(
                         egui::Align2::LEFT_TOP,
                         label,
                         egui::FontId::proportional(10.0),
-                        egui::Color32::BLACK,
+                        palette().text,
                     );
                 }
             }
             downbeat_flag(&painter, rect.left(), rect, "Downbeat");
+            beat_map_scrollbar(ui, wiz, view);
+            beat_map_transport(ui, wiz, start, end, &mut action);
             ui.horizontal(|ui| {
-                if ui
-                    .button(ph::PLAY)
-                    .on_hover_text("Preview measure")
-                    .clicked()
-                {
-                    wiz.note_preview_started(ui.input(|i| i.time), start, end);
-                    action = Some(BeatMapAction::Preview {
-                        start_secs: start,
-                        end_secs: end,
-                        metronome: wiz.metronome,
-                    });
-                }
-                if ui
-                    .add_enabled(wiz.previewing(), egui::Button::new(ph::STOP))
-                    .on_hover_text("Stop preview")
-                    .clicked()
-                {
-                    wiz.note_preview_stopped();
-                    action = Some(BeatMapAction::StopPreview);
-                }
                 ui.label(format!("Tempo (BPM): {:.3}", wiz.tempo_bpm));
+                ui.add_space(12.0);
                 ui.label("Measure:");
                 let mut measure = wiz.verify_measure as f32;
-                if ui
-                    .add(egui::Slider::new(&mut measure, 1.0..=count.max(1) as f32).step_by(1.0))
-                    .changed()
+                let slider_w = (ui.available_width() - 150.0).max(80.0);
+                ui.style_mut().spacing.slider_width = slider_w;
+                if super::gui_dialogs::classic_slider(
+                    ui,
+                    egui::Slider::new(&mut measure, 1.0..=count.max(1) as f32)
+                        .step_by(1.0)
+                        .show_value(false),
+                )
+                .changed()
                 {
                     wiz.verify_measure = (measure.round() as usize).clamp(1, count);
                 }
-                if ui.button("<").clicked() {
+                if super::gui_dialogs::tool_square(ui, ph::CARET_LEFT, "Previous measure", true)
+                    .clicked()
+                {
                     wiz.verify_measure = wiz.verify_measure.saturating_sub(1).max(1);
                 }
-                if ui.button(">").clicked() {
+                if super::gui_dialogs::tool_square(ui, ph::CARET_RIGHT, "Next measure", true)
+                    .clicked()
+                {
                     wiz.verify_measure = (wiz.verify_measure + 1).min(count);
                 }
-                ui.monospace(format!("{} / {}", wiz.verify_measure, count));
-            });
-            ui.checkbox(&mut wiz.metronome, "Metronome");
-            // Adjust here instead of going Back twice.
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Adjust:");
-                if ui.button("Downbeat -10ms").clicked() {
-                    wiz.set_downbeat(wiz.downbeat_secs - 0.01);
-                }
-                if ui.button("Downbeat +10ms").clicked() {
-                    wiz.set_downbeat(wiz.downbeat_secs + 0.01);
-                }
-                if ui.button("Measure -10ms").clicked() {
-                    wiz.set_measure_secs(wiz.measure_secs - 0.01);
-                }
-                if ui.button("Measure +10ms").clicked() {
-                    wiz.set_measure_secs(wiz.measure_secs + 0.01);
-                }
-                ui.label("Tempo (BPM):");
-                let mut bpm = wiz.tempo_bpm;
+                let mut measure_num = wiz.verify_measure as i32;
                 if ui
-                    .add(
-                        egui::DragValue::new(&mut bpm)
-                            .range(20.0..=400.0)
-                            .speed(0.1)
-                            .fixed_decimals(2),
-                    )
+                    .add(egui::DragValue::new(&mut measure_num).range(1..=count.max(1) as i32))
                     .changed()
                 {
-                    wiz.set_tempo_bpm(bpm);
+                    wiz.verify_measure = (measure_num.max(1) as usize).min(count);
                 }
             });
+            ui.checkbox(&mut wiz.metronome, "Metronome");
+            super::gui_dialogs::more_section(
+                ui,
+                "beatmap-verify-more",
+                "More: adjust downbeat and measure",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Adjust:");
+                        if ui.button("Downbeat -10ms").clicked() {
+                            wiz.set_downbeat(wiz.downbeat_secs - 0.01);
+                        }
+                        if ui.button("Downbeat +10ms").clicked() {
+                            wiz.set_downbeat(wiz.downbeat_secs + 0.01);
+                        }
+                        if ui.button("Measure -10ms").clicked() {
+                            wiz.set_measure_secs(wiz.measure_secs - 0.01);
+                        }
+                        if ui.button("Measure +10ms").clicked() {
+                            wiz.set_measure_secs(wiz.measure_secs + 0.01);
+                        }
+                        ui.label("Tempo (BPM):");
+                        let mut bpm = wiz.tempo_bpm;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut bpm)
+                                    .range(20.0..=400.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(3),
+                            )
+                            .changed()
+                        {
+                            wiz.set_tempo_bpm(bpm);
+                        }
+                    });
+                },
+            );
         }
         BeatMapStep::Finish => {
+            ui.label(egui::RichText::new("Finished!").strong().size(15.0));
             ui.label(
                 "This file is now beat mapped and will play back in sync with \
                  the rest of your project.",
             );
-            ui.add_space(4.0);
-            if let Some(result) = wiz.finish() {
-                egui::Grid::new("beatmap-summary")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.label("Tempo:");
-                        ui.monospace(format!("{:.3} BPM", result.tempo_bpm));
-                        ui.end_row();
-                        ui.label("First downbeat:");
-                        ui.monospace(format!("{:.3} s", result.downbeat_offset_secs));
-                        ui.end_row();
-                        ui.label("Measure:");
-                        ui.monospace(format!(
-                            "{:.3} s ({} beats)",
-                            result.measure_secs, result.beats_per_measure
-                        ));
-                        ui.end_row();
-                        ui.label("Length:");
-                        ui.monospace(format!(
-                            "{} measures (incl. partial), {:.1} beats",
-                            result.measures, result.total_beats
-                        ));
-                        ui.end_row();
-                    });
-            }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(
                 "The options below allow you to further customize how the file \
                  is handled in the project:",
@@ -3134,11 +3277,38 @@ pub fn show_beat_map_wizard(
             );
             ui.checkbox(
                 &mut wiz.save_with_file,
-                "Save beat-map information with file (rewrites the source file)",
+                "Save beat-map information with file",
             );
             ui.weak(
-                "All three are off by default: Finish only stores the beat map in the project unless you opt in.",
+                "All three are off by default: Finish only stores the beat map in the \
+                 project unless you opt in. Saving with the file rewrites the source file.",
             );
+            super::gui_dialogs::more_section(ui, "beatmap-finish-more", "More: summary", |ui| {
+                if let Some(result) = wiz.finish() {
+                    egui::Grid::new("beatmap-summary")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Tempo:");
+                            ui.monospace(format!("{:.3} BPM", result.tempo_bpm));
+                            ui.end_row();
+                            ui.label("First downbeat:");
+                            ui.monospace(format!("{:.3} s", result.downbeat_offset_secs));
+                            ui.end_row();
+                            ui.label("Measure:");
+                            ui.monospace(format!(
+                                "{:.3} s ({} beats)",
+                                result.measure_secs, result.beats_per_measure
+                            ));
+                            ui.end_row();
+                            ui.label("Length:");
+                            ui.monospace(format!(
+                                "{} measures (incl. partial), {:.1} beats",
+                                result.measures, result.total_beats
+                            ));
+                            ui.end_row();
+                        });
+                }
+            });
         }
     }
 
@@ -3152,26 +3322,22 @@ pub fn show_beat_map_wizard(
         };
         ui.colored_label(error_red, error);
     } else if let Some(warning) = wiz.partial_measure_warning() {
-        ui.weak(warning);
+        if wiz.step != BeatMapStep::MeasureLength {
+            ui.weak(warning);
+        }
     }
 
     ui.add_space(8.0);
     ui.separator();
-    // Left-to-right creation: Back ... Cancel, Next/Finish.
-    ui.horizontal(|ui| {
-        let back = ui.add_enabled(wiz.step.index() > 0, egui::Button::new("< Back"));
-        if back.clicked() {
-            wiz.retreat();
-        }
-        let spacer = (ui.available_width() - 260.0).max(0.0);
-        ui.add_space(spacer);
-        if ui.button("Cancel").clicked() {
+    // Reference footer: < Back | Next > / Finish | Cancel, bottom right.
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if super::gui_dialogs::dialog_button(ui, "Cancel").clicked() {
             action = Some(BeatMapAction::Cancelled);
         }
         match wiz.step {
             BeatMapStep::Finish => {
-                if ui
-                    .add_enabled(validation.is_none(), egui::Button::new("Finish"))
+                if super::gui_dialogs::dialog_button_enabled(ui, validation.is_none(), "Finish")
                     .clicked()
                 {
                     match wiz.finish() {
@@ -3181,18 +3347,20 @@ pub fn show_beat_map_wizard(
                 }
             }
             BeatMapStep::FileSelect if !wiz.use_wizard => {
-                if ui.button("Continue without mapping").clicked() {
+                if super::gui_dialogs::dialog_button(ui, "Next >").clicked() {
                     action = Some(BeatMapAction::Declined);
                 }
             }
             _ => {
-                if ui
-                    .add_enabled(validation.is_none(), egui::Button::new("Next >"))
+                if super::gui_dialogs::dialog_button_enabled(ui, validation.is_none(), "Next >")
                     .clicked()
                 {
                     wiz.advance();
                 }
             }
+        }
+        if super::gui_dialogs::dialog_button_enabled(ui, wiz.step.index() > 0, "< Back").clicked() {
+            wiz.retreat();
         }
     });
 

@@ -1,5 +1,6 @@
 use alkali_plugins::{
-    is_vst3_instrument, render_vst3_instrument, schedule_note_events, vst3_classes,
+    is_vst3_instrument, render_vst3_instrument, schedule_channel_note_events, schedule_note_events,
+    vst3_classes,
 };
 use std::path::PathBuf;
 
@@ -55,4 +56,18 @@ fn missing_bundle_is_not_instrument() {
     assert!(vst3_classes(&path).is_empty());
     assert!(render_vst3_instrument(&path, &[(0.0, 1.0, 60, 100)], 120.0, 48_000, 4.0).is_err());
     assert!(render_vst3_instrument(&path, &[], 0.0, 48_000, 4.0).is_err());
+}
+
+#[test]
+fn schedule_channel_keeps_channel_and_off_velocity() {
+    let ev = schedule_channel_note_events(
+        &[(0.0, 1.0, 60, 100, 9, 42), (0.0, 1.0, 60, 90, 3, 7)],
+        120.0,
+        48_000,
+        96_000,
+    );
+    assert!(ev.contains(&(0, true, 60, 100, 9)));
+    assert!(ev.contains(&(24_000, false, 60, 42, 9)));
+    assert!(ev.contains(&(0, true, 60, 90, 3)));
+    assert!(ev.contains(&(24_000, false, 60, 7, 3)));
 }

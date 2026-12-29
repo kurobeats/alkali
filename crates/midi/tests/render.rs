@@ -7,6 +7,7 @@ fn note(start_beat: f64, length_beats: f64, pitch: u8, velocity: u8, channel: u8
         pitch,
         velocity,
         channel,
+        off_velocity: 0,
     }
 }
 
@@ -132,4 +133,21 @@ fn render_bpm_controls_duration() {
         ((2.0 * 60.0 / 120.0 * rate as f64) as usize) * 2
     );
     assert_eq!(slow.len(), fast.len() * 2);
+}
+
+#[test]
+fn render_respects_channel_drums_vs_melodic() {
+    // Same pitch/velocity: channel 9 (drums) renders a short hit,
+    // a melodic channel sustains, so their samples must differ and
+    // the drum hit must decay faster.
+    let melodic = render(&[note(0.0, 2.0, 36, 127, 0)], 120.0, 44_100, 2.0);
+    let drums = render(&[note(0.0, 2.0, 36, 127, 9)], 120.0, 44_100, 2.0);
+    assert_ne!(melodic, drums);
+    let tail = |v: &[f32]| v[v.len() / 2..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(
+        tail(&drums) < tail(&melodic),
+        "drum tail {} vs melodic {}",
+        tail(&drums),
+        tail(&melodic)
+    );
 }

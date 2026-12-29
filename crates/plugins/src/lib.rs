@@ -545,6 +545,11 @@ pub fn process_vst3_stereo(
 /// One scheduled instrument note event: `(sample, is_note_on, pitch, velocity)`.
 pub type ScheduledNoteEvent = (usize, bool, u8, u8);
 
+/// Channel-aware scheduled event:
+/// `(sample, is_note_on, pitch, velocity, channel)`. For note-offs
+/// `velocity` is the release (off) velocity.
+pub type ScheduledChannelNoteEvent = (usize, bool, u8, u8, u8);
+
 /// Convert `(start_beat, length_beats, pitch, velocity)` notes to sample-timed
 /// note on/off events at `bpm`/`sample_rate`, clipped to `total_frames`.
 /// Pure and hardware-free so scheduling is unit-testable. Note-offs sort
@@ -557,12 +562,31 @@ pub fn schedule_note_events(
     sample_rate: u32,
     total_frames: usize,
 ) -> Vec<ScheduledNoteEvent> {
+    let with_channel: Vec<(f64, f64, u8, u8, u8, u8)> = notes
+        .iter()
+        .map(|&(start, length, pitch, velocity)| (start, length, pitch, velocity, 0, 0))
+        .collect();
+    schedule_channel_note_events(&with_channel, bpm, sample_rate, total_frames)
+        .into_iter()
+        .map(|(sample, on, pitch, velocity, _channel)| (sample, on, pitch, velocity))
+        .collect()
+}
+
+/// As [`schedule_note_events`], with per-note channel (0..=15) and
+/// note-off velocity: notes are
+/// `(start_beat, length_beats, pitch, velocity, channel, off_velocity)`.
+pub fn schedule_channel_note_events(
+    notes: &[(f64, f64, u8, u8, u8, u8)],
+    bpm: f64,
+    sample_rate: u32,
+    total_frames: usize,
+) -> Vec<ScheduledChannelNoteEvent> {
     if bpm <= 0.0 || !bpm.is_finite() || sample_rate == 0 || total_frames == 0 {
         return Vec::new();
     }
     let frames_per_beat = 60.0 / bpm * sample_rate as f64;
     let mut events = Vec::with_capacity(notes.len() * 2);
-    for &(start, length, pitch, velocity) in notes {
+    for &(start, length, pitch, velocity, channel, off_velocity) in notes {
         if velocity == 0 || !start.is_finite() || !length.is_finite() || length <= 0.0 {
             continue;
         }
@@ -572,11 +596,12 @@ pub fn schedule_note_events(
         }
         let off = (((start.max(0.0) + length) * frames_per_beat).round() as usize)
             .clamp(on + 1, total_frames);
-        events.push((on, true, pitch.min(127), velocity.min(127)));
-        events.push((off, false, pitch.min(127), 0));
+        let channel = channel.min(15);
+        events.push((on, true, pitch.min(127), velocity.min(127), channel));
+        events.push((off, false, pitch.min(127), off_velocity.min(127), channel));
     }
     // Off (false) before on (true) at equal samples.
-    events.sort_by_key(|&(sample, on, pitch, _)| (sample, on, pitch));
+    events.sort_by_key(|&(sample, on, pitch, _, channel)| (sample, on, pitch, channel));
     events
 }
 
@@ -621,6 +646,24 @@ pub fn render_vst3_instrument(
     sample_rate: u32,
     total_beats: f64,
 ) -> Result<Vec<f32>, String> {
+    let with_channel: Vec<(f64, f64, u8, u8, u8, u8)> = notes
+        .iter()
+        .map(|&(start, length, pitch, velocity)| (start, length, pitch, velocity, 0, 0))
+        .collect();
+    render_vst3_instrument_channel(path, &with_channel, bpm, sample_rate, total_beats)
+}
+
+/// As [`render_vst3_instrument`], with per-note channel (0..=15) and
+/// note-off velocity: notes are
+/// `(start_beat, length_beats, pitch, velocity, channel, off_velocity)`.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub fn render_vst3_instrument_channel(
+    path: &std::path::Path,
+    notes: &[(f64, f64, u8, u8, u8, u8)],
+    bpm: f64,
+    sample_rate: u32,
+    total_beats: f64,
+) -> Result<Vec<f32>, String> {
     if bpm <= 0.0
         || !bpm.is_finite()
         || sample_rate == 0
@@ -630,7 +673,7 @@ pub fn render_vst3_instrument(
         return Err("invalid bpm, sample rate or length".into());
     }
     let total_frames = (total_beats * 60.0 / bpm * sample_rate as f64).round() as usize;
-    let events = schedule_note_events(notes, bpm, sample_rate, total_frames);
+    let events = schedule_channel_note_events(notes, bpm, sample_rate, total_frames);
     let mut host = vst3_host::Vst3Host::builder()
         .sample_rate(sample_rate as f64)
         .block_size(512)
@@ -646,19 +689,21 @@ pub fn render_vst3_instrument(
     while pos < total_frames {
         let n = 512.min(total_frames - pos);
         while next < events.len() && events[next].0 < pos + n {
-            let (sample, on, pitch, velocity) = events[next];
+            let (sample, on, pitch, velocity, channel) = events[next];
             let offset = sample.saturating_sub(pos) as i32;
+            let channel = vst3_host::MidiChannel::from_index(channel.min(15))
+                .unwrap_or(vst3_host::MidiChannel::Ch1);
             let event = if on {
                 vst3_host::MidiEvent::NoteOn {
-                    channel: vst3_host::MidiChannel::Ch1,
+                    channel,
                     note: pitch,
                     velocity,
                 }
             } else {
                 vst3_host::MidiEvent::NoteOff {
-                    channel: vst3_host::MidiChannel::Ch1,
+                    channel,
                     note: pitch,
-                    velocity: 0,
+                    velocity,
                 }
             };
             plugin
@@ -699,6 +744,17 @@ pub fn vst3_classes(_path: &std::path::Path) -> Vec<(String, String)> {
 pub fn render_vst3_instrument(
     _path: &std::path::Path,
     _notes: &[(f64, f64, u8, u8)],
+    _bpm: f64,
+    _sample_rate: u32,
+    _total_beats: f64,
+) -> Result<Vec<f32>, String> {
+    Err("VST3 hosting is not supported on this platform".into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub fn render_vst3_instrument_channel(
+    _path: &std::path::Path,
+    _notes: &[(f64, f64, u8, u8, u8, u8)],
     _bpm: f64,
     _sample_rate: u32,
     _total_beats: f64,

@@ -111,6 +111,8 @@ pub(crate) struct FullCState {
     pub surround_track: Option<usize>,
     pub track_props: TrackPropsState,
     pub track_props_track: Option<usize>,
+    /// Cached stereo peaks + info for the track-properties source.
+    pub track_props_preview: Option<(String, Vec<f32>, Vec<f32>, TrackPropsInfo)>,
     pub ruler_format: TimeRulerFormat,
     /// Added to every readout (the "Set Time at Cursor" offset).
     pub ruler_offset_secs: f64,
@@ -1024,18 +1026,23 @@ pub(crate) enum PluginChooserAction {
     /// OK/Apply: write the chain to the current track.
     ApplyToTrack,
     Close,
+    /// Title-bar `?` button: open Help.
+    Help,
 }
 
-/// Draw the plug-in chooser body: target track + chain strip on top,
-/// category tree left, plug-in list centre (both filling the available
-/// height), slot controls right, OK/Cancel in a bottom-right footer.
-/// Built-in slots expose their amount slider here; scanning runs on a
-/// background thread with a visible progress notice.
+/// Draw the plug-in chooser body (reference 19): chain strip across
+/// the top, category tree left, plug-in list centre, and the
+/// OK/Cancel/Add/Remove/Save As... button rail at the right.
+/// Search/scan sit in the icon row over the list; selected-slot
+/// controls and preset load/clear fold into a closed More section
+/// under the list. Built-in slots expose their amount slider there;
+/// scanning runs on a background thread with a visible notice.
 pub(crate) fn plugin_chooser_ui(
     ui: &mut egui::Ui,
     state: &mut PluginChooserState,
 ) -> Vec<PluginChooserAction> {
-    super::super::gui_dialogs::style_dialog_ui(ui);
+    use super::super::gui_dialogs as dlg;
+    dlg::style_dialog_ui(ui);
     let mut actions = Vec::new();
     if let Some((found, errors)) = state.poll_scan() {
         actions.push(PluginChooserAction::Scanned { found, errors });
@@ -1043,232 +1050,500 @@ pub(crate) fn plugin_chooser_ui(
     if state.scanning() {
         ui.ctx().request_repaint();
     }
+    let rail_w = 92.0;
+    let body_w = (ui.available_width() - rail_w - 8.0).max(420.0);
 
-    // Header: which track this applies to, then the chain strip.
-    ui.horizontal(|ui| {
-        ui.strong(format!("{} Plug-In Chooser", ph::SLIDERS));
-        ui.separator();
-        if state.target_name.is_empty() {
-            ui.weak("Track: (current track)");
-        } else {
-            ui.label(format!("Track: {}", state.target_name));
-        }
-    });
-    if !state.target_note.is_empty() {
-        ui.weak(&state.target_note);
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Chain:");
-        if state.chain.slots.is_empty() {
-            ui.weak("No Plug-Ins in Chain");
-        } else {
-            let slots: Vec<(String, String)> = state
-                .chain
-                .slots
-                .iter()
-                .map(|slot| {
-                    (
-                        if slot.bypassed {
-                            format!("({})", slot.entry.name)
-                        } else {
-                            slot.entry.name.clone()
-                        },
-                        slot.preset_name.clone(),
-                    )
-                })
-                .collect();
-            let count = slots.len();
-            for (i, (label, preset_name)) in slots.into_iter().enumerate() {
-                if ui
-                    .selectable_label(state.chain.selected == Some(i), label)
-                    .clicked()
-                {
-                    state.commit_preset_name();
-                    state.chain.selected = Some(i);
-                    state.preset_name = preset_name;
-                }
-                if i + 1 < count {
-                    ui.label(">");
-                }
-            }
-        }
-    });
-    let inaudible = state.chain.inaudible_active_count();
-    if inaudible > 0 {
-        ui.colored_label(
-            egui::Color32::from_rgb(0xB0, 0x5A, 0x00),
-            format!(
-                "Only the first third-party plug-in in the chain is audible; \
-                 {inaudible} further active plug-in slot(s) will be stored but not heard yet. \
-                 Built-in FX in the chain are audible."
-            ),
-        );
-    }
-    ui.weak(
-        "OK sets this track's built-in FX from the chain: removing or bypassing \
-         a built-in resets it. Cancel discards chain edits.",
-    );
-    if let Some(notice) = &state.notice {
-        ui.horizontal(|ui| {
-            if state.scanning() {
-                ui.spinner();
-            }
-            ui.label(notice);
-        });
-    }
-    ui.separator();
-
-    // Lists fill the height left above the footer instead of clipping
-    // at fixed heights inside a mostly-empty window.
-    let list_h = (ui.available_height() - 64.0).clamp(150.0, 560.0);
     ui.horizontal_top(|ui| {
-        // Category tree.
-        egui::Frame::new()
-            .fill(palette().sunken)
-            .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(180.0, list_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("full-c-plugin-tree")
-                            .max_height(list_h)
-                            .show(ui, |ui| {
-                                for node in category_tree(&state.entries) {
-                                    let indent = "    ".repeat(node.depth);
-                                    let text = format!(
-                                        "{}{} {} ({})",
-                                        indent,
-                                        ph::FOLDER,
-                                        node.label,
-                                        node.count
-                                    );
-                                    if ui
-                                        .selectable_label(state.filter == node.filter, text)
-                                        .clicked()
-                                    {
-                                        state.filter = node.filter;
-                                    }
-                                }
-                            });
-                    },
-                );
-            });
-
-        // Plug-in list.
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(ph::MAGNIFYING_GLASS);
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut state.search)
-                        .hint_text("Search plug-ins")
-                        .desired_width(220.0),
+            ui.set_width(body_w);
+            // Chain strip: slots as boxes joined by arrows, or the
+            // reference's centred empty-chain text.
+            let strip_h = 34.0;
+            let (strip, _) = ui.allocate_exact_size(
+                egui::vec2(body_w, strip_h),
+                egui::Sense::hover(),
+            );
+            let painter = ui.painter_at(strip);
+            painter.rect_stroke(
+                strip,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
+                egui::StrokeKind::Inside,
+            );
+            if state.chain.slots.is_empty() {
+                painter.text(
+                    strip.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "No Plug-Ins in Chain",
+                    egui::FontId::proportional(11.0),
+                    palette().text,
                 );
-                if !state.search_focused {
-                    state.search_focused = true;
-                    search.request_focus();
-                }
-                // Enter in the search box adds the selected (or first
-                // visible) plug-in, like double-clicking it.
-                if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if state.selected_entry.is_none() {
-                        state.selected_entry = state.visible_indices().first().copied();
+            } else {
+                // Lay slot boxes left to right inside the strip.
+                let mut x = strip.left() + 6.0;
+                let slots: Vec<(String, String, bool)> = state
+                    .chain
+                    .slots
+                    .iter()
+                    .map(|slot| {
+                        (
+                            if slot.bypassed {
+                                format!("({})", slot.entry.name)
+                            } else {
+                                slot.entry.name.clone()
+                            },
+                            slot.preset_name.clone(),
+                            slot.bypassed,
+                        )
+                    })
+                    .collect();
+                for (i, (label, preset_name, _)) in slots.into_iter().enumerate() {
+                    let text_w = painter
+                        .layout_no_wrap(
+                            label.clone(),
+                            egui::FontId::proportional(11.0),
+                            palette().text,
+                        )
+                        .size()
+                        .x;
+                    let box_w = (text_w + 16.0).min(strip.right() - x - 4.0);
+                    if box_w < 30.0 {
+                        painter.text(
+                            egui::pos2(x, strip.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "...",
+                            egui::FontId::proportional(11.0),
+                            palette().text,
+                        );
+                        break;
                     }
-                    if let Some(slot) = state.add_selected() {
-                        actions.push(PluginChooserAction::Added(slot));
+                    let slot_rect = egui::Rect::from_min_size(
+                        egui::pos2(x, strip.top() + 5.0),
+                        egui::vec2(box_w, strip_h - 10.0),
+                    );
+                    let resp = ui.interact(
+                        slot_rect,
+                        ui.id().with(("chain-slot", i)),
+                        egui::Sense::click(),
+                    );
+                    let fill = if state.chain.selected == Some(i) {
+                        palette().selection_soft
+                    } else {
+                        palette().sunken
+                    };
+                    painter.rect_filled(slot_rect, egui::CornerRadius::ZERO, fill);
+                    painter.rect_stroke(
+                        slot_rect,
+                        egui::CornerRadius::ZERO,
+                        egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let clip = painter.with_clip_rect(slot_rect);
+                    clip.text(
+                        slot_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &label,
+                        egui::FontId::proportional(11.0),
+                        palette().text,
+                    );
+                    if resp.clicked() {
+                        state.commit_preset_name();
+                        state.chain.selected = Some(i);
+                        state.preset_name = preset_name;
+                    }
+                    x += box_w;
+                    if i + 1 < state.chain.slots.len() && x + 14.0 < strip.right() {
+                        painter.text(
+                            egui::pos2(x + 7.0, strip.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            ">",
+                            egui::FontId::proportional(11.0),
+                            palette().weak_text,
+                        );
+                        x += 14.0;
                     }
                 }
-                let scan_label = if state.scanning() {
-                    format!("{} Scanning...", ph::ARROWS_CLOCKWISE)
-                } else {
-                    format!("{} Scan CLAP / VST3", ph::ARROWS_CLOCKWISE)
-                };
-                if ui
-                    .add_enabled(!state.scanning(), egui::Button::new(scan_label))
-                    .on_hover_text("Scan runs in the background; the window stays usable")
-                    .clicked()
+            }
+            if !state.target_note.is_empty() {
+                ui.weak(&state.target_note);
+            }
+            let inaudible = state.chain.inaudible_active_count();
+            if inaudible > 0 {
+                ui.colored_label(
+                    if is_dark() {
+                        egui::Color32::from_rgb(0xE8, 0xA0, 0x50)
+                    } else {
+                        egui::Color32::from_rgb(0xB0, 0x5A, 0x00)
+                    },
+                    format!(
+                        "Only the first third-party plug-in in the chain is audible; \
+                         {inaudible} further active plug-in slot(s) will be stored but not heard yet. \
+                         Built-in FX in the chain are audible."
+                    ),
+                );
+            }
+            if let Some(notice) = &state.notice {
+                ui.horizontal(|ui| {
+                    if state.scanning() {
+                        ui.spinner();
+                    }
+                    ui.label(notice);
+                });
+            }
+
+            // Category path combo + icon row over the panes
+            // (reference: folder combo left, small icons right).
+            ui.horizontal(|ui| {
+                let mut filter_label = state.filter.label();
+                let nodes = category_tree(&state.entries);
+                ui.style_mut().visuals.widgets.inactive.bg_fill = palette().field_bg;
+                ui.style_mut().visuals.widgets.hovered.bg_fill = palette().field_bg;
+                egui::ComboBox::from_id_salt("chooser-category-path")
+                    .selected_text(filter_label.clone())
+                    .width((body_w - 120.0).max(180.0))
+                    .show_ui(ui, |ui| {
+                        for node in &nodes {
+                            let indent = "    ".repeat(node.depth);
+                            if ui
+                                .selectable_value(
+                                    &mut filter_label,
+                                    node.filter.label(),
+                                    format!("{indent}{}", node.label),
+                                )
+                                .changed()
+                            {
+                                state.filter = node.filter.clone();
+                            }
+                        }
+                    });
+                ui.style_mut().visuals.widgets.inactive.bg_fill = palette().face;
+                ui.style_mut().visuals.widgets.hovered.bg_fill = palette().hover;
+                let search_id = egui::Id::new("chooser-search-open");
+                let mut search_open: bool =
+                    ui.ctx().data(|d| d.get_temp(search_id).unwrap_or(false));
+                if dlg::tool_square(ui, ph::MAGNIFYING_GLASS, "Search plug-ins", true).clicked() {
+                    search_open = !search_open;
+                    if !search_open {
+                        state.search.clear();
+                    }
+                    state.search_focused = false;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(search_id, search_open));
+                if dlg::tool_square(
+                    ui,
+                    ph::ARROWS_CLOCKWISE,
+                    if state.scanning() {
+                        "Scanning CLAP / VST3 plug-ins..."
+                    } else {
+                        "Scan CLAP / VST3 plug-ins (background)"
+                    },
+                    !state.scanning(),
+                )
+                .clicked()
                 {
                     state.start_scan();
                 }
+                if search_open || !state.search.is_empty() {
+                    let search = ui.add(
+                        egui::TextEdit::singleline(&mut state.search)
+                            .hint_text("Search plug-ins")
+                            .desired_width(180.0),
+                    );
+                    if !state.search_focused {
+                        state.search_focused = true;
+                        search.request_focus();
+                    }
+                    // Enter adds the selected (or first visible) plug-in.
+                    if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if state.selected_entry.is_none() {
+                            state.selected_entry = state.visible_indices().first().copied();
+                        }
+                        if let Some(slot) = state.add_selected() {
+                            actions.push(PluginChooserAction::Added(slot));
+                        }
+                    }
+                }
             });
-            ui.strong(format!("Audio FX — {}", state.filter.label()));
-            egui::Frame::new()
-                .fill(palette().sunken)
-                .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(340.0, (list_h - 56.0).max(110.0)),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("full-c-plugin-list")
-                                .max_height((list_h - 56.0).max(110.0))
-                                .show(ui, |ui| {
-                                    let visible = state.visible_indices();
-                                    if visible.is_empty() {
-                                        ui.weak(if state.scanned {
-                                            "No plug-ins match."
-                                        } else {
-                                            "Built-ins only — Scan to find CLAP/VST3."
-                                        });
-                                    }
-                                    for i in visible {
-                                        let entry = &state.entries[i];
-                                        let text = format!(
-                                            "{}  ·  {}  ·  {}",
-                                            entry.name,
-                                            entry.vendor_label(),
-                                            entry.format.label()
-                                        );
-                                        let resp = ui
-                                            .selectable_label(state.selected_entry == Some(i), text)
-                                            .on_hover_text(format!(
-                                                "{}\n{}",
-                                                entry.category_label(),
-                                                entry.path
-                                            ));
-                                        if resp.clicked() {
-                                            state.selected_entry = Some(i);
-                                        }
-                                        if resp.double_clicked() {
-                                            state.selected_entry = Some(i);
-                                            if let Some(slot) = state.add_selected() {
-                                                actions.push(PluginChooserAction::Added(slot));
+
+            // Tree + list panes fill the height above the More fold.
+            let list_h = (ui.available_height() - 34.0).clamp(140.0, 560.0);
+            ui.horizontal_top(|ui| {
+                // Category tree: reference nodes first, the rest folded.
+                let tree_w = 168.0;
+                egui::Frame::new()
+                    .fill(palette().sunken)
+                    .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(tree_w, list_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(tree_w, list_h));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("full-c-plugin-tree")
+                                    .auto_shrink([false, false])
+                                    .max_height(list_h)
+                                    .show(ui, |ui| {
+                                        let nodes = category_tree(&state.entries);
+                                        // Reference tree (19): Audio FX with
+                                        // All/Automatable/Packaged Chains/
+                                        // Built-in/Third Party/Track Optimized.
+                                        let reference = [
+                                            PluginFilter::All,
+                                            PluginFilter::Automatable,
+                                            PluginFilter::PackagedChains,
+                                            PluginFilter::Builtin,
+                                            PluginFilter::ThirdParty,
+                                            PluginFilter::TrackOptimized,
+                                        ];
+                                        for node in nodes.iter().filter(|n| {
+                                            n.depth == 0 || reference.contains(&n.filter)
+                                        }) {
+                                            let indent = "    ".repeat(node.depth);
+                                            let text = format!(
+                                                "{}{} {}",
+                                                indent,
+                                                ph::FOLDER,
+                                                node.label
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    state.filter == node.filter,
+                                                    text,
+                                                )
+                                                .clicked()
+                                            {
+                                                state.filter = node.filter.clone();
                                             }
                                         }
+                                        dlg::more_section(
+                                            ui,
+                                            "chooser-more-categories",
+                                            "More categories",
+                                            |ui| {
+                                                for node in nodes.iter().filter(|n| {
+                                                    n.depth > 0
+                                                        && !reference.contains(&n.filter)
+                                                }) {
+                                                    let text = format!(
+                                                        "{} {} ({})",
+                                                        ph::FOLDER,
+                                                        node.label,
+                                                        node.count
+                                                    );
+                                                    if ui
+                                                        .selectable_label(
+                                                            state.filter == node.filter,
+                                                            text,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        state.filter = node.filter.clone();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                            },
+                        );
+                    });
+
+                // Plug-in list: names only, as in the reference;
+                // vendor/format/path are on the hover text.
+                let list_w = (body_w - tree_w - 12.0).max(220.0);
+                egui::Frame::new()
+                    .fill(palette().sunken)
+                    .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(list_w, list_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(list_w, list_h));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("full-c-plugin-list")
+                                    .auto_shrink([false, false])
+                                    .max_height(list_h)
+                                    .show(ui, |ui| {
+                                        let visible = state.visible_indices();
+                                        if visible.is_empty() {
+                                            ui.weak(if state.scanned {
+                                                "No plug-ins match."
+                                            } else {
+                                                "Built-ins only — scan to find CLAP/VST3."
+                                            });
+                                        }
+                                        for i in visible {
+                                            let entry = &state.entries[i];
+                                            let resp = ui
+                                                .selectable_label(
+                                                    state.selected_entry == Some(i),
+                                                    &entry.name,
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{} · {}\n{}\n{}",
+                                                    entry.vendor_label(),
+                                                    entry.format.label(),
+                                                    entry.category_label(),
+                                                    entry.path
+                                                ));
+                                            if resp.clicked() {
+                                                state.selected_entry = Some(i);
+                                            }
+                                            if resp.double_clicked() {
+                                                state.selected_entry = Some(i);
+                                                if let Some(slot) = state.add_selected() {
+                                                    actions
+                                                        .push(PluginChooserAction::Added(slot));
+                                                }
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                    });
+            });
+
+            // Selected-slot controls + preset IO, folded away.
+            dlg::more_section(ui, "chooser-more", "More: selected slot and chain presets", |ui| {
+                ui.weak(
+                    "OK sets this track's built-in FX from the chain: removing or bypassing \
+                     a built-in resets it. Cancel discards chain edits.",
+                );
+                let selected = state.chain.selected;
+                if let Some(i) = selected.filter(|i| *i < state.chain.slots.len()) {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Slot {}: {}", i + 1, state.chain.slots[i].entry.name));
+                        let mut bypassed = state.chain.slots[i].bypassed;
+                        if ui.checkbox(&mut bypassed, "Bypass").changed() {
+                            state.chain.set_bypass(i, bypassed);
+                            actions.push(PluginChooserAction::BypassToggled(i, bypassed));
+                        }
+                        if ui
+                            .add_enabled(i > 0, egui::Button::new(ph::CARET_UP))
+                            .on_hover_text("Move earlier in chain")
+                            .clicked()
+                            && state.chain.move_slot(i, i - 1)
+                        {
+                            actions.push(PluginChooserAction::Moved { from: i, to: i - 1 });
+                        }
+                        if ui
+                            .add_enabled(
+                                i + 1 < state.chain.slots.len(),
+                                egui::Button::new(ph::CARET_DOWN),
+                            )
+                            .on_hover_text("Move later in chain")
+                            .clicked()
+                            && state.chain.move_slot(i, i + 1)
+                        {
+                            actions.push(PluginChooserAction::Moved { from: i, to: i + 1 });
+                        }
+                    });
+                    let slot_name = state.chain.slots[i].entry.name.clone();
+                    let is_builtin = state.chain.slots[i].entry.format == PluginFormat::Builtin;
+                    if is_builtin {
+                        if let Some((label, _, lo, hi)) = builtin_param_spec(&slot_name) {
+                            let mut amount = PluginChain::builtin_amount(&state.chain.slots[i]);
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{slot_name} {label}"));
+                                if super::super::gui_dialogs::classic_slider(ui, egui::Slider::new(&mut amount, lo..=hi).fixed_decimals(2))
+                                    .changed()
+                                {
+                                    let slot = &mut state.chain.slots[i];
+                                    slot.param_values.retain(|(id, _)| *id != 0);
+                                    slot.param_values.push((0, amount));
+                                }
+                            });
+                        }
+                    } else {
+                        ui.weak(
+                            "Third-party parameters: use the plug-in editor \
+                             after OK (first active plug-in only).",
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Preset name:");
+                        ui.text_edit_singleline(&mut state.preset_name);
+                        ui.weak("Applied on OK.");
+                    });
+                } else {
+                    ui.weak("No chain slot selected.");
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !state.chain.slots.is_empty(),
+                            egui::Button::new(format!("{} Clear chain", ph::TRASH)),
+                        )
+                        .clicked()
+                    {
+                        state.chain.clear();
+                        state.preset_name.clear();
+                        actions.push(PluginChooserAction::Cleared);
+                    }
+                    if ui.button("Load chain preset...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Alkali chain preset", &["json"])
+                            .pick_file()
+                        {
+                            state.notice = Some(match std::fs::read_to_string(&path) {
+                                Ok(json) => match PluginChain::from_preset_json(&json) {
+                                    Ok(chain) => {
+                                        state.chain = chain;
+                                        state.confirm_clear_insert = false;
+                                        format!("Chain preset loaded from {}", path.display())
                                     }
-                                });
-                        },
-                    );
+                                    Err(e) => format!("Could not load chain preset: {e}"),
+                                },
+                                Err(e) => format!("Could not read chain preset: {e}"),
+                            });
+                        }
+                    }
                 });
-            for error in state.errors.iter().take(3) {
-                ui.weak(format!("Scan: {error}"));
-            }
+                for error in state.errors.iter().take(3) {
+                    ui.weak(format!("Scan: {error}"));
+                }
+            });
         });
 
-        // Right-hand buttons + selected-slot controls.
+        // Right button rail (reference order).
         ui.vertical(|ui| {
-            ui.set_min_width(170.0);
-            if ui
-                .add_enabled(
-                    state.selected_entry.is_some(),
-                    egui::Button::new(format!("{} Add", ph::PLUS)),
-                )
-                .clicked()
+            ui.set_width(rail_w);
+            // Only warn once OK has actually asked (empty chain at
+            // open needs no confirmation and reads plain OK).
+            let ok_label = if state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Chain is empty"))
             {
+                "OK — clear?"
+            } else {
+                "OK"
+            };
+            if dlg::dialog_button(ui, ok_label).clicked() {
+                if state.chain.slots.is_empty() && !state.confirm_clear_insert {
+                    state.confirm_clear_insert = true;
+                    state.notice = Some(
+                        "Chain is empty: OK will clear this track's insert and built-in FX. \
+                         Click OK again to confirm."
+                            .into(),
+                    );
+                } else {
+                    state.commit_preset_name();
+                    actions.push(PluginChooserAction::ApplyToTrack);
+                }
+            }
+            if dlg::dialog_button(ui, "Cancel").clicked() {
+                actions.push(PluginChooserAction::Close);
+            }
+            ui.add_space(10.0);
+            if dlg::dialog_button_enabled(ui, state.selected_entry.is_some(), "Add").clicked() {
                 if let Some(slot) = state.add_selected() {
                     actions.push(PluginChooserAction::Added(slot));
                 }
             }
             let selected = state.chain.selected;
-            if ui
-                .add_enabled(
-                    selected.is_some(),
-                    egui::Button::new(format!("{} Remove", ph::MINUS)),
-                )
-                .clicked()
-            {
+            if dlg::dialog_button_enabled(ui, selected.is_some(), "Remove").clicked() {
                 if let Some(i) = selected {
                     state.chain.remove(i);
                     state.confirm_clear_insert = false;
@@ -1281,73 +1556,9 @@ pub(crate) fn plugin_chooser_ui(
                     actions.push(PluginChooserAction::Removed(i));
                 }
             }
-            if let Some(i) = selected.filter(|i| *i < state.chain.slots.len()) {
-                let mut bypassed = state.chain.slots[i].bypassed;
-                if ui.checkbox(&mut bypassed, "Bypass").changed() {
-                    state.chain.set_bypass(i, bypassed);
-                    actions.push(PluginChooserAction::BypassToggled(i, bypassed));
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(i > 0, egui::Button::new(ph::CARET_UP))
-                        .on_hover_text("Move earlier in chain")
-                        .clicked()
-                        && state.chain.move_slot(i, i - 1)
-                    {
-                        actions.push(PluginChooserAction::Moved { from: i, to: i - 1 });
-                    }
-                    if ui
-                        .add_enabled(
-                            i + 1 < state.chain.slots.len(),
-                            egui::Button::new(ph::CARET_DOWN),
-                        )
-                        .on_hover_text("Move later in chain")
-                        .clicked()
-                        && state.chain.move_slot(i, i + 1)
-                    {
-                        actions.push(PluginChooserAction::Moved { from: i, to: i + 1 });
-                    }
-                });
-                // Built-in amount slider: the accessible FX control.
-                // Stored on the slot; OK writes it to the track.
-                let slot_name = state.chain.slots[i].entry.name.clone();
-                let is_builtin = state.chain.slots[i].entry.format == PluginFormat::Builtin;
-                if is_builtin {
-                    if let Some((label, _, lo, hi)) = builtin_param_spec(&slot_name) {
-                        let mut amount = PluginChain::builtin_amount(&state.chain.slots[i]);
-                        ui.label(format!("{slot_name} {label}"));
-                        if ui
-                            .add(egui::Slider::new(&mut amount, lo..=hi).fixed_decimals(2))
-                            .changed()
-                        {
-                            let slot = &mut state.chain.slots[i];
-                            slot.param_values.retain(|(id, _)| *id != 0);
-                            slot.param_values.push((0, amount));
-                        }
-                    }
-                } else {
-                    ui.weak(
-                        "Third-party parameters: use the plug-in editor \
-                         after OK (first active plug-in only).",
-                    );
-                }
-                ui.label("Preset name");
-                ui.text_edit_singleline(&mut state.preset_name);
-                ui.weak("Applied on OK.");
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    !state.chain.slots.is_empty(),
-                    egui::Button::new(format!("{} Clear chain", ph::TRASH)),
-                )
+            if dlg::dialog_button_enabled(ui, !state.chain.slots.is_empty(), "Save As...")
                 .clicked()
             {
-                state.chain.clear();
-                state.preset_name.clear();
-                actions.push(PluginChooserAction::Cleared);
-            }
-            if ui.button("Save chain preset...").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Alkali chain preset", &["json"])
                     .set_file_name("chain.json")
@@ -1359,57 +1570,7 @@ pub(crate) fn plugin_chooser_ui(
                     });
                 }
             }
-            if ui.button("Load chain preset...").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Alkali chain preset", &["json"])
-                    .pick_file()
-                {
-                    state.notice = Some(match std::fs::read_to_string(&path) {
-                        Ok(json) => match PluginChain::from_preset_json(&json) {
-                            Ok(chain) => {
-                                state.chain = chain;
-                                state.confirm_clear_insert = false;
-                                format!("Chain preset loaded from {}", path.display())
-                            }
-                            Err(e) => format!("Could not load chain preset: {e}"),
-                        },
-                        Err(e) => format!("Could not read chain preset: {e}"),
-                    });
-                }
-            }
         });
-    });
-
-    // Footer: Cancel / OK bottom-right, created left-to-right so tab
-    // order matches the visual order.
-    ui.separator();
-    ui.horizontal(|ui| {
-        let spacer = (ui.available_width() - 190.0).max(0.0);
-        ui.add_space(spacer);
-        if ui.button(format!("{} Cancel", ph::X)).clicked() {
-            actions.push(PluginChooserAction::Close);
-        }
-        let ok_label = if state.confirm_clear_insert {
-            format!("{} OK — clear insert?", ph::CHECK)
-        } else {
-            format!("{} OK", ph::CHECK)
-        };
-        if ui.button(ok_label).clicked() {
-            if state.chain.slots.is_empty() && !state.confirm_clear_insert {
-                // Guard against silently clearing an existing insert;
-                // the window fn only seeds a snapshot, so ask here
-                // whenever OK would apply an empty chain.
-                state.confirm_clear_insert = true;
-                state.notice = Some(
-                    "Chain is empty: OK will clear this track's insert and built-in FX. \
-                     Click OK again to confirm."
-                        .into(),
-                );
-            } else {
-                state.commit_preset_name();
-                actions.push(PluginChooserAction::ApplyToTrack);
-            }
-        }
     });
     actions
 }
@@ -1865,30 +2026,91 @@ pub(crate) fn piano_strip_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> V
     actions
 }
 
-/// Soft synth properties body: voice set (soundfont), available-voices
-/// table (Type / Patch name / Patch # / Bank MSB / Bank LSB, reference
-/// 20), volume/pan/channel, and the audition keyboard.
-pub(crate) fn soft_synth_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> Vec<SynthAction> {
-    super::super::gui_dialogs::style_dialog_ui(ui);
+/// Soft synth properties body (reference 20): synth name header with
+/// Edit button, Voice set combo, and the Available voices table
+/// (Type / Patch name / Patch # / Bank MSB / Bank LSB). Bank,
+/// channel, volume/pan and the audition keyboard fold into a closed
+/// More section (the Edit button opens it).
+pub(crate) fn soft_synth_ui(
+    ui: &mut egui::Ui,
+    state: &mut SoftSynthState,
+    synth_name: &str,
+) -> Vec<SynthAction> {
+    use super::super::gui_dialogs as dlg;
+    dlg::style_dialog_ui(ui);
     let mut actions = Vec::new();
-    ui.label(format!("{} Soft Synth", ph::PIANO_KEYS));
+    let more_id = egui::Id::new("soft-synth-more-open");
+    let mut more_open: bool = ui.ctx().data(|d| d.get_temp(more_id).unwrap_or(false));
+
+    // Header: chip + synth name left, Edit button right.
+    ui.horizontal(|ui| {
+        let (chip, _) = ui.allocate_exact_size(egui::vec2(26.0, 20.0), egui::Sense::hover());
+        let painter = ui.painter_at(chip);
+        painter.rect_filled(
+            chip,
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_rgb(0x8A, 0x3B, 0x3B),
+        );
+        painter.text(
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
+            ph::PIANO_KEYS,
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+        );
+        ui.label(egui::RichText::new(synth_name).size(12.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if dlg::dialog_button(ui, "Edit Soft Synth...").clicked() {
+                more_open = !more_open;
+            }
+            if dlg::tool_square(ui, ph::CARET_DOWN, "Next patch", true).clicked() {
+                actions.push(SynthAction::ProgramChanged(state.step_program(1)));
+            }
+            if dlg::tool_square(ui, ph::CARET_UP, "Previous patch", true).clicked() {
+                actions.push(SynthAction::ProgramChanged(state.step_program(-1)));
+            }
+        });
+    });
+    ui.separator();
+
+    // Voice set row: combo + browse/clear icons.
     ui.horizontal(|ui| {
         ui.label("Voice set:");
-        let mut path = state.soundfont_path.clone();
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut path)
-                    .hint_text("Built-in synth (or .sf2/.dls path)")
-                    .desired_width(280.0),
-            )
-            .changed()
-        {
-            state.soundfont_path = path.clone();
-            actions.push(SynthAction::SoundfontChanged(path));
-        }
-        if ui
-            .button(format!("{} Browse...", ph::FOLDER_OPEN))
-            .clicked()
+        let shown = if state.soundfont_path.is_empty() {
+            "Built-in synth (16 bit)".to_string()
+        } else {
+            std::path::Path::new(&state.soundfont_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| state.soundfont_path.clone())
+        };
+        ui.style_mut().visuals.widgets.inactive.bg_fill = palette().field_bg;
+        ui.style_mut().visuals.widgets.hovered.bg_fill = palette().field_bg;
+        egui::ComboBox::from_id_salt("synth-voice-set")
+            .selected_text(shown)
+            .width((ui.available_width() - 130.0).clamp(160.0, 340.0))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(state.soundfont_path.is_empty(), "Built-in synth (16 bit)")
+                    .clicked()
+                    && !state.soundfont_path.is_empty()
+                {
+                    state.soundfont_path.clear();
+                    actions.push(SynthAction::SoundfontChanged(String::new()));
+                }
+                if !state.soundfont_path.is_empty() {
+                    let _ = ui.selectable_label(true, &state.soundfont_path);
+                }
+            });
+        ui.style_mut().visuals.widgets.inactive.bg_fill = palette().face;
+        ui.style_mut().visuals.widgets.hovered.bg_fill = palette().hover;
+        if dlg::tool_square(
+            ui,
+            ph::FOLDER_OPEN,
+            "Browse for a soundfont (.sf2/.dls)...",
+            true,
+        )
+        .clicked()
         {
             if let Some(picked) = rfd::FileDialog::new()
                 .add_filter("Soundfont", &["sf2", "dls"])
@@ -1898,127 +2120,211 @@ pub(crate) fn soft_synth_ui(ui: &mut egui::Ui, state: &mut SoftSynthState) -> Ve
                 actions.push(SynthAction::SoundfontChanged(state.soundfont_path.clone()));
             }
         }
-        if !state.soundfont_path.is_empty() && ui.button(ph::X).clicked() {
+        if dlg::tool_square(
+            ui,
+            ph::X,
+            "Clear voice set (use built-in synth)",
+            !state.soundfont_path.is_empty(),
+        )
+        .clicked()
+        {
             state.soundfont_path.clear();
             actions.push(SynthAction::SoundfontChanged(String::new()));
         }
     });
-    ui.horizontal(|ui| {
-        ui.label("Bank MSB");
-        let mut msb = state.bank_msb as i32;
-        if ui
-            .add(egui::DragValue::new(&mut msb).range(0..=127))
-            .changed()
-        {
-            state.bank_msb = msb as u8;
-            actions.push(SynthAction::BankChanged(state.bank()));
-        }
-        ui.label("Bank LSB");
-        let mut lsb = state.bank_lsb as i32;
-        if ui
-            .add(egui::DragValue::new(&mut lsb).range(0..=127))
-            .changed()
-        {
-            state.bank_lsb = lsb as u8;
-            actions.push(SynthAction::BankChanged(state.bank()));
-        }
-        ui.label("Channel");
-        let mut channel = state.channel as i32 + 1;
-        if ui
-            .add(egui::DragValue::new(&mut channel).range(1..=16))
-            .changed()
-        {
-            state.channel = (channel - 1) as u8;
-            actions.push(SynthAction::MixerChanged);
-        }
-    });
 
     ui.label("Available voices:");
-    egui::Frame::new()
-        .fill(palette().sunken)
-        .stroke(egui::Stroke::new(1.0_f32, remap(PANE_BORDER)))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("full-c-synth-voices")
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("full-c-synth-grid")
-                        .num_columns(5)
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for head in ["Type", "Patch name", "Patch #", "Bank MSB", "Bank LSB"] {
-                                ui.strong(head);
-                            }
-                            ui.end_row();
-                            for (program, name) in GM_PROGRAMS.iter().enumerate() {
-                                let program = program as u8;
-                                if program.is_multiple_of(8) {
-                                    ui.weak(gm_family(program));
-                                    ui.end_row();
-                                }
-                                ui.label("Voice");
-                                if ui
-                                    .selectable_label(state.program == program, *name)
-                                    .clicked()
-                                {
-                                    state.program = program;
-                                    actions.push(SynthAction::ProgramChanged(program));
-                                }
-                                ui.label(program.to_string());
-                                ui.label(state.bank_msb.to_string());
-                                ui.label(state.bank_lsb.to_string());
-                                ui.end_row();
-                            }
-                        });
-                });
+    // Table with reference column widths; Patch name flexes.
+    let table_h = (ui.available_height() - if more_open { 260.0 } else { 96.0 }).clamp(90.0, 300.0);
+    let total_w = ui.available_width();
+    let cols = [
+        64.0,
+        (total_w - 64.0 - 62.0 - 72.0 - 72.0).max(110.0),
+        62.0,
+        72.0,
+        72.0,
+    ];
+    dlg::sunken_field(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, head) in ["Type", "Patch name", "Patch #", "Bank MSB", "Bank LSB"]
+                .iter()
+                .enumerate()
+            {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(cols[i], 16.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, palette().face);
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 4.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    head,
+                    egui::FontId::proportional(11.0),
+                    palette().text,
+                );
+            }
         });
+        egui::ScrollArea::vertical()
+            .id_salt("full-c-synth-voices")
+            .max_height(table_h)
+            .show(ui, |ui| {
+                for (program, name) in GM_PROGRAMS.iter().enumerate() {
+                    let program = program as u8;
+                    let selected = state.program == program;
+                    let mut clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let cells = [
+                            format!("{} Voice", ph::SPEAKER_HIGH),
+                            name.to_string(),
+                            program.to_string(),
+                            state.bank_msb.to_string(),
+                            state.bank_lsb.to_string(),
+                        ];
+                        for (i, cell) in cells.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(cols[i], 15.0),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter_at(rect);
+                            if selected {
+                                painter.rect_filled(
+                                    rect,
+                                    egui::CornerRadius::ZERO,
+                                    palette().selection_soft,
+                                );
+                            }
+                            painter.line_segment(
+                                [rect.right_top(), rect.right_bottom()],
+                                egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(0xD8))),
+                            );
+                            let clip = painter.with_clip_rect(rect);
+                            clip.text(
+                                egui::pos2(rect.left() + 4.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                cell,
+                                egui::FontId::proportional(11.0),
+                                palette().text,
+                            );
+                            if resp.clicked() {
+                                clicked = true;
+                            }
+                        }
+                    });
+                    if clicked && !selected {
+                        state.program = program;
+                        actions.push(SynthAction::ProgramChanged(program));
+                    }
+                }
+            });
+    });
+    ui.weak(format!(
+        "{} — {} (bank {})",
+        state.program,
+        state.program_name(),
+        state.bank()
+    ));
 
-    ui.horizontal(|ui| {
-        if ui.button(ph::CARET_UP).clicked() {
-            actions.push(SynthAction::ProgramChanged(state.step_program(-1)));
-        }
-        if ui.button(ph::CARET_DOWN).clicked() {
-            actions.push(SynthAction::ProgramChanged(state.step_program(1)));
-        }
-        ui.label(format!(
-            "{} — {} (bank {})",
-            state.program,
-            state.program_name(),
-            state.bank()
-        ));
-    });
-    if ui
-        .add(egui::Slider::new(&mut state.volume, 0.0..=1.5).text("Volume"))
+    // Superset controls, folded (Edit Soft Synth... toggles).
+    let header = egui::CollapsingHeader::new(
+        egui::RichText::new("More: bank, channel, volume, audition keyboard").size(11.0),
+    )
+    .id_salt("soft-synth-more")
+    .open(Some(more_open));
+    let shown = header.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Voice set path:");
+            let mut path = state.soundfont_path.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut path)
+                        .hint_text("Built-in synth (or .sf2/.dls path)")
+                        .desired_width(280.0),
+                )
+                .changed()
+            {
+                state.soundfont_path = path.clone();
+                actions.push(SynthAction::SoundfontChanged(path));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Bank MSB");
+            let mut msb = state.bank_msb as i32;
+            if ui
+                .add(egui::DragValue::new(&mut msb).range(0..=127))
+                .changed()
+            {
+                state.bank_msb = msb as u8;
+                actions.push(SynthAction::BankChanged(state.bank()));
+            }
+            ui.label("Bank LSB");
+            let mut lsb = state.bank_lsb as i32;
+            if ui
+                .add(egui::DragValue::new(&mut lsb).range(0..=127))
+                .changed()
+            {
+                state.bank_lsb = lsb as u8;
+                actions.push(SynthAction::BankChanged(state.bank()));
+            }
+            ui.label("Channel");
+            let mut channel = state.channel as i32 + 1;
+            if ui
+                .add(egui::DragValue::new(&mut channel).range(1..=16))
+                .changed()
+            {
+                state.channel = (channel - 1) as u8;
+                actions.push(SynthAction::MixerChanged);
+            }
+        });
+        if super::super::gui_dialogs::classic_slider(
+            ui,
+            egui::Slider::new(&mut state.volume, 0.0..=1.5).text("Volume"),
+        )
         .changed()
-    {
-        actions.push(SynthAction::MixerChanged);
-    }
-    if ui
-        .add(egui::Slider::new(&mut state.pan, -1.0..=1.0).text("Pan"))
+        {
+            actions.push(SynthAction::MixerChanged);
+        }
+        if super::super::gui_dialogs::classic_slider(
+            ui,
+            egui::Slider::new(&mut state.pan, -1.0..=1.0).text("Pan"),
+        )
         .changed()
-    {
-        actions.push(SynthAction::MixerChanged);
-    }
-    ui.horizontal(|ui| {
-        ui.label("Keyboard octave");
-        let mut octave = state.octave as i32;
-        if ui
-            .add(egui::DragValue::new(&mut octave).range(0..=8))
-            .changed()
         {
-            state.octave = octave as u8;
+            actions.push(SynthAction::MixerChanged);
         }
-        ui.label("Velocity");
-        let mut velocity = state.velocity as i32;
-        if ui
-            .add(egui::DragValue::new(&mut velocity).range(1..=127))
-            .changed()
-        {
-            state.velocity = velocity as u8;
-        }
-        ui.weak("Click/drag the keys to audition.");
+        ui.horizontal(|ui| {
+            ui.label("Keyboard octave");
+            let mut octave = state.octave as i32;
+            if ui
+                .add(egui::DragValue::new(&mut octave).range(0..=8))
+                .changed()
+            {
+                state.octave = octave as u8;
+            }
+            ui.label("Velocity");
+            let mut velocity = state.velocity as i32;
+            if ui
+                .add(egui::DragValue::new(&mut velocity).range(1..=127))
+                .changed()
+            {
+                state.velocity = velocity as u8;
+            }
+            ui.weak("Click/drag the keys to audition.");
+        });
+        actions.extend(piano_strip_ui(ui, state));
     });
-    actions.extend(piano_strip_ui(ui, state));
+    // CollapsingHeader with .open(Some(..)) is controlled: track the
+    // header click ourselves so Edit and the header stay in sync.
+    if shown.header_response.clicked() {
+        more_open = !more_open;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(more_id, more_open));
     state.sanitize();
     actions
 }
@@ -2091,12 +2397,12 @@ pub(crate) fn gain_db_label(gain: f32) -> String {
 /// 5.1 speaker positions in XY-pad coordinates (x right, y rear),
 /// in render channel order.
 pub(crate) const SPEAKERS_5_1: [(&str, f32, f32); 6] = [
-    ("L", -0.8, -0.8),
-    ("R", 0.8, -0.8),
-    ("C", 0.0, -0.92),
+    ("L", -0.78, -0.78),
+    ("R", 0.78, -0.78),
+    ("C", 0.0, -0.82),
     ("LFE", 0.45, -0.55),
-    ("Ls", -0.8, 0.8),
-    ("Rs", 0.8, 0.8),
+    ("Ls", -0.78, 0.76),
+    ("Rs", 0.78, 0.76),
 ];
 
 /// Surround panner state for one track.
@@ -2322,35 +2628,59 @@ fn pad_pos(rect: egui::Rect, x: f32, y: f32) -> egui::Pos2 {
     )
 }
 
-/// Draw the 5.1 speaker layout diagram inside `rect`: one labelled
-/// speaker per channel, disc radius/brightness following its gain,
-/// with the dB value under the front three (as in the reference).
+/// Draw the 5.1 speaker layout inside `rect` as in the reference:
+/// blue speaker cones in grey arcs at the corners and top centre,
+/// each with its dB value. Cone size/brightness follows the gain.
+/// The LFE has no cone in the reference (it is the header toggle).
 pub(crate) fn draw_speaker_layout(painter: &egui::Painter, rect: egui::Rect, gains: SurroundGains) {
     let values = gains.as_array();
-    for (i, (label, x, y)) in SPEAKERS_5_1.iter().enumerate() {
+    for (i, (_label, x, y)) in SPEAKERS_5_1.iter().enumerate() {
+        if i == 3 {
+            continue; // LFE: header toggle, no cone
+        }
         let centre = pad_pos(rect, *x, *y);
         let gain = values[i].clamp(0.0, 1.5);
-        let radius = 7.0 + gain * 9.0;
-        let shade = (90.0 + gain * 110.0).min(255.0) as u8;
-        painter.circle_filled(centre, radius, egui::Color32::from_rgb(60, 90, shade));
-        painter.circle_stroke(
-            centre,
-            radius,
-            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(70))),
+        // Grey arc disc behind the cone.
+        let disc_r = 26.0;
+        painter.circle_filled(centre, disc_r, remap(egui::Color32::from_gray(0xE2)));
+        // Speaker cone pointing toward the pad centre.
+        let dir = (rect.center() - centre).normalized();
+        let perp = egui::vec2(-dir.y, dir.x);
+        let size = 9.0 + gain * 7.0;
+        let tip = centre + dir * size;
+        let base_a = centre - dir * (size * 0.55) + perp * (size * 0.8);
+        let base_b = centre - dir * (size * 0.55) - perp * (size * 0.8);
+        let shade = (110.0 + gain * 120.0).min(255.0) as u8;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, base_a, base_b],
+            egui::Color32::from_rgb(0x30, 0x50, shade),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x20, 0x30, 0x80)),
+        ));
+        painter.circle_filled(
+            centre - dir * (size * 0.55),
+            3.0,
+            egui::Color32::from_rgb(0x20, 0x30, 0x80),
         );
+        // dB value under front speakers, above rear ones.
+        // Front labels sit under the disc; rear labels inside it,
+        // clear of the pad edge and caption.
+        let (label_pos, align) = if *y < 0.0 {
+            (
+                centre + egui::vec2(0.0, disc_r - 4.0),
+                egui::Align2::CENTER_TOP,
+            )
+        } else {
+            (
+                centre + egui::vec2(0.0, disc_r - 12.0),
+                egui::Align2::CENTER_CENTER,
+            )
+        };
         painter.text(
-            centre,
-            egui::Align2::CENTER_CENTER,
-            *label,
-            egui::FontId::proportional(9.0),
-            egui::Color32::WHITE,
-        );
-        painter.text(
-            centre + egui::vec2(0.0, radius + 2.0),
-            egui::Align2::CENTER_TOP,
+            label_pos,
+            align,
             gain_db_label(values[i]),
-            egui::FontId::proportional(9.0),
-            remap(egui::Color32::from_gray(70)),
+            egui::FontId::proportional(10.0),
+            palette().text,
         );
     }
 }
@@ -2365,207 +2695,295 @@ pub(crate) enum SurroundAction {
     LfeChanged,
 }
 
-/// Surround panner body: XY pad (drag = position; dragging near the
-/// selected keyframe moves that keyframe), keyframe list, LFE slider,
-/// centre/smoothness, and the speaker diagram with live gains at the
-/// cursor beat.
+/// Surround panner body (reference 21): track header with LFE
+/// toggle, square XY pad with speaker cones and dashed grid,
+/// "Add Channels (0 dB Center)" caption, Center and Smoothness
+/// sliders. LFE send, numeric position and the keyframe list fold
+/// into a closed More section.
 pub(crate) fn surround_panner_ui(
     ui: &mut egui::Ui,
     state: &mut SurroundState,
     cursor_beat: f32,
+    track_name: &str,
 ) -> Vec<SurroundAction> {
-    super::super::gui_dialogs::style_dialog_ui(ui);
+    use super::super::gui_dialogs as dlg;
+    dlg::style_dialog_ui(ui);
     let mut actions = Vec::new();
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(240.0, 240.0), egui::Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, palette().sunken);
-            // Dashed-feel grid: quarter lines (reference shows a dotted grid).
-            for i in 1..4 {
-                let fx = rect.left() + rect.width() * i as f32 / 4.0;
-                let fy = rect.top() + rect.height() * i as f32 / 4.0;
-                let grid_colour = if is_dark() {
-                    egui::Color32::from_rgb(0x6E, 0x54, 0x3E)
-                } else {
-                    egui::Color32::from_rgb(0xD8, 0xB0, 0x90)
-                };
-                let grid = egui::Stroke::new(1.0_f32, grid_colour);
-                painter.line_segment(
-                    [egui::pos2(fx, rect.top()), egui::pos2(fx, rect.bottom())],
-                    grid,
-                );
-                painter.line_segment(
-                    [egui::pos2(rect.left(), fy), egui::pos2(rect.right(), fy)],
-                    grid,
-                );
-            }
-            // Speaker diagram under the path/dot.
-            draw_speaker_layout(&painter, rect, state.gains_at(cursor_beat));
-            // Keyframe path.
-            for w in state.keyframes.windows(2) {
-                painter.line_segment(
-                    [pad_pos(rect, w[0].x, w[0].y), pad_pos(rect, w[1].x, w[1].y)],
-                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0xE0, 0x90, 0x30)),
-                );
-            }
-            for (i, key) in state.keyframes.iter().enumerate() {
-                let pos = pad_pos(rect, key.x, key.y);
-                let fill = if state.selected == Some(i) {
-                    egui::Color32::from_rgb(0xE0, 0x40, 0x30)
-                } else {
-                    egui::Color32::from_rgb(0xF0, 0xC8, 0x60)
-                };
-                painter.rect_filled(
-                    egui::Rect::from_center_size(pos, egui::vec2(9.0, 9.0)),
-                    0.0,
-                    fill,
-                );
-            }
-            // Current position at the cursor beat.
-            let (cx, cy, _) = state.position_at(cursor_beat);
-            painter.circle_filled(
-                pad_pos(rect, cx, cy),
-                6.0,
-                egui::Color32::from_rgb(0x30, 0x90, 0x50),
-            );
-            painter.rect_stroke(
-                rect,
-                0.0,
-                egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
-                egui::StrokeKind::Inside,
-            );
-            if resp.dragged() || resp.clicked() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let x = (((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0).clamp(-1.0, 1.0);
-                    let y = (((pos.y - rect.top()) / rect.height()) * 2.0 - 1.0).clamp(-1.0, 1.0);
-                    state.x = x;
-                    state.y = y;
-                    // Dragging with a keyframe selected moves that keyframe.
-                    if let Some(i) = state.selected {
-                        if let Some(key) = state.keyframes.get(i).copied() {
-                            state.move_keyframe(i, key.beat, x, y);
-                            actions.push(SurroundAction::KeyframeMoved(i));
-                        }
-                    }
-                    actions.push(SurroundAction::PositionChanged);
-                }
-            }
-            ui.label("Add Channels (0 dB Center)");
-            if ui
-                .add(egui::Slider::new(&mut state.center, 0.0..=1.0).text("Center"))
-                .changed()
-            {
-                actions.push(SurroundAction::PositionChanged);
-            }
-            if ui
-                .add(egui::Slider::new(&mut state.smoothness, 0.0..=1.0).text("Smoothness"))
-                .changed()
-            {
-                actions.push(SurroundAction::PositionChanged);
-            }
-            ui.label(format!("{:.0} %", state.smoothness * 100.0));
-        });
+    let lfe_id = egui::Id::new("surround-lfe-open");
+    let mut lfe_open: bool = ui.ctx().data(|d| d.get_temp(lfe_id).unwrap_or(false));
 
-        ui.vertical(|ui| {
-            ui.label(format!("{} LFE", ph::SPEAKER_HIGH));
+    // Header: chip + track name, LFE toggle at the right.
+    ui.horizontal(|ui| {
+        let (chip, _) = ui.allocate_exact_size(egui::vec2(26.0, 20.0), egui::Sense::hover());
+        let painter = ui.painter_at(chip);
+        painter.rect_filled(
+            chip,
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_rgb(0x2E, 0x5E, 0x8A),
+        );
+        painter.text(
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
+            ph::SPEAKER_HIGH,
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+        );
+        let name_w = (ui.available_width() - 90.0).max(60.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(name_w, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(egui::RichText::new(track_name).size(12.0));
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(egui::Slider::new(&mut state.lfe, 0.0..=1.5).text("LFE send"))
-                .changed()
+                .selectable_label(lfe_open, "LFE")
+                .on_hover_text("LFE send level")
+                .clicked()
+            {
+                lfe_open = !lfe_open;
+            }
+            ui.label(ph::ARROWS_OUT_CARDINAL)
+                .on_hover_text("Drag in the pad to position this track");
+        });
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(lfe_id, lfe_open));
+    if lfe_open {
+        ui.horizontal(|ui| {
+            ui.label("LFE send:");
+            if super::super::gui_dialogs::classic_slider(
+                ui,
+                egui::Slider::new(&mut state.lfe, 0.0..=1.5).show_value(false),
+            )
+            .changed()
             {
                 actions.push(SurroundAction::LfeChanged);
             }
-            if ui
-                .add(egui::Slider::new(&mut state.x, -1.0..=1.0).text("Left / right"))
-                .changed()
+            ui.label(gain_db_label(state.lfe));
+        });
+    }
+
+    // XY pad.
+    let pad_size = ui.available_width().clamp(200.0, 300.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(pad_size, pad_size),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, palette().sunken);
+    // Dashed orange grid (reference): 3x3 divisions.
+    let grid_colour = if is_dark() {
+        egui::Color32::from_rgb(0xB0, 0x70, 0x40)
+    } else {
+        egui::Color32::from_rgb(0xE0, 0x90, 0x50)
+    };
+    for i in 1..3 {
+        let fx = rect.left() + rect.width() * i as f32 / 3.0;
+        let fy = rect.top() + rect.height() * i as f32 / 3.0;
+        for (a, b) in [
+            (egui::pos2(fx, rect.top()), egui::pos2(fx, rect.bottom())),
+            (egui::pos2(rect.left(), fy), egui::pos2(rect.right(), fy)),
+        ] {
+            let len = (b - a).length();
+            let dir = (b - a) / len;
+            let mut t = 0.0;
+            while t < len {
+                let end = (t + 5.0).min(len);
+                painter.line_segment(
+                    [a + dir * t, a + dir * end],
+                    egui::Stroke::new(1.0_f32, grid_colour),
+                );
+                t += 9.0;
+            }
+        }
+    }
+    draw_speaker_layout(&painter, rect, state.gains_at(cursor_beat));
+    // Keyframe path + markers.
+    for w in state.keyframes.windows(2) {
+        painter.line_segment(
+            [pad_pos(rect, w[0].x, w[0].y), pad_pos(rect, w[1].x, w[1].y)],
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0xE0, 0x90, 0x30)),
+        );
+    }
+    for (i, key) in state.keyframes.iter().enumerate() {
+        let pos = pad_pos(rect, key.x, key.y);
+        let fill = if state.selected == Some(i) {
+            egui::Color32::from_rgb(0xE0, 0x40, 0x30)
+        } else {
+            egui::Color32::from_rgb(0xF0, 0xC8, 0x60)
+        };
+        painter.rect_filled(
+            egui::Rect::from_center_size(pos, egui::vec2(9.0, 9.0)),
+            egui::CornerRadius::ZERO,
+            fill,
+        );
+    }
+    // Current position: orange diamond (reference marker).
+    let (cx, cy, _) = state.position_at(cursor_beat);
+    let pos = pad_pos(rect, cx, cy);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pos + egui::vec2(0.0, -7.0),
+            pos + egui::vec2(7.0, 0.0),
+            pos + egui::vec2(0.0, 7.0),
+            pos + egui::vec2(-7.0, 0.0),
+        ],
+        egui::Color32::from_rgb(0xF0, 0x80, 0x20),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xA0, 0x50, 0x10)),
+    ));
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 6.0),
+        egui::Align2::CENTER_BOTTOM,
+        "Add Channels (0 dB Center)",
+        egui::FontId::proportional(11.0),
+        palette().text,
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
+        egui::StrokeKind::Inside,
+    );
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let x = (((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let y = (((pos.y - rect.top()) / rect.height()) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            state.x = x;
+            state.y = y;
+            if let Some(i) = state.selected {
+                if let Some(key) = state.keyframes.get(i).copied() {
+                    state.move_keyframe(i, key.beat, x, y);
+                    actions.push(SurroundAction::KeyframeMoved(i));
+                }
+            }
+            actions.push(SurroundAction::PositionChanged);
+        }
+    }
+
+    // Center / Smoothness sliders with right-hand values.
+    let center_label = gain_db_label(state.center);
+    let smoothness_label = format!("{:.0} %", state.smoothness * 100.0);
+    for (label, value, shown) in [
+        ("Center:", &mut state.center, center_label),
+        ("Smoothness:", &mut state.smoothness, smoothness_label),
+    ] {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(78.0, 21.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(label);
+                },
+            );
+            let slider_w = (ui.available_width() - 52.0).max(80.0);
+            ui.style_mut().spacing.slider_width = slider_w;
+            if super::super::gui_dialogs::classic_slider(
+                ui,
+                egui::Slider::new(value, 0.0..=1.0).show_value(false),
+            )
+            .changed()
             {
                 actions.push(SurroundAction::PositionChanged);
             }
+            ui.label(shown);
+        });
+    }
+
+    // Superset: numeric position + keyframes, folded.
+    dlg::more_section(ui, "surround-more", "More: position and keyframes", |ui| {
+        if super::super::gui_dialogs::classic_slider(
+            ui,
+            egui::Slider::new(&mut state.x, -1.0..=1.0).text("Left / right"),
+        )
+        .changed()
+        {
+            actions.push(SurroundAction::PositionChanged);
+        }
+        if super::super::gui_dialogs::classic_slider(
+            ui,
+            egui::Slider::new(&mut state.y, -1.0..=1.0).text("Front / rear"),
+        )
+        .changed()
+        {
+            actions.push(SurroundAction::PositionChanged);
+        }
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .add(egui::Slider::new(&mut state.y, -1.0..=1.0).text("Front / rear"))
-                .changed()
+                .button(format!("{} Keyframe at {:.1}", ph::PLUS, cursor_beat))
+                .clicked()
             {
-                actions.push(SurroundAction::PositionChanged);
+                state.add_keyframe(cursor_beat);
+                actions.push(SurroundAction::KeyframeAdded(cursor_beat));
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(format!("{} Keyframe at {:.1}", ph::PLUS, cursor_beat))
-                    .clicked()
-                {
-                    state.add_keyframe(cursor_beat);
-                    actions.push(SurroundAction::KeyframeAdded(cursor_beat));
+            if ui
+                .add_enabled(
+                    state.selected.is_some(),
+                    egui::Button::new(format!("{} Delete", ph::TRASH)),
+                )
+                .clicked()
+            {
+                if let Some(i) = state.selected {
+                    state.delete_keyframe(i);
+                    actions.push(SurroundAction::KeyframeDeleted(i));
                 }
-                if ui
-                    .add_enabled(
-                        state.selected.is_some(),
-                        egui::Button::new(format!("{} Delete", ph::TRASH)),
-                    )
-                    .clicked()
-                {
-                    if let Some(i) = state.selected {
-                        state.delete_keyframe(i);
-                        actions.push(SurroundAction::KeyframeDeleted(i));
-                    }
+            }
+            if ui
+                .add_enabled(!state.keyframes.is_empty(), egui::Button::new("Clear"))
+                .clicked()
+            {
+                state.clear_keyframes();
+                actions.push(SurroundAction::Cleared);
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("full-c-surround-keys")
+            .max_height(130.0)
+            .show(ui, |ui| {
+                let mut move_to: Option<(usize, f32, f32, f32)> = None;
+                for (i, key) in state.keyframes.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                state.selected == Some(i),
+                                format!("#{i} beat {:.2}", key.beat),
+                            )
+                            .clicked()
+                        {
+                            state.selected = Some(i);
+                            state.x = key.x;
+                            state.y = key.y;
+                            state.lfe = key.lfe;
+                        }
+                        let mut beat = key.beat;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut beat)
+                                    .range(0.0..=4096.0)
+                                    .speed(0.05),
+                            )
+                            .changed()
+                        {
+                            move_to = Some((i, beat, key.x, key.y));
+                        }
+                        ui.weak(format!("x {:.2} y {:.2} lfe {:.2}", key.x, key.y, key.lfe));
+                    });
                 }
-                if ui
-                    .add_enabled(!state.keyframes.is_empty(), egui::Button::new("Clear"))
-                    .clicked()
-                {
-                    state.clear_keyframes();
-                    actions.push(SurroundAction::Cleared);
+                if let Some((i, beat, x, y)) = move_to {
+                    state.move_keyframe(i, beat, x, y);
+                    actions.push(SurroundAction::KeyframeMoved(i));
                 }
             });
-            egui::ScrollArea::vertical()
-                .id_salt("full-c-surround-keys")
-                .max_height(150.0)
-                .show(ui, |ui| {
-                    let mut move_to: Option<(usize, f32, f32, f32)> = None;
-                    for (i, key) in state.keyframes.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    state.selected == Some(i),
-                                    format!("#{i} beat {:.2}", key.beat),
-                                )
-                                .clicked()
-                            {
-                                state.selected = Some(i);
-                                state.x = key.x;
-                                state.y = key.y;
-                                state.lfe = key.lfe;
-                            }
-                            let mut beat = key.beat;
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut beat)
-                                        .range(0.0..=4096.0)
-                                        .speed(0.05),
-                                )
-                                .changed()
-                            {
-                                move_to = Some((i, beat, key.x, key.y));
-                            }
-                            ui.weak(format!("x {:.2} y {:.2} lfe {:.2}", key.x, key.y, key.lfe));
-                        });
-                    }
-                    if let Some((i, beat, x, y)) = move_to {
-                        state.move_keyframe(i, beat, x, y);
-                        actions.push(SurroundAction::KeyframeMoved(i));
-                    }
-                });
-            let gains = state.gains_at(cursor_beat);
-            ui.weak(format!(
-                "L {}  R {}  C {}  LFE {}  Ls {}  Rs {} dB",
-                gain_db_label(gains.l),
-                gain_db_label(gains.r),
-                gain_db_label(gains.c),
-                gain_db_label(gains.lfe),
-                gain_db_label(gains.ls),
-                gain_db_label(gains.rs),
-            ));
-        });
+        let gains = state.gains_at(cursor_beat);
+        ui.weak(format!(
+            "L {}  R {}  C {}  LFE {}  Ls {}  Rs {} dB",
+            gain_db_label(gains.l),
+            gain_db_label(gains.r),
+            gain_db_label(gains.c),
+            gain_db_label(gains.lfe),
+            gain_db_label(gains.ls),
+            gain_db_label(gains.rs),
+        ));
     });
     actions
 }
@@ -2788,57 +3206,171 @@ pub(crate) fn peak_columns(peaks: &[f32], columns: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Waveform preview from a peaks slice: white pane, bar gridlines,
-/// mirrored waveform in the track colour, centre line. Returns the
-/// response so callers can seek/audition on click.
-pub(crate) fn draw_waveform_preview(
+/// Read-only source facts shown in the Track Properties info block
+/// (reference 23, left column under the pitch field).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TrackPropsInfo {
+    pub copyright: String,
+    /// e.g. "44,100 Hz, 16 Bit, Stereo".
+    pub attributes: String,
+    /// e.g. "120.000 BPM" (empty when unknown).
+    pub tempo: String,
+    /// e.g. "2.8 MB, 705,600 samples".
+    pub size: String,
+    pub file_name: String,
+    pub location: String,
+    /// Source duration in seconds (time ruler); 0 = unknown.
+    pub duration_secs: f32,
+}
+
+/// Stereo waveform preview (reference 23): bar ruler on top, two
+/// waveform lanes in the track colour on a white pane, time ruler
+/// below, grey tail past the loop end. Returns the response so
+/// callers can seek/audition on click.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_stereo_waveform(
     ui: &mut egui::Ui,
-    peaks: &[f32],
+    left: &[f32],
+    right: &[f32],
     color: [u8; 3],
+    loop_beats: f32,
+    beats_per_bar: f32,
+    duration_secs: f32,
     height: f32,
 ) -> egui::Response {
     let width = ui.available_width().max(200.0);
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(width, height.max(40.0)), egui::Sense::click());
+    let ruler_h = 16.0;
+    let total_h = height.max(80.0) + ruler_h * 2.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, total_h), egui::Sense::click());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, palette().sunken);
-    // Vertical gridlines every eighth (one bar of an 8-beat loop).
-    for i in 1..8 {
-        let x = rect.left() + rect.width() * i as f32 / 8.0;
+    let wave_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.top() + ruler_h),
+        egui::pos2(rect.right(), rect.bottom() - ruler_h),
+    );
+    // Grey tail past the loop end, as in the reference.
+    let view_beats = (loop_beats * 1.12).max(1.0);
+    let end_x = rect.left() + rect.width() * (loop_beats / view_beats).clamp(0.05, 1.0);
+    painter.rect_filled(wave_rect, egui::CornerRadius::ZERO, palette().sunken);
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(end_x, wave_rect.top()), wave_rect.right_bottom()),
+        egui::CornerRadius::ZERO,
+        palette().empty_bg,
+    );
+    // Bar gridlines + ruler labels (1.1, 2.1, ...).
+    let per_bar = beats_per_bar.max(1.0);
+    let bars = (view_beats / per_bar).ceil() as u32;
+    for bar in 0..=bars {
+        let beat = bar as f32 * per_bar;
+        let x = rect.left() + rect.width() * beat / view_beats;
+        if x > rect.right() {
+            break;
+        }
         painter.line_segment(
-            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(220))),
+            [
+                egui::pos2(x, wave_rect.top()),
+                egui::pos2(x, wave_rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(210))),
+        );
+        painter.text(
+            egui::pos2(x + 2.0, rect.top() + 2.0),
+            egui::Align2::LEFT_TOP,
+            format!("{}.1", bar + 1),
+            egui::FontId::proportional(10.0),
+            palette().text,
         );
     }
-    let mid = rect.center().y;
-    painter.line_segment(
-        [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
-        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(160))),
-    );
-    if peaks.is_empty() {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "No waveform (no loadable audio source)",
-            egui::FontId::default(),
-            remap(egui::Color32::GRAY),
+    // Beat subdivisions, fainter.
+    let mut beat = 0.0f32;
+    while beat < view_beats {
+        let x = rect.left() + rect.width() * beat / view_beats;
+        painter.line_segment(
+            [
+                egui::pos2(x, wave_rect.top()),
+                egui::pos2(x, wave_rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(232))),
         );
-    } else {
-        let columns = rect.width().ceil().max(1.0) as usize;
-        let wave = egui::Color32::from_rgb(color[0], color[1], color[2]);
-        let half = (rect.height() / 2.0 - 2.0).max(1.0);
+        beat += 1.0;
+    }
+    // Two lanes.
+    let lane_h = wave_rect.height() / 2.0;
+    let wave_colour = egui::Color32::from_rgb(color[0], color[1], color[2]);
+    for (lane, peaks) in [(0usize, left), (1usize, right)] {
+        let top = wave_rect.top() + lane as f32 * lane_h;
+        let mid = top + lane_h / 2.0;
+        painter.line_segment(
+            [egui::pos2(wave_rect.left(), mid), egui::pos2(end_x, mid)],
+            egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(190))),
+        );
+        if peaks.is_empty() {
+            if lane == 0 {
+                painter.text(
+                    wave_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "No waveform (no loadable audio source)",
+                    egui::FontId::proportional(11.0),
+                    palette().weak_text,
+                );
+            }
+            continue;
+        }
+        let columns = (end_x - wave_rect.left()).ceil().max(1.0) as usize;
+        let half = (lane_h / 2.0 - 2.0).max(1.0);
         for (col, peak) in peak_columns(peaks, columns).iter().enumerate() {
             let extent = (peak.clamp(0.0, 1.0) * half).max(0.5);
-            let x = rect.left() + col as f32 + 0.5;
+            let x = wave_rect.left() + col as f32 + 0.5;
             painter.line_segment(
                 [egui::pos2(x, mid - extent), egui::pos2(x, mid + extent)],
-                egui::Stroke::new(1.0_f32, wave),
+                egui::Stroke::new(1.0_f32, wave_colour),
             );
         }
     }
+    painter.line_segment(
+        [
+            egui::pos2(wave_rect.left(), wave_rect.center().y),
+            egui::pos2(wave_rect.right(), wave_rect.center().y),
+        ],
+        egui::Stroke::new(1.0_f32, remap(egui::Color32::from_gray(160))),
+    );
+    // Time ruler below.
+    if duration_secs > 0.0 {
+        let view_secs = duration_secs * view_beats / loop_beats.max(0.25);
+        let step = if view_secs > 60.0 {
+            10.0
+        } else if view_secs > 24.0 {
+            4.0
+        } else {
+            2.0
+        };
+        let mut t = 0.0f32;
+        while t <= view_secs {
+            let x = rect.left() + rect.width() * t / view_secs;
+            if x > rect.right() {
+                break;
+            }
+            painter.line_segment(
+                [
+                    egui::pos2(x, rect.bottom() - ruler_h),
+                    egui::pos2(x, rect.bottom() - ruler_h + 4.0),
+                ],
+                egui::Stroke::new(1.0_f32, palette().weak_text),
+            );
+            let mins = (t / 60.0) as u32;
+            let secs = (t % 60.0) as u32;
+            painter.text(
+                egui::pos2(x + 2.0, rect.bottom() - ruler_h + 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("00:{mins:02}:{secs:02}"),
+                egui::FontId::proportional(10.0),
+                palette().text,
+            );
+            t += step;
+        }
+    }
     painter.rect_stroke(
-        rect,
-        0.0,
+        wave_rect,
+        egui::CornerRadius::ZERO,
         egui::Stroke::new(1.0_f32, remap(PANE_BORDER)),
         egui::StrokeKind::Inside,
     );
@@ -2853,57 +3385,247 @@ pub(crate) enum TrackPropsAction {
     ReloadSource,
     /// Pick a replacement source file.
     ReplaceSource,
+    /// Preview the source from the start.
+    Preview,
+    StopPreview,
+    /// MIDI tracks: open the Event List (reference List Editor tab).
+    OpenListEditor,
 }
 
-/// Track properties body: General/Stretch tabs, field grid, colour
-/// swatches, waveform preview, Apply/Revert. `dirty` drives the
-/// Apply/Revert enablement (caller computes `state.differs_from(track)`).
+/// Display label for a track kind in the Track type combo.
+fn track_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "loop" => "Loop",
+        "oneshot" => "One-shot",
+        "beatmapped" => "Beatmapped",
+        "midi" => "MIDI",
+        "bus" => "Bus",
+        "video" => "Video",
+        _ => "Loop",
+    }
+}
+
+/// Track properties body (reference 23): name header with
+/// Reload.../Replace..., General/Stretch tabs, left field column
+/// (Track type, Pitch shift, source info) beside the stereo
+/// waveform, transport row underneath. Superset fields fold into a
+/// closed More section. `dirty` drives Apply/Revert enablement.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn track_properties_ui(
     ui: &mut egui::Ui,
     state: &mut TrackPropsState,
-    peaks: &[f32],
+    left_peaks: &[f32],
+    right_peaks: &[f32],
+    info: &TrackPropsInfo,
+    beats_per_bar: f32,
+    position_label: &str,
     dirty: bool,
 ) -> Vec<TrackPropsAction> {
-    super::super::gui_dialogs::style_dialog_ui(ui);
+    use super::super::gui_dialogs as dlg;
+    dlg::style_dialog_ui(ui);
     let mut actions = Vec::new();
+
+    // Header: colour chip + name, Reload/Replace + apply/revert right.
     ui.horizontal(|ui| {
-        ui.label(format!("{} Track Properties", ph::WAVEFORM));
+        let (chip, _) = ui.allocate_exact_size(egui::vec2(26.0, 20.0), egui::Sense::hover());
+        let painter = ui.painter_at(chip);
+        painter.rect_filled(
+            chip,
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_rgb(state.color[0], state.color[1], state.color[2]),
+        );
+        painter.text(
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
+            ph::WAVEFORM,
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+        );
+        ui.label(egui::RichText::new(&state.name).size(12.0));
         if dirty {
             ui.weak("(modified)");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Replace...").clicked() {
+            if dlg::tool_square(ui, ph::ARROW_COUNTER_CLOCKWISE, "Revert changes", dirty).clicked()
+            {
+                actions.push(TrackPropsAction::Revert);
+            }
+            if dlg::tool_square(ui, ph::FLOPPY_DISK, "Apply changes", dirty).clicked() {
+                actions.push(TrackPropsAction::Apply);
+            }
+            ui.separator();
+            if ui.button(format!("{} Replace...", ph::FILE)).clicked() {
                 actions.push(TrackPropsAction::ReplaceSource);
             }
-            if ui.button("Reload...").clicked() {
+            if ui
+                .button(format!("{} Reload...", ph::ARROWS_CLOCKWISE))
+                .clicked()
+            {
                 actions.push(TrackPropsAction::ReloadSource);
             }
         });
     });
-    ui.horizontal(|ui| {
-        for (i, label) in ["General", "Stretch"].iter().enumerate() {
-            if ui.selectable_label(state.tab == i, *label).clicked() {
-                state.tab = i;
-            }
-        }
-    });
-    ui.separator();
 
-    if state.tab == 0 {
-        egui::Grid::new("full-c-track-props")
+    let is_midi = state.kind == "midi";
+    let tab_labels: &[&str] = if is_midi {
+        &["General", "List Editor"]
+    } else {
+        &["General", "Stretch"]
+    };
+    if state.tab >= tab_labels.len() {
+        state.tab = 0;
+    }
+    let (clicked, ()) = dlg::tabbed_page(ui, tab_labels, state.tab, |ui| {
+        ui.horizontal_top(|ui| {
+            // Left field column.
+            ui.vertical(|ui| {
+                ui.set_width(232.0);
+                egui::Grid::new("track-props-fields")
+                    .num_columns(2)
+                    .spacing([6.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label("Track type:");
+                        let mut label = track_kind_label(&state.kind).to_string();
+                        let kinds: &[&str] = if state.tab == 1 && !is_midi {
+                            &["loop", "oneshot", "beatmapped"]
+                        } else {
+                            &TRACK_KINDS
+                        };
+                        let labels: Vec<&str> = kinds.iter().map(|k| track_kind_label(k)).collect();
+                        if dlg::combo_plain(ui, "track-props-kind", &mut label, &labels, 130.0) {
+                            if let Some(kind) = kinds.iter().find(|k| track_kind_label(k) == label)
+                            {
+                                state.kind = kind.to_string();
+                            }
+                        }
+                        ui.end_row();
+                        ui.label("Pitch shift (semitones):");
+                        ui.add(
+                            egui::DragValue::new(&mut state.pitch_shift)
+                                .range(-24.0..=24.0)
+                                .speed(0.05)
+                                .fixed_decimals(3),
+                        );
+                        ui.end_row();
+                        if state.tab == 1 && !is_midi {
+                            ui.label("Loop beats:");
+                            ui.add(
+                                egui::DragValue::new(&mut state.loop_beats)
+                                    .range(0.25..=512.0)
+                                    .speed(0.25),
+                            );
+                            ui.end_row();
+                            ui.label("Detected tempo (BPM):");
+                            let mut bpm = state.detected_bpm.unwrap_or(0.0);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut bpm)
+                                        .range(0.0..=400.0)
+                                        .speed(0.1)
+                                        .fixed_decimals(3),
+                                )
+                                .changed()
+                            {
+                                state.detected_bpm = if bpm > 0.0 { Some(bpm) } else { None };
+                            }
+                            ui.end_row();
+                            ui.label("Root note:");
+                            let mut root_label = state
+                                .root_note
+                                .map(note_name)
+                                .unwrap_or_else(|| "None".into());
+                            let mut options: Vec<String> = vec!["None".into()];
+                            options.extend((0..128u8).map(note_name));
+                            let refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
+                            if dlg::combo_plain(
+                                ui,
+                                "track-props-root",
+                                &mut root_label,
+                                &refs,
+                                90.0,
+                            ) {
+                                state.root_note = (0..128u8).find(|n| note_name(*n) == root_label);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if state.tab == 1 && !is_midi {
+                    ui.horizontal(|ui| {
+                        ui.toggle_value(&mut state.reversed, "Reversed");
+                        ui.toggle_value(&mut state.invert, "Invert phase");
+                    });
+                }
+                ui.separator();
+                // Source info block (reference left column).
+                egui::Grid::new("track-props-info")
+                    .num_columns(2)
+                    .spacing([6.0, 3.0])
+                    .show(ui, |ui| {
+                        for (label, value) in [
+                            ("Copyright:", info.copyright.as_str()),
+                            ("Attributes:", info.attributes.as_str()),
+                            ("Tempo:", info.tempo.as_str()),
+                            ("Size:", info.size.as_str()),
+                            ("File name:", info.file_name.as_str()),
+                            ("Location:", info.location.as_str()),
+                        ] {
+                            ui.label(label);
+                            ui.label(if value.is_empty() { "-" } else { value });
+                            ui.end_row();
+                        }
+                    });
+            });
+            ui.separator();
+            // Waveform pane.
+            ui.vertical(|ui| {
+                let wave_h = (ui.available_height() - 64.0).clamp(120.0, 520.0);
+                draw_stereo_waveform(
+                    ui,
+                    left_peaks,
+                    right_peaks,
+                    state.color,
+                    state.loop_beats,
+                    beats_per_bar,
+                    info.duration_secs,
+                    wave_h,
+                );
+                // Transport row + position readout.
+                ui.horizontal(|ui| {
+                    if dlg::tool_square(ui, ph::REPEAT, "Loop preview", true).clicked() {
+                        actions.push(TrackPropsAction::Preview);
+                    }
+                    if dlg::tool_square(ui, ph::PLAY, "Preview", true).clicked() {
+                        actions.push(TrackPropsAction::Preview);
+                    }
+                    if dlg::tool_square(ui, ph::STOP, "Stop preview", true).clicked() {
+                        actions.push(TrackPropsAction::StopPreview);
+                    }
+                    if dlg::tool_square(ui, ph::SKIP_BACK, "Back to start", true).clicked() {
+                        actions.push(TrackPropsAction::StopPreview);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.monospace(position_label);
+                    });
+                });
+            });
+        });
+    });
+    if let Some(i) = clicked {
+        if is_midi && i == 1 {
+            actions.push(TrackPropsAction::OpenListEditor);
+        } else {
+            state.tab = i;
+        }
+    }
+
+    // Superset fields, folded away.
+    dlg::more_section(ui, "track-props-more", "More: track settings", |ui| {
+        egui::Grid::new("track-props-more-grid")
             .num_columns(2)
+            .spacing([6.0, 5.0])
             .show(ui, |ui| {
                 ui.label("Name:");
                 ui.text_edit_singleline(&mut state.name);
-                ui.end_row();
-                ui.label("Track type:");
-                egui::ComboBox::from_id_salt("full-c-track-kind")
-                    .selected_text(state.kind.clone())
-                    .show_ui(ui, |ui| {
-                        for kind in TRACK_KINDS {
-                            ui.selectable_value(&mut state.kind, kind.to_string(), kind);
-                        }
-                    });
                 ui.end_row();
                 ui.label("Source:");
                 ui.text_edit_singleline(&mut state.source);
@@ -2934,13 +3656,13 @@ pub(crate) fn track_properties_ui(
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(
                             rect,
-                            0.0,
+                            egui::CornerRadius::ZERO,
                             egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]),
                         );
                         if state.color == swatch {
                             painter.rect_stroke(
                                 rect,
-                                0.0,
+                                egui::CornerRadius::ZERO,
                                 egui::Stroke::new(2.0_f32, palette().text),
                                 egui::StrokeKind::Inside,
                             );
@@ -2952,10 +3674,19 @@ pub(crate) fn track_properties_ui(
                 });
                 ui.end_row();
             });
-        ui.add(egui::Slider::new(&mut state.volume, 0.0..=1.5).text("Volume"));
-        ui.add(egui::Slider::new(&mut state.clip_gain, 0.01..=4.0).text("Clip gain"));
-        ui.add(egui::Slider::new(&mut state.bus_send, 0.0..=1.0).text("Bus send"));
-        ui.horizontal(|ui| {
+        super::super::gui_dialogs::classic_slider(
+            ui,
+            egui::Slider::new(&mut state.volume, 0.0..=1.5).text("Volume"),
+        );
+        super::super::gui_dialogs::classic_slider(
+            ui,
+            egui::Slider::new(&mut state.clip_gain, 0.01..=4.0).text("Clip gain"),
+        );
+        super::super::gui_dialogs::classic_slider(
+            ui,
+            egui::Slider::new(&mut state.bus_send, 0.0..=1.0).text("Bus send"),
+        );
+        ui.horizontal_wrapped(|ui| {
             ui.toggle_value(&mut state.muted, "Muted");
             ui.toggle_value(&mut state.solo, "Solo");
             ui.toggle_value(&mut state.armed, "Arm (MIDI)");
@@ -2963,7 +3694,7 @@ pub(crate) fn track_properties_ui(
             ui.toggle_value(&mut state.monitor, "Monitor");
             ui.toggle_value(&mut state.quick_fade, "Quick fade");
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("MIDI channel (-1 omni)");
             ui.add(egui::DragValue::new(&mut state.midi_channel).range(-1..=15));
             ui.label("Bus target");
@@ -2973,81 +3704,17 @@ pub(crate) fn track_properties_ui(
             ui.label("Sidechain from");
             ui.add(egui::DragValue::new(&mut state.sidechain_from).range(-1..=63));
         });
-    } else {
-        // Stretch tab (reference 23): type, pitch, tempo/root, waveform.
-        egui::Grid::new("full-c-track-stretch")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Track type:");
-                egui::ComboBox::from_id_salt("full-c-track-kind-stretch")
-                    .selected_text(state.kind.clone())
-                    .show_ui(ui, |ui| {
-                        for kind in ["loop", "oneshot", "beatmapped"] {
-                            ui.selectable_value(&mut state.kind, kind.to_string(), kind);
-                        }
-                    });
-                ui.end_row();
-                ui.label("Pitch shift (semitones):");
-                ui.add(
-                    egui::DragValue::new(&mut state.pitch_shift)
-                        .range(-24.0..=24.0)
-                        .speed(0.05),
-                );
-                ui.end_row();
-                ui.label("Loop beats:");
-                ui.add(
-                    egui::DragValue::new(&mut state.loop_beats)
-                        .range(0.25..=512.0)
-                        .speed(0.25),
-                );
-                ui.end_row();
-                ui.label("Detected tempo (BPM):");
-                let mut bpm = state.detected_bpm.unwrap_or(0.0);
-                if ui
-                    .add(egui::DragValue::new(&mut bpm).range(0.0..=400.0).speed(0.1))
-                    .changed()
-                {
-                    state.detected_bpm = if bpm > 0.0 { Some(bpm) } else { None };
-                }
-                ui.end_row();
-                ui.label("Root note (-1 none):");
-                let mut root = state.root_note.map(|n| n as i32).unwrap_or(-1);
-                if ui
-                    .add(egui::DragValue::new(&mut root).range(-1..=127))
-                    .changed()
-                {
-                    state.root_note = if root < 0 { None } else { Some(root as u8) };
-                }
-                ui.end_row();
-            });
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut state.reversed, "Reversed");
-            ui.toggle_value(&mut state.invert, "Invert phase");
+            if ui
+                .add_enabled(dirty, egui::Button::new(format!("{} Apply", ph::CHECK)))
+                .clicked()
+            {
+                actions.push(TrackPropsAction::Apply);
+            }
+            if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                actions.push(TrackPropsAction::Revert);
+            }
         });
-        if let Some(bpm) = state.detected_bpm {
-            ui.weak(format!(
-                "Attributes: {:.3} BPM, {:.0} beats, root {}",
-                bpm,
-                state.loop_beats,
-                state
-                    .root_note
-                    .map(note_name)
-                    .unwrap_or_else(|| "None".into())
-            ));
-        }
-    }
-
-    draw_waveform_preview(ui, peaks, state.color, 140.0);
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(dirty, egui::Button::new(format!("{} Apply", ph::CHECK)))
-            .clicked()
-        {
-            actions.push(TrackPropsAction::Apply);
-        }
-        if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
-            actions.push(TrackPropsAction::Revert);
-        }
     });
     state.sanitize();
     actions
@@ -3832,13 +4499,31 @@ impl AlkaliApp {
             ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.egui_wants_keyboard_input();
         let mut open = true;
         let mut actions = Vec::new();
+        let title = format!(
+            "Plug-In Chooser - {}",
+            self.ext.full_c.plugin_chooser_target_name
+        );
         egui::Window::new("Plug-In Chooser")
+            .id(egui::Id::new("plugin-chooser-window"))
+            .title_bar(false)
+            .collapsible(false)
+            .frame(super::super::gui_dialogs::dialog_frame())
             .open(&mut open)
-            .default_pos([300.0, 110.0])
-            .default_size([830.0, 500.0])
-            .min_size([660.0, 400.0])
+            .default_pos([260.0, 90.0])
+            .default_size([980.0, 560.0])
+            .min_size([760.0, 440.0])
             .show(ctx, |ui| {
-                actions = plugin_chooser_ui(ui, &mut self.ext.full_c.plugin_chooser);
+                super::super::gui_dialogs::style_dialog_ui(ui);
+                match super::super::gui_dialogs::dialog_title_bar(ui, &title, true) {
+                    Some(super::super::gui_dialogs::DialogTitleAction::Help) => {
+                        actions.push(PluginChooserAction::Help);
+                    }
+                    Some(super::super::gui_dialogs::DialogTitleAction::Close) => {
+                        actions.push(PluginChooserAction::Close);
+                    }
+                    None => {}
+                }
+                actions.extend(plugin_chooser_ui(ui, &mut self.ext.full_c.plugin_chooser));
             });
 
         let mut close_cancel = esc || !open;
@@ -3878,6 +4563,12 @@ impl AlkaliApp {
                     close_cancel = false;
                 }
                 PluginChooserAction::Close => close_cancel = true,
+                PluginChooserAction::Help => {
+                    self.show_help_contents = true;
+                    self.status =
+                        "Plug-In Chooser: double-click or Add to build the chain, OK applies it"
+                            .into();
+                }
                 PluginChooserAction::Scanned { found, errors } => {
                     self.status = format!("Plug-in scan: {found} found, {errors} errors");
                 }
@@ -3906,13 +4597,15 @@ impl AlkaliApp {
             }
             self.ext.full_c.synth_track = Some(self.current_track);
         }
-        let track_name = self
-            .tracks
-            .get(self.current_track)
-            .map(|t| format!("{} ({})", t.name, t.kind))
-            .unwrap_or_else(|| "No track".into());
-        ui.label(format!("Track: {track_name}"));
-        let actions = soft_synth_ui(ui, &mut self.ext.full_c.synth);
+        let synth_name = if self.ext.full_c.synth.soundfont_path.is_empty() {
+            "Built-in Soft Synth".to_string()
+        } else {
+            std::path::Path::new(&self.ext.full_c.synth.soundfont_path)
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Soft Synth".into())
+        };
+        let actions = soft_synth_ui(ui, &mut self.ext.full_c.synth, &synth_name);
         let mut apply = false;
         let mut undo_first = false;
         for action in actions {
@@ -3946,12 +4639,24 @@ impl AlkaliApp {
 
     pub(crate) fn soft_synth_window_c(&mut self, ctx: &egui::Context) {
         let mut open = true;
+        let mut close = false;
         egui::Window::new("Soft Synth Properties")
+            .title_bar(false)
+            .collapsible(false)
+            .frame(super::super::gui_dialogs::dialog_frame())
             .open(&mut open)
             .default_pos([560.0, 120.0])
-            .default_size([485.0, 340.0])
-            .show(ctx, |ui| self.soft_synth_body_c(ui));
-        if !open {
+            .default_size([485.0, 380.0])
+            .show(ctx, |ui| {
+                super::super::gui_dialogs::style_dialog_ui(ui);
+                if let Some(super::super::gui_dialogs::DialogTitleAction::Close) =
+                    super::super::gui_dialogs::dialog_title_bar(ui, "Soft Synth Properties", false)
+                {
+                    close = true;
+                }
+                self.soft_synth_body_c(ui);
+            });
+        if !open || close {
             self.show_synth = false;
             if let Some(note) = self.ext.full_c.synth.pressed_note.take() {
                 self.audition_note_off(note);
@@ -3982,8 +4687,7 @@ impl AlkaliApp {
             }
             return;
         }
-        ui.label(&track_name);
-        let actions = surround_panner_ui(ui, &mut self.ext.full_c.surround, cursor);
+        let actions = surround_panner_ui(ui, &mut self.ext.full_c.surround, cursor, &track_name);
         if !actions.is_empty() {
             if actions.iter().any(|a| {
                 matches!(
@@ -4004,12 +4708,24 @@ impl AlkaliApp {
 
     pub(crate) fn surround_window_c(&mut self, ctx: &egui::Context) {
         let mut open = true;
+        let mut close = false;
         egui::Window::new("Surround Panner")
+            .title_bar(false)
+            .collapsible(false)
+            .frame(super::super::gui_dialogs::dialog_frame())
             .open(&mut open)
-            .default_pos([640.0, 180.0])
-            .default_size([270.0, 400.0])
-            .show(ctx, |ui| self.surround_body_c(ui));
-        if !open {
+            .default_pos([640.0, 140.0])
+            .default_size([292.0, 470.0])
+            .show(ctx, |ui| {
+                super::super::gui_dialogs::style_dialog_ui(ui);
+                if let Some(super::super::gui_dialogs::DialogTitleAction::Close) =
+                    super::super::gui_dialogs::dialog_title_bar(ui, "Surround Panner", false)
+                {
+                    close = true;
+                }
+                self.surround_body_c(ui);
+            });
+        if !open || close {
             self.show_surround = false;
         }
     }
@@ -4024,20 +4740,81 @@ impl AlkaliApp {
             }
             self.ext.full_c.track_props_track = Some(self.current_track);
         }
-        // Peaks for the preview, computed once per source.
+        // Stereo peaks + source info, computed once per source.
         let source = self.ext.full_c.track_props.source.clone();
-        if !self.peaks.contains_key(&source) {
-            if let Some(wav) = load_source(&source) {
-                let peaks = peaks_from_samples(&wav.samples, wav.channels.max(1) as usize, 512);
-                self.peaks.insert(source.clone(), peaks);
-            }
+        let cache_hit = self
+            .ext
+            .full_c
+            .track_props_preview
+            .as_ref()
+            .is_some_and(|(src, ..)| *src == source);
+        if !cache_hit {
+            let (left, right, info) = match load_source(&source) {
+                Some(wav) => {
+                    let (left, right) = stereo_peaks(&wav, 1024);
+                    let path = std::path::Path::new(&source);
+                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    let info = TrackPropsInfo {
+                        copyright: self.project_copyright.clone(),
+                        attributes: format!(
+                            "{} Hz, {}",
+                            group_thousands(wav.sample_rate as u64),
+                            if wav.channels > 1 { "Stereo" } else { "Mono" }
+                        ),
+                        tempo: self
+                            .ext
+                            .full_c
+                            .track_props
+                            .detected_bpm
+                            .map(|bpm| format!("{bpm:.3} BPM"))
+                            .unwrap_or_default(),
+                        size: if size > 0 {
+                            format!(
+                                "{:.1} MB, {} samples",
+                                size as f64 / 1_000_000.0,
+                                group_thousands(wav.frames() as u64)
+                            )
+                        } else {
+                            format!("{} samples", group_thousands(wav.frames() as u64))
+                        },
+                        file_name: path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| source.clone()),
+                        location: path
+                            .parent()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        duration_secs: wav.duration_seconds() as f32,
+                    };
+                    (left, right, info)
+                }
+                None => (Vec::new(), Vec::new(), TrackPropsInfo::default()),
+            };
+            self.ext.full_c.track_props_preview = Some((source.clone(), left, right, info));
         }
-        let peaks = self.peaks.get(&source).cloned().unwrap_or_default();
+        let (_, left, right, info) = self
+            .ext
+            .full_c
+            .track_props_preview
+            .clone()
+            .unwrap_or_default();
         let dirty = self
             .tracks
             .get(self.current_track)
             .is_some_and(|t| self.ext.full_c.track_props.differs_from(t));
-        let actions = track_properties_ui(ui, &mut self.ext.full_c.track_props, &peaks, dirty);
+        let position = fmt_pos(self.cursor_beat, self.time_sig_num, self.time_sig_den);
+        let beats_per_bar = self.per_bar();
+        let actions = track_properties_ui(
+            ui,
+            &mut self.ext.full_c.track_props,
+            &left,
+            &right,
+            &info,
+            beats_per_bar,
+            &position,
+            dirty,
+        );
         for action in actions {
             match action {
                 TrackPropsAction::Apply => {
@@ -4057,7 +4834,21 @@ impl AlkaliApp {
                 }
                 TrackPropsAction::ReloadSource => {
                     self.peaks.remove(&source);
+                    self.ext.full_c.track_props_preview = None;
                     self.status = format!("Reloaded {source}");
+                }
+                TrackPropsAction::Preview => match load_source(&source) {
+                    Some(wav) => {
+                        let end = wav.duration_seconds();
+                        self.play_wav_slice(&wav, 0.0, end, None, "Track preview");
+                    }
+                    None => self.status = "Track preview: source not loadable".into(),
+                },
+                TrackPropsAction::StopPreview => {
+                    self.player = None;
+                }
+                TrackPropsAction::OpenListEditor => {
+                    self.show_event_list = true;
                 }
                 TrackPropsAction::ReplaceSource => {
                     if let Some(path) = rfd::FileDialog::new()
@@ -4078,12 +4869,24 @@ impl AlkaliApp {
 
     pub(crate) fn track_properties_window_c(&mut self, ctx: &egui::Context) {
         let mut open = true;
+        let mut close = false;
         egui::Window::new("Track Properties")
+            .title_bar(false)
+            .collapsible(false)
+            .frame(super::super::gui_dialogs::dialog_frame())
             .open(&mut open)
-            .default_pos([420.0, 120.0])
-            .default_size([820.0, 600.0])
-            .show(ctx, |ui| self.track_properties_body_c(ui));
-        if !open {
+            .default_pos([300.0, 90.0])
+            .default_size([980.0, 560.0])
+            .show(ctx, |ui| {
+                super::super::gui_dialogs::style_dialog_ui(ui);
+                if let Some(super::super::gui_dialogs::DialogTitleAction::Close) =
+                    super::super::gui_dialogs::dialog_title_bar(ui, "Track Properties", false)
+                {
+                    close = true;
+                }
+                self.track_properties_body_c(ui);
+            });
+        if !open || close {
             self.show_track_props = false;
         }
     }

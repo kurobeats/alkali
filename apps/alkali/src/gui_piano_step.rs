@@ -66,13 +66,13 @@ pub fn is_black_key(pitch: u8) -> bool {
 /// step-note struct exactly:
 ///
 /// ```text
-/// PianoNote { beat, pitch, velocity, length }
-///     <-> StepNote { beat, pitch, velocity, length }
+/// PianoNote { beat, pitch, velocity, length, channel, off_velocity }
+///     <-> StepNote { beat, pitch, velocity, length, channel, off_velocity }
 /// ```
 ///
-/// so conversion at the integration point is
-/// `StepNote { beat: n.beat, pitch: n.pitch, velocity: n.velocity, length: n.length }`
-/// (and the reverse). Defaults match too: velocity 100, length 0.5.
+/// so conversion at the integration point is a plain field copy
+/// (and the reverse). Defaults match too: velocity 100, length 0.5,
+/// channel 0, off-velocity 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PianoNote {
     /// Start position in beats.
@@ -83,6 +83,10 @@ pub struct PianoNote {
     pub velocity: u8,
     /// Length in beats.
     pub length: f32,
+    /// MIDI channel 0..=15.
+    pub channel: u8,
+    /// Note-off velocity 0..=127 (0 = unknown/default).
+    pub off_velocity: u8,
 }
 
 impl PianoNote {
@@ -93,6 +97,8 @@ impl PianoNote {
             pitch: pitch.min(127),
             velocity: 100,
             length: 0.5,
+            channel: 0,
+            off_velocity: 0,
         }
     }
 
@@ -112,6 +118,8 @@ impl PianoNote {
             } else {
                 0.5
             },
+            channel: self.channel.min(15),
+            off_velocity: self.off_velocity.min(127),
         }
     }
 
@@ -129,6 +137,8 @@ impl From<(f32, u8, u8, f32)> for PianoNote {
             pitch,
             velocity,
             length,
+            channel: 0,
+            off_velocity: 0,
         }
         .normalized()
     }
@@ -908,6 +918,8 @@ pub fn show_piano_roll(
                         pitch: state.pitch_at_y(pos.y, layout.grid),
                         velocity: state.velocity,
                         length: state.note_length,
+                        channel: 0,
+                        off_velocity: 0,
                     }
                     .normalized();
                     if let Some(index) = notes
@@ -1262,9 +1274,9 @@ impl StepDivision {
     }
 }
 
-/// One entered step-record row: the note plus the channel and
-/// off-velocity the dialog tracks per entry (the note struct itself
-/// has neither, matching the app's step notes).
+/// One entered step-record row: the note (which itself carries
+/// channel and off-velocity) plus the same values mirrored for the
+/// table display.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepEntry {
     pub note: PianoNote,
@@ -1427,6 +1439,8 @@ impl StepRecordState {
             pitch: self.pitch,
             velocity: self.velocity,
             length: self.duration.beats(),
+            channel: self.channel.min(15),
+            off_velocity: self.off_velocity.min(127),
         }
         .normalized();
         self.entries.push(StepEntry {
@@ -1498,10 +1512,26 @@ impl StepRecordState {
     /// Feed a live MIDI note-on: inserts it (and advances) like
     /// keyboard entry. Velocity 0 is a note-off and is ignored.
     /// Returns the inserted note.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn midi_note_input(&mut self, pitch: u8, velocity: u8) -> Option<PianoNote> {
         if velocity == 0 || pitch > 127 {
             return None;
         }
+        Some(self.insert_pitch(pitch, velocity))
+    }
+
+    /// As [`StepRecordState::midi_note_input`], recording the live
+    /// event's channel on the entry (the dialog channel follows it).
+    pub fn midi_note_input_channel(
+        &mut self,
+        pitch: u8,
+        velocity: u8,
+        channel: u8,
+    ) -> Option<PianoNote> {
+        if velocity == 0 || pitch > 127 {
+            return None;
+        }
+        self.channel = channel.min(15);
         Some(self.insert_pitch(pitch, velocity))
     }
 
@@ -1757,13 +1787,10 @@ pub fn show_step_record(
         ui.colored_label(
             egui::Color32::from_rgb(0xB0, 0x5A, 0x00),
             format!(
-                "Entries span channels {}; a track has one channel, so OK applies the last entry's channel ({}) to the whole track. Per-note channel/off-velocity are not stored yet.",
-                shown.join(", "),
-                state.entries.last().map(|e| e.channel_display()).unwrap_or(1)
+                "Entries span channels {}; each note keeps its own channel and off-velocity when committed.",
+                shown.join(", ")
             ),
         );
-    } else if state.entries.iter().any(|e| e.off_velocity != 0) {
-        ui.weak("Off-velocity is shown here but not stored per note yet.");
     }
     if state.confirm_discard {
         ui.colored_label(
@@ -1880,7 +1907,9 @@ mod tests {
                 beat: 1.5,
                 pitch: 67,
                 velocity: 42,
-                length: 0.25
+                length: 0.25,
+                channel: 0,
+                off_velocity: 0
             }
         );
         assert_eq!(PianoNote::from((2.0, 60)), PianoNote::new(2.0, 60));
@@ -1891,9 +1920,18 @@ mod tests {
             pitch: 200,
             velocity: 0,
             length: 0.0,
+            channel: 99,
+            off_velocity: 200,
         }
         .normalized();
-        assert_eq!(clamped, PianoNote::from((0.0, 127, 1, 0.05)));
+        assert_eq!(
+            clamped,
+            PianoNote {
+                channel: 15,
+                off_velocity: 127,
+                ..PianoNote::from((0.0, 127, 1, 0.05))
+            }
+        );
     }
 
     #[test]
@@ -2002,7 +2040,9 @@ mod tests {
                 beat: 4.0,
                 pitch: 60,
                 velocity: 64,
-                length: 1.0
+                length: 1.0,
+                channel: 0,
+                off_velocity: 0
             }
         );
         assert_eq!(state.current_beat, 5.0, "auto-advance by step size");
@@ -2220,5 +2260,20 @@ mod tests {
         assert_eq!((note.pitch, note.velocity), (67, 100));
         assert_eq!(state.current_beat, 1.0);
         assert_eq!(state.pitch, 67);
+    }
+
+    #[test]
+    fn step_record_captures_channel_and_off_velocity() {
+        let mut state = StepRecordState::new(0.0);
+        state.channel = 9;
+        state.off_velocity = 42;
+        let note = state.insert_note();
+        assert_eq!((note.channel, note.off_velocity), (9, 42));
+        assert_eq!(state.entries[0].channel, 9);
+        assert_eq!(state.entries[0].off_velocity, 42);
+        state.channel = 3;
+        state.off_velocity = 7;
+        let note = state.midi_note_input(62, 90).unwrap();
+        assert_eq!((note.channel, note.off_velocity), (3, 7));
     }
 }

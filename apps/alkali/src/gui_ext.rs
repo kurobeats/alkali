@@ -104,6 +104,10 @@ pub struct ExtState {
     pub audition_track: Option<usize>,
     pub audition: Option<alkali_engine::StreamingPlayer>,
     pub monitor_player: Option<alkali_engine::StreamingPlayer>,
+    /// Explorer/chopper/beat-map preview on its own output stream,
+    /// independent of timeline playback (`AlkaliApp::player`):
+    /// starting or stopping one never touches the other.
+    pub preview_player: Option<alkali_engine::StreamingPlayer>,
     /// State for the gui_full_c windows (chooser/synth/surround/track
     /// properties/ruler format/envelope clipboard). Not persisted.
     pub full_c: gui_full_c::FullCState,
@@ -152,6 +156,7 @@ impl ExtState {
             audition_track: None,
             audition: None,
             monitor_player: None,
+            preview_player: None,
             full_c: gui_full_c::FullCState::default(),
         }
     }
@@ -832,6 +837,9 @@ impl AlkaliApp {
     }
 
     // ----- Device settings -----
+    // Superseded by Project Properties > Audio > More (gui_dialogs);
+    // kept as the device-settings reference implementation.
+    #[allow(dead_code)]
     pub(crate) fn device_settings_ui(&mut self, ui: &mut egui::Ui) {
         let (ins, outs) = audio_device_names();
         ui.horizontal(|ui| {
@@ -1254,6 +1262,7 @@ fn set_env_point(env: &mut Vec<super::EnvPoint>, beat: f32, value: f32) {
     }
 }
 
+#[allow(dead_code)]
 fn audio_device_names() -> (Vec<String>, Vec<String>) {
     (
         alkali_engine::list_input_devices()
@@ -1341,6 +1350,269 @@ pub(crate) fn capture_plugin_state(track: &Track) -> Result<Option<String>, Stri
     }
     // No state support: parameter values already persist separately.
     Ok(instance.save_state().ok().map(|bytes| b64_encode(&bytes)))
+}
+
+// ---------- scope A1 helpers (chopper persistence, envelopes, dock tabs) ----------
+
+/// Default slice markers for a source that has never been sliced.
+pub(crate) const DEFAULT_CHOPPER_SLICES: [f32; 3] = [0.25, 0.5, 0.75];
+
+/// Normalise persisted slice markers: finite, strictly inside the
+/// source, sorted, de-duplicated (same rules as the chopper view).
+pub(crate) fn normalized_chopper_slices(slices: &[f32]) -> Vec<f32> {
+    let mut out: Vec<f32> = slices
+        .iter()
+        .copied()
+        .filter(|f| f.is_finite() && *f > 0.0005 && *f < 0.9995)
+        .collect();
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out.dedup_by(|a, b| (*a - *b).abs() < 0.0005);
+    out
+}
+
+/// Slices stored on `track` for `source`; `None` when that
+/// track/source pair was never sliced (caller seeds defaults). An
+/// explicitly cleared marker set is `Some(vec![])`, not `None`.
+pub(crate) fn track_chopper_slices(track: &Track, source: &str) -> Option<Vec<f32>> {
+    track
+        .chopper_slices_by_source
+        .iter()
+        .find(|(src, _)| src == source)
+        .map(|(_, slices)| normalized_chopper_slices(slices))
+}
+
+/// Store `slices` on `track` under `source`, replacing any previous
+/// set for that source and leaving other sources untouched.
+pub(crate) fn set_track_chopper_slices(track: &mut Track, source: &str, slices: &[f32]) {
+    let slices = normalized_chopper_slices(slices);
+    if let Some(entry) = track
+        .chopper_slices_by_source
+        .iter_mut()
+        .find(|(src, _)| src == source)
+    {
+        entry.1 = slices;
+    } else {
+        track
+            .chopper_slices_by_source
+            .push((source.to_string(), slices));
+    }
+}
+
+/// Beat extent covered by a track's events (and step notes on MIDI
+/// tracks): first start .. last end. `None` for an empty track.
+pub(crate) fn track_extent(track: &Track) -> Option<(f32, f32)> {
+    let mut extent: Option<(f32, f32)> = None;
+    let mut grow = |start: f32, end: f32| {
+        if start.is_finite() && end.is_finite() && end > start {
+            extent = Some(match extent {
+                Some((s, e)) => (s.min(start), e.max(end)),
+                None => (start, end),
+            });
+        }
+    };
+    for ev in &track.events {
+        grow(ev.start, ev.end());
+    }
+    for note in &track.step_notes {
+        grow(note.beat, note.beat + note.length);
+    }
+    extent
+}
+
+/// Beat span an envelope line may be drawn over: the points' own
+/// range clipped to the track extent and to the visible view, so
+/// lines never run across empty timeline beyond the track's events.
+/// `None` when nothing should be drawn.
+pub(crate) fn envelope_draw_span(
+    points: &[EnvPoint],
+    extent: Option<(f32, f32)>,
+    view_start: f32,
+    view_end: f32,
+) -> Option<(f32, f32)> {
+    let (extent_start, extent_end) = extent?;
+    let first = points.first()?.0;
+    let last = points.last()?.0;
+    let start = first.max(extent_start).max(view_start);
+    let end = last.min(extent_end).min(view_end);
+    (end > start).then_some((start, end))
+}
+
+/// Whether `beat` lies inside the track extent (envelope points and
+/// line hits outside it are not drawn, so they are not hit either).
+pub(crate) fn beat_in_extent(beat: f32, extent: Option<(f32, f32)>) -> bool {
+    extent.is_some_and(|(s, e)| beat >= s && beat <= e)
+}
+
+/// Parallelogram/trapezoid points for a bottom dock tab: the top
+/// edge (attached to the dock body) is offset right of the bottom
+/// edge by `slant` on both sides, as in the reference capture.
+/// Order: top-left, top-right, bottom-right, bottom-left.
+pub(crate) fn dock_tab_points(rect: egui::Rect, slant: f32) -> [egui::Pos2; 4] {
+    let slant = slant.clamp(0.0, rect.width() / 2.0);
+    [
+        rect.left_top(),
+        rect.right_top(),
+        egui::pos2(rect.right() - slant, rect.bottom()),
+        egui::pos2(rect.left() + slant, rect.bottom()),
+    ]
+}
+
+/// Slant of the dock-tab sides, in points.
+pub(crate) const DOCK_TAB_SLANT: f32 = 10.0;
+
+/// One bottom dock tab in the reference trapezoid shape. The active
+/// tab merges with the dock body above (no top border, bold text);
+/// inactive tabs sit 2px lower with a top border. Returns
+/// `(selected_clicked, close_clicked)`; the close cross is only
+/// drawn when `closable`.
+pub(crate) fn dock_tab_ui(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    closable: bool,
+) -> (bool, bool) {
+    let pal = gui_theme::palette();
+    let font = if selected {
+        bold_font(11.0)
+    } else {
+        egui::FontId::proportional(11.0)
+    };
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), pal.text)
+        .size()
+        .x;
+    let close_w = if closable { 14.0 } else { 0.0 };
+    let width = text_w + 24.0 + close_w + DOCK_TAB_SLANT;
+    let height = 20.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    // Inactive tabs sit lower, leaving a strip of dock body above.
+    let rect = if selected {
+        rect
+    } else {
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 2.0),
+            rect.right_bottom(),
+        )
+    };
+    let points = dock_tab_points(rect, DOCK_TAB_SLANT);
+    let fill = if selected {
+        pal.tab_active
+    } else {
+        pal.tab_inactive
+    };
+    let painter = ui.painter();
+    painter.add(egui::Shape::convex_polygon(
+        points.to_vec(),
+        fill,
+        egui::Stroke::NONE,
+    ));
+    let border = egui::Stroke::new(1.0_f32, pal.border_mid);
+    // Slanted sides + bottom always; top only when inactive (the
+    // active tab is continuous with the body above it).
+    painter.line_segment([points[0], points[3]], border);
+    painter.line_segment([points[3], points[2]], border);
+    painter.line_segment([points[2], points[1]], border);
+    if !selected {
+        painter.line_segment([points[0], points[1]], border);
+    }
+    let text_pos = egui::pos2(rect.left() + DOCK_TAB_SLANT + 7.0, rect.center().y);
+    painter.text(text_pos, egui::Align2::LEFT_CENTER, label, font, pal.text);
+    let mut close_clicked = false;
+    if closable {
+        let close_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - DOCK_TAB_SLANT - 8.0, rect.center().y),
+            egui::vec2(12.0, 12.0),
+        );
+        painter.text(
+            close_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "\u{00d7}",
+            egui::FontId::proportional(11.0),
+            pal.text,
+        );
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                close_clicked = close_rect.contains(pos);
+            }
+        }
+    }
+    (response.clicked() && !close_clicked, close_clicked)
+}
+
+/// Shortcut label for a context-menu item, resolved from the current
+/// key bindings by item label. Items without a bindable action keep
+/// their reference `fallback` label.
+pub(crate) fn context_shortcut(bindings: &KeyBindings, label: &str, fallback: &str) -> String {
+    let action = match label {
+        "Cut" => Some("edit.cut"),
+        "Copy" => Some("edit.copy"),
+        "Paste" => Some("edit.paste"),
+        "Delete" => Some("edit.delete"),
+        "Split at Cursor" => Some("edit.split"),
+        "Join" => Some("edit.join"),
+        "Rename" => Some("track.rename"),
+        "Insert Region" => Some("marker.region"),
+        "Loop Playback" => Some("transport.loop_play"),
+        // Ctrl+Up is the large-zoom binding; it is also the ruler
+        // menu's zoom-to-loop key in the reference.
+        "Zoom to Loop Region" => Some("view.zoom_in_large"),
+        "Time Select Loop Region" => Some("loop.time_select"),
+        "Render to New Track..." => Some("edit.render_to_track"),
+        _ => None,
+    };
+    match action.and_then(|a| bindings.binding(a)) {
+        Some(binding) => binding.label(),
+        None => fallback.to_string(),
+    }
+}
+
+/// Display label for an action's current binding ("" when unbound).
+pub(crate) fn binding_label(bindings: &KeyBindings, action: &str) -> String {
+    bindings
+        .binding(action)
+        .map(|binding| binding.label())
+        .unwrap_or_default()
+}
+
+impl AlkaliApp {
+    /// Stop Explorer/chopper/beat-map preview only. Timeline
+    /// playback (`self.player`) is untouched. Returns true when a
+    /// preview was actually playing.
+    pub(crate) fn stop_preview(&mut self) -> bool {
+        self.ext.preview_player.take().is_some()
+    }
+
+    /// Whether a preview stream is currently open.
+    pub(crate) fn preview_playing(&self) -> bool {
+        self.ext.preview_player.is_some()
+    }
+
+    /// Slice markers to seed the chopper with for track `ti` /
+    /// `source`: the persisted per-track/source set, or the default
+    /// quarters for a never-sliced pair.
+    pub(crate) fn seed_chopper_slices(&self, ti: usize, source: &str) -> Vec<f32> {
+        self.tracks
+            .get(ti)
+            .and_then(|track| track_chopper_slices(track, source))
+            .unwrap_or_else(|| DEFAULT_CHOPPER_SLICES.to_vec())
+    }
+
+    /// Persist the chopper's current markers on track `ti` under
+    /// `source` (project JSON, via the track field).
+    pub(crate) fn persist_chopper_slices(&mut self, ti: usize, source: &str, slices: &[f32]) {
+        if let Some(track) = self.tracks.get_mut(ti) {
+            set_track_chopper_slices(track, source, slices);
+        }
+        self.chopper_slices = slices.to_vec();
+    }
+
+    /// Current binding label for a menu action id (dynamic menu
+    /// shortcut text; empty when the action is unknown/unbound).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn shortcut_label(&self, action: &str) -> String {
+        binding_label(&self.key_bindings, action)
+    }
 }
 
 #[cfg(test)]
@@ -1460,5 +1732,81 @@ mod tests {
         ext.note_recent("p5.json");
         assert_eq!(ext.recent.len(), 10);
         assert_eq!(ext.recent[0], "p5.json");
+    }
+
+    #[test]
+    fn chopper_slices_stored_per_track_source() {
+        let mut track = blank_track("T", "loop", [1, 2, 3]);
+        assert_eq!(track_chopper_slices(&track, "a.wav"), None);
+        set_track_chopper_slices(&mut track, "a.wav", &[0.75, 0.25, 0.25, 2.0, -1.0]);
+        set_track_chopper_slices(&mut track, "b.wav", &[0.5]);
+        assert_eq!(
+            track_chopper_slices(&track, "a.wav"),
+            Some(vec![0.25, 0.75])
+        );
+        assert_eq!(track_chopper_slices(&track, "b.wav"), Some(vec![0.5]));
+        // Explicitly cleared stays cleared (not reseeded to defaults).
+        set_track_chopper_slices(&mut track, "a.wav", &[]);
+        assert_eq!(track_chopper_slices(&track, "a.wav"), Some(vec![]));
+        assert_eq!(track_chopper_slices(&track, "b.wav"), Some(vec![0.5]));
+    }
+
+    #[test]
+    fn envelope_span_clipped_to_track_extent_and_view() {
+        let mut track = blank_track("T", "loop", [1, 2, 3]);
+        track.events = vec![Event::new(8.0, 16.0), Event::new(28.0, 4.0)];
+        let extent = track_extent(&track);
+        assert_eq!(extent, Some((8.0, 32.0)));
+        let points = vec![EnvPoint::new(0.0, 1.0), EnvPoint::new(64.0, 1.0)];
+        assert_eq!(
+            envelope_draw_span(&points, extent, 0.0, 64.0),
+            Some((8.0, 32.0))
+        );
+        assert_eq!(
+            envelope_draw_span(&points, extent, 16.0, 24.0),
+            Some((16.0, 24.0))
+        );
+        // Empty track / points wholly outside the extent: no line.
+        assert_eq!(envelope_draw_span(&points, None, 0.0, 64.0), None);
+        let outside = vec![EnvPoint::new(40.0, 1.0), EnvPoint::new(48.0, 1.0)];
+        assert_eq!(envelope_draw_span(&outside, extent, 0.0, 64.0), None);
+        assert!(beat_in_extent(8.0, extent));
+        assert!(!beat_in_extent(40.0, extent));
+        // MIDI step notes give an extent without events.
+        let mut midi = blank_track("M", "midi", [1, 2, 3]);
+        midi.step_notes = vec![StepNote::new(4.0, 60)];
+        assert_eq!(track_extent(&midi), Some((4.0, 4.5)));
+    }
+
+    #[test]
+    fn dock_tab_points_are_trapezoid() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 20.0));
+        let pts = dock_tab_points(rect, DOCK_TAB_SLANT);
+        assert_eq!(pts[0], egui::pos2(10.0, 20.0));
+        assert_eq!(pts[1], egui::pos2(110.0, 20.0));
+        assert_eq!(pts[2], egui::pos2(100.0, 40.0));
+        assert_eq!(pts[3], egui::pos2(20.0, 40.0));
+        // Bottom edge is narrower than the top edge.
+        assert!(pts[2].x - pts[3].x < pts[1].x - pts[0].x);
+    }
+
+    #[test]
+    fn context_shortcut_follows_bindings() {
+        let mut bindings = KeyBindings::default();
+        assert_eq!(context_shortcut(&bindings, "Cut", "Ctrl+X"), "Ctrl+X");
+        bindings
+            .map
+            .insert("edit.cut".into(), KeyBinding::new("K", true, true, false));
+        assert_eq!(context_shortcut(&bindings, "Cut", "Ctrl+X"), "Ctrl+Shift+K");
+        // Unbindable items keep the reference fallback.
+        assert_eq!(context_shortcut(&bindings, "Color", ""), "");
+    }
+
+    #[test]
+    fn stop_preview_without_preview_is_noop() {
+        let mut app = AlkaliApp::default();
+        assert!(!app.preview_playing());
+        assert!(!app.stop_preview());
+        assert!(app.player.is_none());
     }
 }

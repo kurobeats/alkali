@@ -410,9 +410,7 @@ impl AlkaliApp {
     pub(crate) fn on_focus_lost(&mut self) {
         let prefs = self.dialog_state.prefs.clone();
         let mut closed = Vec::new();
-        if prefs.close_media_when_inactive && self.player_is_preview && self.player.is_some() {
-            self.player = None;
-            self.player_is_preview = false;
+        if prefs.close_media_when_inactive && self.stop_preview() {
             closed.push("preview");
         }
         if prefs.close_ports_when_inactive {
@@ -655,7 +653,7 @@ impl AlkaliApp {
     /// generate device at its frame rate. Catch-up is capped so a
     /// stall cannot flood the port.
     pub(crate) fn poll_sync_generation(&mut self) {
-        if self.player.is_none() || self.player_is_preview {
+        if self.player.is_none() {
             return;
         }
         let fx = self.dialog_state.prefs.effects();
@@ -900,7 +898,7 @@ impl AlkaliApp {
         }
         self.wire.was_focused = Some(focused);
 
-        let playing = self.player.is_some() && !self.player_is_preview;
+        let playing = self.player.is_some();
         if playing && !self.wire.was_playing {
             let start = self.play_offset_beat;
             self.on_playback_started(start);

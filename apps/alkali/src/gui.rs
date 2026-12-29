@@ -11,6 +11,9 @@ use crate::paint_event_into;
 use crate::{bass, chords, conform, drums, paint_event_into_qf, SR};
 use alkali_audiofile::{read_wav, write_wav, write_wav24, Wav};
 
+#[cfg(test)]
+#[path = "click_audit_tests.rs"]
+mod click_audit_tests;
 #[path = "gui_dialogs.rs"]
 #[allow(dead_code)]
 mod gui_dialogs;
@@ -96,10 +99,11 @@ struct RecordSession {
     record_after: std::time::Instant,
     prev_metronome: bool,
     started_playback: bool,
-    /// MIDI notes currently held: (pitch, velocity, start beat offset).
-    midi_open: Vec<(u8, u8, f64)>,
-    /// Finished MIDI notes: (pitch, velocity, start offset, length beats).
-    midi_notes: Vec<(u8, u8, f64, f64)>,
+    /// MIDI notes currently held: (pitch, velocity, start beat offset, channel).
+    midi_open: Vec<(u8, u8, f64, u8)>,
+    /// Finished MIDI notes:
+    /// (pitch, velocity, start offset, length beats, channel, off velocity).
+    midi_notes: Vec<(u8, u8, f64, f64, u8, u8)>,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum CtxKind {
@@ -172,6 +176,10 @@ impl KeyBinding {
         }
     }
     fn label(&self) -> String {
+        // Shift+` is "~" on the reference menus.
+        if self.key == "Backtick" && self.shift && !self.ctrl && !self.alt {
+            return "~".into();
+        }
         let mut s = String::new();
         if self.ctrl {
             s.push_str("Ctrl+");
@@ -182,7 +190,25 @@ impl KeyBinding {
         if self.shift {
             s.push_str("Shift+");
         }
-        s.push_str(&self.key);
+        s.push_str(match self.key.as_str() {
+            "ArrowUp" => "Up",
+            "ArrowDown" => "Down",
+            "ArrowLeft" => "Left",
+            "ArrowRight" => "Right",
+            "Backtick" => "`",
+            "Comma" => ",",
+            "Period" => ".",
+            "Slash" => "/",
+            "Backslash" => "\\",
+            "Semicolon" => ";",
+            "Quote" => "'",
+            "Minus" => "-",
+            "Plus" | "Equals" => "+",
+            "OpenBracket" => "[",
+            "CloseBracket" => "]",
+            key if key.starts_with("Num") && key.len() == 4 => &key[3..],
+            key => key,
+        });
         s
     }
     fn matches(&self, key: egui::Key, m: egui::Modifiers) -> bool {
@@ -302,7 +328,7 @@ const KEY_ACTIONS: &[(&str, &str, &str, bool, bool, bool)] = &[
         false,
         true,
     ),
-    ("file.close", "Close", "F4", true, false, false),
+    ("file.close", "Close", "F4", false, false, true),
     (
         "window.track_view",
         "Track view window",
@@ -706,7 +732,7 @@ const KEY_ACTIONS: &[(&str, &str, &str, bool, bool, bool)] = &[
     ("view.snap", "Snapping toggle", "F8", false, false, false),
     (
         "view.snap_mode",
-        "Cycle snap grid",
+        "Snap grid only toggle",
         "F8",
         true,
         false,
@@ -786,7 +812,7 @@ const KEY_ACTIONS: &[(&str, &str, &str, bool, bool, bool)] = &[
         false,
     ),
     ("env.surround", "Surround envelope", "U", false, true, false),
-    ("track.bus", "Add bus track", "U", false, false, false),
+    ("view.show_bus", "Show bus tracks", "U", false, false, false),
     ("track.mute", "Mute current track", "Z", false, false, false),
     ("track.solo", "Solo current track", "X", false, false, false),
     (
@@ -876,8 +902,61 @@ const KEY_ACTIONS: &[(&str, &str, &str, bool, bool, bool)] = &[
         "MIDI panic (all notes off)",
         "F7",
         true,
+        true,
+        true,
+    ),
+    (
+        "edit.select_all",
+        "Select all events",
+        "A",
+        true,
+        false,
+        false,
+    ),
+    ("view.zoom_normal", "Zoom normal", "F9", false, false, false),
+    ("view.zoom_edit", "Zoom edit", "F9", false, true, false),
+    (
+        "view.zoom_overview",
+        "Zoom overview",
+        "F9",
+        true,
+        false,
+        false,
+    ),
+    (
+        "view.minimize_tracks",
+        "Minimize all tracks",
+        "Backtick",
         false,
         true,
+        false,
+    ),
+    ("track.midi", "Add MIDI track", "Q", true, false, true),
+    ("track.rename", "Rename track", "F2", false, false, false),
+    (
+        "midi.reset_ports",
+        "Reset all MIDI ports",
+        "F7",
+        true,
+        false,
+        true,
+    ),
+    ("help.contents", "Help contents", "F1", false, false, false),
+    (
+        "help.whats_this",
+        "What's this help",
+        "F1",
+        false,
+        true,
+        false,
+    ),
+    (
+        "loop.time_select",
+        "Time select loop region",
+        "L",
+        false,
+        true,
+        false,
     ),
 ];
 
@@ -934,7 +1013,9 @@ impl KeyBindings {
 }
 
 /// Step-recorded note. Old projects stored `(beat, pitch)` pairs; those
-/// still load (velocity 100, length 0.5 beats).
+/// still load (velocity 100, length 0.5 beats, channel 0,
+/// off-velocity 0). Channel/off-velocity are serde-defaulted so
+/// projects written before they existed load unchanged.
 #[derive(Clone, Copy, Serialize, PartialEq, Debug)]
 struct StepNote {
     beat: f32,
@@ -943,6 +1024,12 @@ struct StepNote {
     velocity: u8,
     #[serde(default = "default_note_length")]
     length: f32,
+    /// MIDI channel 0..=15.
+    #[serde(default)]
+    channel: u8,
+    /// Note-off velocity 0..=127 (0 = unknown/default).
+    #[serde(default)]
+    off_velocity: u8,
 }
 
 fn default_velocity() -> u8 {
@@ -959,6 +1046,8 @@ impl StepNote {
             pitch,
             velocity: default_velocity(),
             length: default_note_length(),
+            channel: 0,
+            off_velocity: 0,
         }
     }
 }
@@ -975,6 +1064,10 @@ enum StepNoteWire {
         velocity: u8,
         #[serde(default = "default_note_length")]
         length: f32,
+        #[serde(default)]
+        channel: u8,
+        #[serde(default)]
+        off_velocity: u8,
     },
 }
 
@@ -991,11 +1084,15 @@ impl<'de> Deserialize<'de> for StepNote {
                 pitch,
                 velocity,
                 length,
+                channel,
+                off_velocity,
             } => StepNote {
                 beat,
                 pitch,
                 velocity: velocity.clamp(1, 127),
                 length: length.max(0.05),
+                channel: channel.min(15),
+                off_velocity: off_velocity.min(127),
             },
         })
     }
@@ -1336,6 +1433,11 @@ struct Track {
     /// Surround keyframe interpolation smoothness 0..=1.
     #[serde(default = "default_surround_smoothness")]
     surround_smoothness: f32,
+    /// Chopper slice markers per source: `(source, fractions)`.
+    /// Absent in old projects (never sliced -> default quarters);
+    /// an entry with an empty list means explicitly cleared.
+    #[serde(default)]
+    chopper_slices_by_source: Vec<(String, Vec<f32>)>,
 }
 fn default_surround_center() -> f32 {
     0.7
@@ -1544,8 +1646,8 @@ pub struct AlkaliApp {
     command_markers: Vec<f32>,
     realtime_midi: bool,
     midi_listener: Option<alkali_midi::MidiInputListener>,
-    /// Live notes in flight: (track, pitch, start_beat, velocity).
-    live_notes: Vec<(usize, u8, f32, u8)>,
+    /// Live notes in flight: (track, pitch, start_beat, velocity, channel).
+    live_notes: Vec<(usize, u8, f32, u8, u8)>,
     /// Beat playback started from (streaming position is relative).
     play_offset_beat: f32,
     /// Effective tempo markers for the current playback (for playhead).
@@ -1569,8 +1671,6 @@ pub struct AlkaliApp {
     preview_volume: f32,
     preview_muted: bool,
     preview_solo: bool,
-    /// Current player is Explorer preview (vs project playback).
-    player_is_preview: bool,
     master_peak: (f32, f32),
     preview_peak: (f32, f32),
     track_peaks: Vec<(f32, f32)>,
@@ -1791,6 +1891,7 @@ impl Default for AlkaliApp {
                     synth_program: 0,
                     surround_center: 0.7,
                     surround_smoothness: 1.0,
+                    chopper_slices_by_source: vec![],
                     color: [89, 115, 168],
                     muted: false,
                     solo: false,
@@ -1858,6 +1959,7 @@ impl Default for AlkaliApp {
                     synth_program: 0,
                     surround_center: 0.7,
                     surround_smoothness: 1.0,
+                    chopper_slices_by_source: vec![],
                     color: [124, 52, 65],
                     muted: false,
                     solo: false,
@@ -1925,6 +2027,7 @@ impl Default for AlkaliApp {
                     synth_program: 0,
                     surround_center: 0.7,
                     surround_smoothness: 1.0,
+                    chopper_slices_by_source: vec![],
                     color: [51, 137, 124],
                     muted: false,
                     solo: false,
@@ -2028,7 +2131,6 @@ impl Default for AlkaliApp {
             preview_volume: 0.5,
             preview_muted: false,
             preview_solo: false,
-            player_is_preview: false,
             master_peak: (0.0, 0.0),
             preview_peak: (0.0, 0.0),
             track_peaks: vec![],
@@ -2237,6 +2339,7 @@ fn blank_track(name: &str, kind: &str, color: [u8; 3]) -> Track {
         synth_program: 0,
         surround_center: 0.7,
         surround_smoothness: 1.0,
+        chopper_slices_by_source: vec![],
     }
 }
 #[cfg(test)]
@@ -2632,7 +2735,8 @@ impl AlkaliApp {
                         length_beats: n.length as f64,
                         pitch: n.pitch,
                         velocity: n.velocity,
-                        channel: 0,
+                        channel: n.channel.min(15),
+                        off_velocity: n.off_velocity.min(127),
                     })
                     .collect();
                 if let Some(midi) = std::fs::read(&track.source)
@@ -2664,11 +2768,20 @@ impl AlkaliApp {
                         && alkali_plugins::is_vst3_instrument(std::path::Path::new(
                             &track.plugin_path,
                         )) {
-                        let notes: Vec<(f64, f64, u8, u8)> = all_notes
+                        let notes: Vec<(f64, f64, u8, u8, u8, u8)> = all_notes
                             .iter()
-                            .map(|n| (n.start_beat, n.length_beats, n.pitch, n.velocity))
+                            .map(|n| {
+                                (
+                                    n.start_beat,
+                                    n.length_beats,
+                                    n.pitch,
+                                    n.velocity,
+                                    n.channel,
+                                    n.off_velocity,
+                                )
+                            })
                             .collect();
-                        alkali_plugins::render_vst3_instrument(
+                        alkali_plugins::render_vst3_instrument_channel(
                             std::path::Path::new(&track.plugin_path),
                             &notes,
                             self.bpm,
@@ -3200,7 +3313,6 @@ impl AlkaliApp {
         match start {
             Ok(p) => {
                 self.player = Some(p);
-                self.player_is_preview = false;
                 let surround_note = self.start_surround_players(start_beat);
                 let note = plugin_note.map(|e| format!("; {e}")).unwrap_or_default();
                 let surround = surround_note.map(|n| format!("; {n}")).unwrap_or_default();
@@ -3290,9 +3402,14 @@ impl AlkaliApp {
             for event in &events {
                 match *event {
                     E::NoteOn {
-                        pitch, velocity, ..
+                        channel,
+                        pitch,
+                        velocity,
                     } if velocity > 0 => {
-                        if let Some(note) = self.step_record.midi_note_input(pitch, velocity) {
+                        if let Some(note) = self
+                            .step_record
+                            .midi_note_input_channel(pitch, velocity, channel)
+                        {
                             self.audition_pitch(note.pitch, note.velocity);
                             self.status = format!(
                                 "Step note {} at beat {:.2}",
@@ -3314,7 +3431,9 @@ impl AlkaliApp {
             for event in &events {
                 match *event {
                     E::NoteOn {
-                        pitch, velocity, ..
+                        channel,
+                        pitch,
+                        velocity,
                     } if velocity > 0 => {
                         self.audition_note(self.current_track, pitch, velocity);
                         if let Some(session) = &mut self.record_session {
@@ -3322,11 +3441,15 @@ impl AlkaliApp {
                             if now >= session.record_after {
                                 let offset =
                                     (now - session.record_after).as_secs_f64() * bpm / 60.0;
-                                session.midi_open.push((pitch, velocity, offset));
+                                session.midi_open.push((pitch, velocity, offset, channel));
                             }
                         }
                     }
-                    E::NoteOff { pitch, .. } => {
+                    E::NoteOff {
+                        channel,
+                        pitch,
+                        velocity: off_velocity,
+                    } => {
                         self.audition_note_off(pitch);
                         if let Some(session) = &mut self.record_session {
                             let now = std::time::Instant::now();
@@ -3335,13 +3458,20 @@ impl AlkaliApp {
                             } else {
                                 0.0
                             };
-                            if let Some(pos) =
-                                session.midi_open.iter().position(|&(p, _, _)| p == pitch)
+                            if let Some(pos) = session
+                                .midi_open
+                                .iter()
+                                .position(|&(p, _, _, c)| p == pitch && c == channel)
                             {
-                                let (p, v, start) = session.midi_open.remove(pos);
-                                session
-                                    .midi_notes
-                                    .push((p, v, start, (end - start).max(0.05)));
+                                let (p, v, start, c) = session.midi_open.remove(pos);
+                                session.midi_notes.push((
+                                    p,
+                                    v,
+                                    start,
+                                    (end - start).max(0.05),
+                                    c,
+                                    off_velocity,
+                                ));
                             }
                         }
                     }
@@ -3370,32 +3500,40 @@ impl AlkaliApp {
             use alkali_midi::MidiInputEvent as E;
             match event {
                 E::NoteOn {
-                    pitch, velocity, ..
+                    channel,
+                    pitch,
+                    velocity,
                 } => {
                     self.status =
                         format!("MIDI in: note {pitch} vel {velocity} -> track {}", ti + 1);
                     if playing && self.tracks.get(ti).is_some_and(|t| t.kind == "midi") {
-                        self.live_notes.push((ti, pitch, beat, velocity));
+                        self.live_notes.push((ti, pitch, beat, velocity, channel));
                     } else if !playing {
                         self.audition_note(ti, pitch, velocity);
                     }
                 }
-                E::NoteOff { pitch, .. } => {
+                E::NoteOff {
+                    channel,
+                    pitch,
+                    velocity: off_velocity,
+                } => {
                     if !playing {
                         self.audition_note_off(pitch);
                     }
                     if let Some(pos) = self
                         .live_notes
                         .iter()
-                        .position(|&(t, p, _, _)| t == ti && p == pitch)
+                        .position(|&(t, p, _, _, c)| t == ti && p == pitch && c == channel)
                     {
-                        let (_, _, start, velocity) = self.live_notes.remove(pos);
+                        let (_, _, start, velocity, channel) = self.live_notes.remove(pos);
                         if let Some(track) = self.tracks.get_mut(ti) {
                             track.step_notes.push(StepNote {
                                 beat: start,
                                 pitch,
                                 velocity,
                                 length: (beat - start).max(0.25),
+                                channel: channel.min(15),
+                                off_velocity: off_velocity.min(127),
                             });
                             self.status = format!(
                                 "Recorded note {pitch} at beat {start:.2} on track {}",
@@ -4159,14 +4297,14 @@ impl AlkaliApp {
                 self.status = format!("Snapping {}", if self.snap_enabled { "on" } else { "off" });
             }
             "view.snap_mode" => {
-                self.grid_snap = match self.grid_snap {
-                    g if g < 0.5 => 0.5,
-                    g if g < 1.0 => 1.0,
-                    g if g < 2.0 => 2.0,
-                    g if g < 4.0 => 4.0,
-                    _ => 0.25,
-                };
-                self.status = format!("Snap grid {} beats", self.grid_snap);
+                // Options > Snapping > Grid Only.
+                self.snap_grid_only = !self.snap_grid_only;
+                self.snap_enabled = true;
+                self.dialog_state.prefs.snap_grid_only = self.snap_grid_only;
+                self.status = format!(
+                    "Grid Only snapping {}",
+                    if self.snap_grid_only { "on" } else { "off" }
+                );
             }
             "tool.draw" => {
                 self.tool = Tool::Draw;
@@ -4305,13 +4443,60 @@ impl AlkaliApp {
                 };
                 self.status = "Surround X envelope".into();
             }
-            "track.bus" => {
+            "view.show_bus" => {
+                self.show_bus_tracks = !self.show_bus_tracks;
+                self.status = format!(
+                    "Bus tracks {}",
+                    if self.show_bus_tracks {
+                        "shown"
+                    } else {
+                        "hidden"
+                    }
+                );
+            }
+            "edit.select_all" => {
+                let all: Vec<(usize, usize)> = self
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ti, t)| (0..t.events.len()).map(move |ei| (ti, ei)))
+                    .collect();
+                self.select_events(all, "Select All");
+            }
+            "view.zoom_normal" => self.zoom = 1.0,
+            "view.zoom_edit" => self.zoom = 4.0,
+            "view.zoom_overview" => {
+                self.zoom = (self.last_grid_w / 10.1 / self.project_beats()).clamp(0.2, 16.0);
+                self.view_start = 0.0;
+            }
+            "view.minimize_tracks" => {
+                self.collapsed_tracks = vec![true; self.tracks.len()];
+                self.status = "All tracks minimized".into();
+            }
+            "track.midi" => {
                 self.push_undo();
-                let n = self.tracks.iter().filter(|t| t.kind == "bus").count() + 1;
-                let mut t = blank_track(&format!("Bus {n}"), "bus", [160, 160, 90]);
-                t.bus_send = 1.0;
+                let mut t = blank_track("MIDI track", "midi", [124, 118, 52]);
+                t.midi_channel = 0;
                 self.tracks.push(t);
-                self.status = "Bus track added".into();
+                self.status = "MIDI track added".into();
+            }
+            "track.rename" => {
+                if self.current_track < self.tracks.len() {
+                    self.renaming_track = Some(self.current_track);
+                }
+            }
+            "midi.reset_ports" => {
+                self.midi_listener = None;
+                self.status = "MIDI ports reset".into();
+            }
+            "help.contents" => {
+                self.show_help_contents = true;
+            }
+            "help.whats_this" => {
+                self.status = "What's This: hover any toolbar button for its tooltip".into();
+            }
+            "loop.time_select" => {
+                self.status = select_loop_region(&mut self.time_selection, self.loop_region);
             }
             "track.mute" => {
                 if let Some(t) = self.tracks.get_mut(self.current_track) {
@@ -4466,6 +4651,10 @@ impl AlkaliApp {
             .retain(|(ti, ei)| *ti < self.tracks.len() && *ei < self.tracks[*ti].events.len());
         self.cursor_beat = self.cursor_beat.clamp(0.0, self.end_beat);
         self.view_start = self.view_start.clamp(0.0, self.end_beat);
+        // Chopper markers come from the loaded tracks: force a
+        // reseed even when track/source look unchanged (undo/load).
+        self.chopper_source.clear();
+        self.chopper.forget_source_cache();
     }
     fn is_dirty(&self) -> bool {
         !self.saved_snapshot.is_empty() && self.snapshot() != self.saved_snapshot
@@ -4572,6 +4761,9 @@ impl AlkaliApp {
         self.time_selection = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.chopper_source.clear();
+        self.chopper.forget_source_cache();
+        self.chopper_slice_undo.clear();
         self.player = None;
         self.paused_beat = None;
         self.project_title.clear();
@@ -5416,6 +5608,17 @@ fn sanitize_project(p: &mut Project) {
         track
             .step_notes
             .retain(|n| n.beat.is_finite() && n.length.is_finite());
+        for note in &mut track.step_notes {
+            note.channel = note.channel.min(15);
+            note.off_velocity = note.off_velocity.min(127);
+            note.velocity = note.velocity.clamp(1, 127);
+            note.pitch = note.pitch.min(127);
+            note.length = note.length.max(0.05);
+            note.beat = note.beat.max(0.0);
+        }
+        for (_, slices) in &mut track.chopper_slices_by_source {
+            *slices = gui_ext::normalized_chopper_slices(slices);
+        }
     }
 }
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
@@ -6322,16 +6525,20 @@ impl AlkaliApp {
     }
 
     fn menu_bar_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Shortcut labels come from the current bindings, so a
+        // rebind in Preferences is reflected here immediately.
+        let kb = self.key_bindings.clone();
+        let sc = |action: &str| gui_ext::binding_label(&kb, action);
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if menu_item(ui, "New", "Ctrl+N", true) {
+                if menu_item(ui, "New", &sc("file.new"), true) {
                     self.act(ctx, "file.new");
                 }
-                if menu_item(ui, "Open...", "Ctrl+O", true) {
+                if menu_item(ui, "Open...", &sc("file.open"), true) {
                     self.act(ctx, "file.open");
                 }
                 ui.separator();
-                if menu_item(ui, "Save", "Ctrl+S", true) {
+                if menu_item(ui, "Save", &sc("file.save"), true) {
                     self.save();
                 }
                 if menu_item(ui, "Save As...", "", true) {
@@ -6369,10 +6576,10 @@ impl AlkaliApp {
                     self.file_menu_ext(ui);
                 });
                 ui.separator();
-                if menu_item(ui, "Properties...", "Alt+Enter", true) {
+                if menu_item(ui, "Properties...", &sc("file.properties"), true) {
                     self.show_project_props = true;
                 }
-                if menu_item(ui, "Exit", "Alt+F4", true) {
+                if menu_item(ui, "Exit", &sc("file.close"), true) {
                     self.act(ctx, "file.close");
                 }
                 let recent = self.ext.recent.clone();
@@ -6390,31 +6597,46 @@ impl AlkaliApp {
                     Some(action) => format!("Undo {action}"),
                     None => "Undo".into(),
                 };
-                if menu_item(ui, &undo_label, "Ctrl+Z", !self.undo_stack.is_empty()) {
+                if menu_item(
+                    ui,
+                    &undo_label,
+                    &sc("edit.undo"),
+                    !self.undo_stack.is_empty(),
+                ) {
                     self.act(ctx, "edit.undo");
                 }
                 let redo_label = match self.redo_action_label() {
                     Some(action) => format!("Redo {action}"),
                     None => "Redo".into(),
                 };
-                if menu_item(ui, &redo_label, "Ctrl+Shift+Z", !self.redo_stack.is_empty()) {
+                if menu_item(
+                    ui,
+                    &redo_label,
+                    &sc("edit.redo"),
+                    !self.redo_stack.is_empty(),
+                ) {
                     self.act(ctx, "edit.redo");
                 }
                 ui.separator();
-                if menu_item(ui, "Cut", "Ctrl+X", self.selected.is_some()) {
+                if menu_item(ui, "Cut", &sc("edit.cut"), self.selected.is_some()) {
                     self.act(ctx, "edit.cut");
                 }
-                if menu_item(ui, "Copy", "Ctrl+C", self.selected.is_some()) {
+                if menu_item(ui, "Copy", &sc("edit.copy"), self.selected.is_some()) {
                     self.act(ctx, "edit.copy");
                 }
-                if menu_item(ui, "Paste", "Ctrl+V", self.event_clipboard.is_some()) {
+                if menu_item(
+                    ui,
+                    "Paste",
+                    &sc("edit.paste"),
+                    self.event_clipboard.is_some(),
+                ) {
                     self.act(ctx, "edit.paste");
                 }
-                if menu_item(ui, "Delete", "Delete", self.selected.is_some()) {
+                if menu_item(ui, "Delete", &sc("edit.delete"), self.selected.is_some()) {
                     self.act(ctx, "edit.delete");
                 }
                 ui.separator();
-                if menu_item(ui, "Select All", "Ctrl+A", true) {
+                if menu_item(ui, "Select All", &sc("edit.select_all"), true) {
                     let all: Vec<(usize, usize)> = self
                         .tracks
                         .iter()
@@ -6426,7 +6648,7 @@ impl AlkaliApp {
                 if menu_item(
                     ui,
                     "Paste Repeat...",
-                    "Ctrl+B",
+                    &sc("edit.paste_repeat"),
                     self.event_clipboard.is_some(),
                 ) {
                     self.act(ctx, "edit.paste_repeat");
@@ -6434,18 +6656,18 @@ impl AlkaliApp {
                 if menu_item(
                     ui,
                     "Paste Insert",
-                    "Ctrl+Shift+V",
+                    &sc("edit.paste_insert"),
                     self.event_clipboard.is_some(),
                 ) {
                     self.act(ctx, "edit.paste_insert");
                 }
-                if menu_item(ui, "Trim", "Ctrl+T", self.selected.is_some()) {
+                if menu_item(ui, "Trim", &sc("edit.trim"), self.selected.is_some()) {
                     self.act(ctx, "edit.trim");
                 }
-                if menu_item(ui, "Split", "S", self.selected.is_some()) {
+                if menu_item(ui, "Split", &sc("edit.split"), self.selected.is_some()) {
                     self.act(ctx, "edit.split");
                 }
-                if menu_item(ui, "Join", "J", self.selected.is_some()) {
+                if menu_item(ui, "Join", &sc("edit.join"), self.selected.is_some()) {
                     self.act(ctx, "edit.join");
                 }
                 if menu_item(ui, "Fit to Time...", "", self.selected.is_some()) {
@@ -6454,22 +6676,27 @@ impl AlkaliApp {
                 ui.separator();
                 ui.menu_button("Editing Tool", |ui| {
                     for (tool, label, sc) in [
-                        (Tool::Draw, "Draw", "Ctrl+D"),
+                        (Tool::Draw, "Draw", "tool.draw"),
                         (Tool::Select, "Selection", ""),
                         (Tool::Paint, "Paint", ""),
                         (Tool::Erase, "Erase", ""),
                         (Tool::Envelope, "Envelope", ""),
                         (Tool::TimeSelection, "Time Selection", ""),
                     ] {
-                        if menu_item_marked(ui, label, sc, self.tool == tool, false) {
+                        let shortcut = if sc.is_empty() {
+                            String::new()
+                        } else {
+                            gui_ext::binding_label(&kb, sc)
+                        };
+                        if menu_item_marked(ui, label, &shortcut, self.tool == tool, false) {
                             self.set_tool(tool);
                         }
                     }
                     ui.separator();
-                    if menu_item(ui, "Next Tool", "D", true) {
+                    if menu_item(ui, "Next Tool", &sc("tool.cycle"), true) {
                         self.act(ctx, "tool.cycle");
                     }
-                    if menu_item(ui, "Previous Tool", "Shift+D", true) {
+                    if menu_item(ui, "Previous Tool", &sc("tool.cycle_back"), true) {
                         self.act(ctx, "tool.cycle_back");
                     }
                 });
@@ -6512,29 +6739,47 @@ impl AlkaliApp {
                     }
                 });
                 ui.separator();
-                if menu_item(ui, "Focus to Track View", "Alt+0", true) {
+                if menu_item(ui, "Focus to Track View", &sc("window.track_view"), true) {
                     self.act(ctx, "window.track_view");
                 }
                 if ui
-                    .toggle_value(&mut self.show_explorer, "Explorer    Alt+1")
+                    .toggle_value(
+                        &mut self.show_explorer,
+                        format!("Explorer    {}", sc("window.explorer")),
+                    )
                     .changed()
                     && self.show_explorer
                 {
                     self.dock_tab = DockTab::Explorer;
                 }
                 if ui
-                    .toggle_value(&mut self.show_clip_editor, "Chopper    Alt+2")
+                    .toggle_value(
+                        &mut self.show_clip_editor,
+                        format!("Chopper    {}", sc("window.clip_editor")),
+                    )
                     .changed()
                     && self.show_clip_editor
                 {
                     self.dock_tab = DockTab::Chopper;
                     self.show_explorer = true;
                 }
-                ui.toggle_value(&mut self.show_mixer, "Mixer    Alt+3");
-                ui.toggle_value(&mut self.show_video, "Video    Alt+4");
-                ui.toggle_value(&mut self.show_plugin, "Audio Plug-In    Alt+5");
+                ui.toggle_value(
+                    &mut self.show_mixer,
+                    format!("Mixer    {}", sc("window.mixer")),
+                );
+                ui.toggle_value(
+                    &mut self.show_video,
+                    format!("Video    {}", sc("window.video")),
+                );
+                ui.toggle_value(
+                    &mut self.show_plugin,
+                    format!("Audio Plug-In    {}", sc("window.plugin")),
+                );
                 if ui
-                    .toggle_value(&mut self.show_track_props, "Track Properties    Alt+6")
+                    .toggle_value(
+                        &mut self.show_track_props,
+                        format!("Track Properties    {}", sc("window.track_props")),
+                    )
                     .changed()
                     && self.show_track_props
                 {
@@ -6543,7 +6788,10 @@ impl AlkaliApp {
                     self.dock_tab = DockTab::TrackProps;
                 }
                 if ui
-                    .toggle_value(&mut self.show_surround, "Surround Panner    Alt+7")
+                    .toggle_value(
+                        &mut self.show_surround,
+                        format!("Surround Panner    {}", sc("window.surround")),
+                    )
                     .changed()
                     && self.show_surround
                 {
@@ -6552,7 +6800,10 @@ impl AlkaliApp {
                     self.dock_tab = DockTab::Surround;
                 }
                 if ui
-                    .toggle_value(&mut self.show_synth, "Soft Synth Properties    Alt+8")
+                    .toggle_value(
+                        &mut self.show_synth,
+                        format!("Soft Synth Properties    {}", sc("window.synth")),
+                    )
                     .changed()
                     && self.show_synth
                 {
@@ -6564,15 +6815,18 @@ impl AlkaliApp {
                 if menu_item(ui, "Show Video Track", "", has_video) {
                     self.show_video_track = !self.show_video_track;
                 }
-                ui.toggle_value(&mut self.show_bus_tracks, "Show Bus Tracks    U");
+                ui.toggle_value(
+                    &mut self.show_bus_tracks,
+                    format!("Show Bus Tracks    {}", sc("view.show_bus")),
+                );
                 ui.menu_button("Zoom", |ui| {
-                    if menu_item(ui, "Normal", "F9", true) {
+                    if menu_item(ui, "Normal", &sc("view.zoom_normal"), true) {
                         self.zoom = 1.0;
                     }
-                    if menu_item(ui, "Edit", "Shift+F9", true) {
+                    if menu_item(ui, "Edit", &sc("view.zoom_edit"), true) {
                         self.zoom = 4.0;
                     }
-                    if menu_item(ui, "Overview", "Ctrl+F9", true) {
+                    if menu_item(ui, "Overview", &sc("view.zoom_overview"), true) {
                         self.zoom =
                             (self.last_grid_w / 10.1 / self.project_beats()).clamp(0.2, 16.0);
                         self.view_start = 0.0;
@@ -6605,11 +6859,22 @@ impl AlkaliApp {
                     }
                 });
                 ui.menu_button("Show Envelopes", |ui| {
-                    if menu_item_marked(ui, "Volume", "V", self.env_mode == EnvMode::Volume, false)
-                    {
+                    if menu_item_marked(
+                        ui,
+                        "Volume",
+                        &sc("env.volume"),
+                        self.env_mode == EnvMode::Volume,
+                        false,
+                    ) {
                         self.act(ctx, "env.volume");
                     }
-                    if menu_item_marked(ui, "Pan", "P", self.env_mode == EnvMode::Pan, false) {
+                    if menu_item_marked(
+                        ui,
+                        "Pan",
+                        &sc("env.pan"),
+                        self.env_mode == EnvMode::Pan,
+                        false,
+                    ) {
                         self.act(ctx, "env.pan");
                     }
                     if menu_item_marked(ui, "Bus A", "", self.bus_env_visible, false) {
@@ -6624,7 +6889,7 @@ impl AlkaliApp {
                         );
                     }
                 });
-                if menu_item(ui, "Minimize All Tracks", "~", true) {
+                if menu_item(ui, "Minimize All Tracks", &sc("view.minimize_tracks"), true) {
                     self.collapsed_tracks = vec![true; self.tracks.len()];
                 }
                 ui.separator();
@@ -6636,23 +6901,28 @@ impl AlkaliApp {
                 });
             });
             ui.menu_button("Insert", |ui| {
-                if menu_item(ui, "Marker", "M", true) {
+                if menu_item(ui, "Marker", &sc("marker.add"), true) {
                     self.act(ctx, "marker.add");
                 }
-                if menu_item(ui, "Region", "R", true) {
+                if menu_item(ui, "Region", &sc("marker.region"), true) {
                     self.act(ctx, "marker.region");
                 }
-                if menu_item(ui, "Time Marker", "H", true) {
+                if menu_item(ui, "Time Marker", &sc("marker.time"), true) {
                     self.act(ctx, "marker.time");
                 }
-                if menu_item(ui, "Tempo/Key/Time Signature Change...", "T/K", true) {
+                if menu_item(
+                    ui,
+                    "Tempo/Key/Time Signature Change...",
+                    &sc("marker.tempo_key"),
+                    true,
+                ) {
                     self.act(ctx, "marker.tempo_key");
                 }
-                if menu_item(ui, "Command...", "C", true) {
+                if menu_item(ui, "Command...", &sc("marker.command"), true) {
                     self.act(ctx, "marker.command");
                 }
                 ui.separator();
-                if menu_item(ui, "MIDI Track", "Ctrl+Alt+Q", true) {
+                if menu_item(ui, "MIDI Track", &sc("track.midi"), true) {
                     self.push_undo();
                     let mut t = blank_track("MIDI track", "midi", [124, 118, 52]);
                     t.midi_channel = 0;
@@ -6688,10 +6958,10 @@ impl AlkaliApp {
                     }
                 });
                 ui.menu_button("Envelopes", |ui| {
-                    if menu_item(ui, "Volume", "Shift+V", true) {
+                    if menu_item(ui, "Volume", &sc("env.volume_toggle"), true) {
                         self.act(ctx, "env.volume_toggle");
                     }
-                    if menu_item(ui, "Pan", "Shift+P", true) {
+                    if menu_item(ui, "Pan", &sc("env.pan_toggle"), true) {
                         self.act(ctx, "env.pan_toggle");
                     }
                     if menu_item(ui, "Bus A", "", true) {
@@ -6714,14 +6984,19 @@ impl AlkaliApp {
                 });
             });
             ui.menu_button("Tools", |ui| {
-                if menu_item(ui, "Render to New Track...", "Ctrl+M", true) {
+                if menu_item(
+                    ui,
+                    "Render to New Track...",
+                    &sc("edit.render_to_track"),
+                    true,
+                ) {
                     self.act(ctx, "edit.render_to_track");
                 }
                 if menu_item(ui, "Burn Track-at-Once Audio CD...", "", true) {
                     self.burn_cd();
                 }
                 ui.separator();
-                if menu_item(ui, "Reset All MIDI Ports", "Ctrl+Alt+F7", true) {
+                if menu_item(ui, "Reset All MIDI Ports", &sc("midi.reset_ports"), true) {
                     self.midi_listener = None;
                     self.status = "MIDI ports reset".into();
                 }
@@ -6786,10 +7061,16 @@ impl AlkaliApp {
             });
             ui.menu_button("Options", |ui| {
                 ui.menu_button("Snapping", |ui| {
-                    if menu_item_marked(ui, "Enable", "F8", self.snap_enabled, false) {
+                    if menu_item_marked(ui, "Enable", &sc("view.snap"), self.snap_enabled, false) {
                         self.act(ctx, "view.snap");
                     }
-                    if menu_item_marked(ui, "Grid Only", "Ctrl+F8", self.snap_grid_only, false) {
+                    if menu_item_marked(
+                        ui,
+                        "Grid Only",
+                        &sc("view.snap_mode"),
+                        self.snap_grid_only,
+                        false,
+                    ) {
                         self.snap_grid_only = !self.snap_grid_only;
                         self.snap_enabled = true;
                         self.dialog_state.prefs.snap_grid_only = self.snap_grid_only;
@@ -6848,12 +7129,18 @@ impl AlkaliApp {
                     }
                 });
                 ui.separator();
-                ui.toggle_value(&mut self.ripple, "Ripple Edits    Ctrl+L");
+                ui.toggle_value(
+                    &mut self.ripple,
+                    format!("Ripple Edits    {}", sc("view.ripple")),
+                );
                 ui.toggle_value(&mut self.lock_envelopes, "Lock Envelopes to Events");
-                if menu_item(ui, "Loop Playback", "Q", true) {
+                if menu_item(ui, "Loop Playback", &sc("transport.loop_play"), true) {
                     self.act(ctx, "transport.loop_play");
                 }
-                ui.toggle_value(&mut self.realtime_midi, "Enable Real-Time MIDI    Alt+F7");
+                ui.toggle_value(
+                    &mut self.realtime_midi,
+                    format!("Enable Real-Time MIDI    {}", sc("midi.realtime")),
+                );
                 ui.toggle_value(&mut self.show_timecode, "Timecode");
                 ui.separator();
                 if menu_item(ui, "Customize Toolbar...", "", true) {
@@ -6864,10 +7151,10 @@ impl AlkaliApp {
                 }
             });
             ui.menu_button("Help", |ui| {
-                if menu_item(ui, "Contents and Index", "F1", true) {
+                if menu_item(ui, "Contents and Index", &sc("help.contents"), true) {
                     self.show_help_contents = true;
                 }
-                if menu_item(ui, "What's This?", "Shift+F1", true) {
+                if menu_item(ui, "What's This?", &sc("help.whats_this"), true) {
                     self.status = "What's This: hover any toolbar button for its tooltip".into();
                 }
                 if menu_item(ui, "Keyboard Shortcuts", "", true) {
@@ -7338,23 +7625,23 @@ impl AlkaliApp {
             *l *= decay;
             *r *= decay;
         }
+        // Timeline and preview are separate streams with separate
+        // strip gains/peaks; both may run at once.
         if let Some(player) = &self.player {
-            player.set_gain(if self.player_is_preview {
-                preview_gain
-            } else {
-                master_gain
-            });
+            player.set_gain(master_gain);
             let (l, r) = player.take_peaks();
-            let slot = if self.player_is_preview {
-                &mut self.preview_peak
-            } else {
-                &mut self.master_peak
-            };
-            slot.0 = slot.0.max(l);
-            slot.1 = slot.1.max(r);
+            self.master_peak.0 = self.master_peak.0.max(l);
+            self.master_peak.1 = self.master_peak.1.max(r);
             ctx.request_repaint();
         }
-        if self.player.is_some() && !self.player_is_preview {
+        if let Some(player) = &self.ext.preview_player {
+            player.set_gain(preview_gain);
+            let (l, r) = player.take_peaks();
+            self.preview_peak.0 = self.preview_peak.0.max(l);
+            self.preview_peak.1 = self.preview_peak.1.max(r);
+            ctx.request_repaint();
+        }
+        if self.player.is_some() {
             let values = self
                 .play_meter_sink
                 .as_ref()
@@ -7554,10 +7841,13 @@ impl AlkaliApp {
             .map(|t| (t.name.clone(), t.source.clone(), t.loop_beats))
             .unwrap_or_default();
         // Seed duration/beats/peaks when the chopper target changes.
+        // Markers come from the track's persisted per-source set.
         let key = format!("{ti}:{source}");
         if self.chopper_source != key {
             self.chopper_source = key;
-            self.chopper.slices = self.chopper_slices.clone();
+            self.chopper.slices = self.seed_chopper_slices(ti, &source);
+            self.chopper_slices = self.chopper.slices.clone();
+            self.chopper.forget_source_cache();
             self.chopper.beats_per_bar = self.per_bar() as u32;
             match load_source(&source) {
                 Some(wav) => {
@@ -7583,6 +7873,12 @@ impl AlkaliApp {
         );
         self.chopper_slices = self.chopper.slices.clone();
         self.chopper_selected = self.chopper.selected;
+        if self.chopper.slices != prev_slices {
+            // Marker edit (drag/buttons): persist on the track.
+            // SlicesChanged below still pushes the pre-edit undo.
+            let slices = self.chopper.slices.clone();
+            self.persist_chopper_slices(ti, &source, &slices);
+        }
         if let Some(action) = action {
             self.handle_chopper_action(action, prev_slices);
         }
@@ -8052,7 +8348,9 @@ impl AlkaliApp {
         }
     }
 
-    /// Play stereo samples once (or looped) through the preview path.
+    /// Play stereo samples once (or looped) through the preview
+    /// path, on its own stream mixed by the device alongside any
+    /// timeline playback.
     fn play_preview_samples(&mut self, samples: Vec<f32>, looped: bool, label: &str) {
         let frames = samples.len() / 2;
         if frames == 0 {
@@ -8066,7 +8364,8 @@ impl AlkaliApp {
         mixer.add_track(alkali_engine::MixTrack::new(std::sync::Arc::from(
             samples.into_boxed_slice(),
         )));
-        self.play_offset_beat = 0.0;
+        // Separate preview stream: timeline playback (self.player)
+        // and its playhead offset are left exactly as they were.
         match alkali_engine::StreamingPlayer::start_mixer_with_settings_ring(
             &self.ext.device.to_engine(),
             self.ring_frames(),
@@ -8074,8 +8373,7 @@ impl AlkaliApp {
             0,
         ) {
             Ok(p) => {
-                self.player = Some(p);
-                self.player_is_preview = true;
+                self.ext.preview_player = Some(p);
                 self.status = format!("{label} (Stop Preview button stops it)");
             }
             Err(e) => self.status = format!("{label} unavailable: {e}"),
@@ -8195,7 +8493,8 @@ impl AlkaliApp {
                 }
             }
             ChopperAction::StopAudition => {
-                self.player = None;
+                // Preview stream only; timeline playback keeps going.
+                self.stop_preview();
                 self.status = "Chopper audition stopped".into();
             }
             ChopperAction::InsertSlice {
@@ -8281,11 +8580,22 @@ impl AlkaliApp {
                 self.status = format!("Event chopped into {count} slices");
             }
             ChopperAction::SlicesChanged => {
-                self.chopper_slice_undo.push(prev_slices);
+                self.chopper_slice_undo.push(prev_slices.clone());
                 if self.chopper_slice_undo.len() > 100 {
                     self.chopper_slice_undo.remove(0);
                 }
+                // Undo snapshot must hold the pre-edit markers, so
+                // briefly restore them on the track, snapshot, then
+                // persist the new set.
+                let source = self
+                    .tracks
+                    .get(ti)
+                    .map(|t| t.source.clone())
+                    .unwrap_or_default();
+                let new_slices = self.chopper.slices.clone();
+                self.persist_chopper_slices(ti, &source, &prev_slices);
                 self.push_undo();
+                self.persist_chopper_slices(ti, &source, &new_slices);
                 self.status = format!("{} slice markers", self.chopper.slices.len());
             }
         }
@@ -8313,13 +8623,15 @@ impl AlkaliApp {
                 None => (0.0, self.bpm),
             },
         };
-        self.beat_map_wizard = Some(gui_parity::BeatMapWizard::with_estimate(
+        let mut wiz = gui_parity::BeatMapWizard::with_estimate(
             name,
             wav.duration_seconds(),
             downbeat,
             tempo,
             self.per_bar() as u32,
-        ));
+        );
+        wiz.auto_start_long_files = self.dialog_state.prefs.beatmap_auto_start_long_files;
+        self.beat_map_wizard = Some(wiz);
         self.beat_map_target = Some(BeatMapTarget::Track(ti));
         self.current_track = ti;
     }
@@ -8334,13 +8646,15 @@ impl AlkaliApp {
             Some((bpm, _sure, beats)) => (beats.first().copied().unwrap_or(0.0) as f64, bpm),
             None => (0.0, self.bpm),
         };
-        self.beat_map_wizard = Some(gui_parity::BeatMapWizard::with_estimate(
+        let mut wiz = gui_parity::BeatMapWizard::with_estimate(
             path.to_string(),
             wav.duration_seconds(),
             downbeat,
             tempo,
             self.per_bar() as u32,
-        ));
+        );
+        wiz.auto_start_long_files = self.dialog_state.prefs.beatmap_auto_start_long_files;
+        self.beat_map_wizard = Some(wiz);
         self.beat_map_target = Some(BeatMapTarget::File(path.to_string()));
     }
 
@@ -8420,18 +8734,48 @@ impl AlkaliApp {
             }
         }
         let peaks = self.peaks.get(&source).cloned().unwrap_or_default();
+        let file_label = self
+            .beat_map_wizard
+            .as_ref()
+            .map(|w| {
+                std::path::Path::new(&w.file_name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| w.file_name.clone())
+            })
+            .unwrap_or_default();
         let mut open = true;
+        let mut close = false;
         let mut action = None;
         egui::Window::new("Beat Map Wizard")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(gui_dialogs::dialog_frame())
             .open(&mut open)
-            .default_size([660.0, 540.0])
+            .default_size([540.0, 500.0])
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 gui_dialogs::style_dialog_ui(ui);
+                if let Some(gui_dialogs::DialogTitleAction::Close) = gui_dialogs::dialog_title_bar(
+                    ui,
+                    &format!("Beat Map Wizard - {file_label}"),
+                    false,
+                ) {
+                    close = true;
+                }
                 if let Some(wiz) = &mut self.beat_map_wizard {
                     action = gui_parity::show_beat_map_wizard(ui, wiz, &peaks);
                 }
             });
+        // Persist the intro auto-start checkbox whenever it changes.
+        if let Some(wiz) = &self.beat_map_wizard {
+            if wiz.auto_start_long_files != self.dialog_state.prefs.beatmap_auto_start_long_files {
+                self.dialog_state.prefs.beatmap_auto_start_long_files = wiz.auto_start_long_files;
+                self.ext.prefs.beatmap_auto_start_long_files = wiz.auto_start_long_files;
+                self.ext.persist();
+            }
+        }
         match action {
             Some(gui_parity::BeatMapAction::BrowseFile) => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -8477,7 +8821,7 @@ impl AlkaliApp {
                 }
             }
             Some(gui_parity::BeatMapAction::StopPreview) => {
-                self.player = None;
+                self.stop_preview();
             }
             Some(gui_parity::BeatMapAction::Declined) => {
                 self.beat_map_wizard = None;
@@ -8499,7 +8843,7 @@ impl AlkaliApp {
             Some(gui_parity::BeatMapAction::Cancelled) => {
                 self.beat_map_wizard = None;
                 self.beat_map_target = None;
-                self.player = None;
+                self.stop_preview();
                 self.status = "Beat Map Wizard cancelled".into();
             }
             Some(gui_parity::BeatMapAction::Finished(result)) => {
@@ -8508,10 +8852,10 @@ impl AlkaliApp {
             }
             None => {}
         }
-        if !open && self.beat_map_wizard.is_some() {
+        if (!open || close) && self.beat_map_wizard.is_some() {
             self.beat_map_wizard = None;
             self.beat_map_target = None;
-            self.player = None;
+            self.stop_preview();
         }
     }
 
@@ -8674,29 +9018,35 @@ impl AlkaliApp {
                 .max(0.0)
                 * self.bpm
                 / 60.0;
-            for (pitch, velocity, start) in session.midi_open.drain(..) {
+            for (pitch, velocity, start, channel) in session.midi_open.drain(..) {
                 session.midi_notes.push((
                     pitch,
                     velocity,
                     start,
                     (elapsed_beats - start).max(0.25),
+                    channel,
+                    0,
                 ));
             }
             let notes: Vec<StepNote> = session
                 .midi_notes
                 .iter()
-                .filter(|(_, _, start, _)| {
+                .filter(|(_, _, start, _, _, _)| {
                     plan.punch.is_none_or(|(a, b)| {
                         let beat = plan.start_beat + start;
                         beat >= a && beat < b
                     })
                 })
-                .map(|&(pitch, velocity, start, length)| StepNote {
-                    beat: (plan.start_beat + start) as f32,
-                    pitch,
-                    velocity,
-                    length: length as f32,
-                })
+                .map(
+                    |&(pitch, velocity, start, length, channel, off_velocity)| StepNote {
+                        beat: (plan.start_beat + start) as f32,
+                        pitch,
+                        velocity,
+                        length: length as f32,
+                        channel: channel.min(15),
+                        off_velocity: off_velocity.min(127),
+                    },
+                )
                 .collect();
             self.push_undo();
             let ti = if self
@@ -9402,14 +9752,22 @@ impl AlkaliApp {
                 midi_outputs: &self.prefs_midi_outputs,
                 instruments: &self.prefs_instruments,
             };
+            // Apply greys out while nothing differs from the
+            // opened/last-applied snapshot (key bindings included).
+            let kb_dirty = self
+                .prefs_kb_snapshot
+                .as_ref()
+                .is_some_and(|snap| snap != &self.key_bindings);
             let mut kb = std::mem::take(&mut self.key_bindings);
             let mut rebind = self.rebind_action.take();
             let mut reset = false;
-            let action = gui_dialogs::show_preferences_with(
+            let action = gui_dialogs::show_preferences_dirty(
                 ctx,
                 &mut self.dialog_state.prefs,
                 &mut self.show_prefs,
                 &lists,
+                self.prefs_snapshot.as_ref(),
+                kb_dirty,
                 |ui| {
                     ui.label("Click Rebind, then press the new key combination (Esc cancels).");
                     if ui.button("Reset all to defaults").clicked() {
@@ -9461,6 +9819,13 @@ impl AlkaliApp {
                     self.prefs_snapshot = Some(self.dialog_state.prefs.clone());
                     self.prefs_kb_snapshot = Some(self.key_bindings.clone());
                     self.status = "Preferences applied and saved".into();
+                }
+                gui_dialogs::PrefsAction::DefaultAll => {
+                    // Dialog fields already reset; key bindings are
+                    // caller-owned. Nothing persists until OK/Apply.
+                    self.key_bindings = KeyBindings::default();
+                    self.rebind_action = None;
+                    self.status = "Preferences reset to defaults (OK or Apply to save)".into();
                 }
                 gui_dialogs::PrefsAction::RescanPlugins => {
                     self.rescan_instruments();
@@ -9836,6 +10201,9 @@ impl AlkaliApp {
             pos.x.min(screen.right() - menu_w - 4.0).max(screen.left()),
             pos.y.min(screen.bottom() - menu_h - 4.0).max(screen.top()),
         );
+        let kb = self.key_bindings.clone();
+        let shortcut_for =
+            |label: &str, fallback: &str| gui_ext::context_shortcut(&kb, label, fallback);
         egui::Area::new(egui::Id::new("ctx-menu"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
@@ -9858,7 +10226,12 @@ impl AlkaliApp {
                     } else if kind == CtxKind::Track {
                         // Reference order, with Color as a palette
                         // submenu of swatches (check on current).
-                        clicked = gui_parity::context_menu_items(ui, &items[..10]);
+                        clicked = gui_parity::context_menu_items_dynamic(
+                            ui,
+                            &items[..10],
+                            &[],
+                            &shortcut_for,
+                        );
                         ui.menu_button("Color", |ui| {
                             egui::Grid::new("track-color-palette")
                                 .spacing([4.0, 4.0])
@@ -9886,11 +10259,21 @@ impl AlkaliApp {
                                     }
                                 });
                         });
-                        if let Some(rest) = gui_parity::context_menu_items(ui, &items[11..]) {
+                        if let Some(rest) = gui_parity::context_menu_items_dynamic(
+                            ui,
+                            &items[11..],
+                            &[],
+                            &shortcut_for,
+                        ) {
                             clicked = Some(rest + 11);
                         }
                     } else if kind == CtxKind::Event {
-                        clicked = gui_parity::context_menu_items(ui, &items[..12]);
+                        clicked = gui_parity::context_menu_items_dynamic(
+                            ui,
+                            &items[..12],
+                            &[],
+                            &shortcut_for,
+                        );
                         let label = if quick_fade_on {
                             "\u{2713} Quick Fade Edges"
                         } else {
@@ -9900,11 +10283,17 @@ impl AlkaliApp {
                             clicked = Some(12);
                             ui.close();
                         }
-                        if let Some(rest) = gui_parity::context_menu_items(ui, &items[13..]) {
+                        if let Some(rest) = gui_parity::context_menu_items_dynamic(
+                            ui,
+                            &items[13..],
+                            &[],
+                            &shortcut_for,
+                        ) {
                             clicked = Some(rest + 13);
                         }
                     } else if kind == CtxKind::Explorer {
-                        clicked = gui_parity::context_menu_items(ui, items);
+                        clicked =
+                            gui_parity::context_menu_items_dynamic(ui, items, &[], &shortcut_for);
                         if !editing_apps.is_empty() {
                             ui.separator();
                             ui.menu_button("Open With Editing App", |ui| {
@@ -9917,7 +10306,8 @@ impl AlkaliApp {
                             });
                         }
                     } else {
-                        clicked = gui_parity::context_menu_items(ui, items);
+                        clicked =
+                            gui_parity::context_menu_items_dynamic(ui, items, &[], &shortcut_for);
                     }
                 });
             });
@@ -10495,17 +10885,17 @@ impl AlkaliApp {
                 };
                 let count = entries.len();
                 for entry in entries {
+                    // Channel/off-velocity are per note (0-based
+                    // channel, as stored in the entry); the track's
+                    // own input channel is left alone.
                     self.tracks[ti].step_notes.push(StepNote {
                         beat: entry.note.beat,
                         pitch: entry.note.pitch,
                         velocity: entry.note.velocity,
                         length: entry.note.length,
+                        channel: entry.channel.min(15),
+                        off_velocity: entry.off_velocity.min(127),
                     });
-                    // Dialog channels are 1..16; track field is 0-based.
-                    let ch = (entry.channel as i32 - 1).clamp(0, 15);
-                    if ch != self.tracks[ti].midi_channel {
-                        self.tracks[ti].midi_channel = ch;
-                    }
                 }
                 self.tracks[ti].step_notes.sort_by(|a, b| {
                     a.beat
@@ -10524,52 +10914,266 @@ impl AlkaliApp {
     }
 
     fn extra_windows_ui(&mut self, ctx: &egui::Context) {
-        // Event List (17)
+        // Event List (17): list-editor columns over conductor, MIDI
+        // note/controller/bend and timeline-event rows.
         if self.show_event_list {
-            let mut open = true;
-            egui::Window::new("Event List")
-                .open(&mut open)
-                .default_pos([420.0, 140.0])
-                .default_size([1246.0, 649.0])
-                .show(ctx, |ui| {
-                    gui_dialogs::style_dialog_ui(ui);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        egui::Grid::new("event-list").striped(true).show(ui, |ui| {
-                            for h in ["Track", "Event", "Start", "Length", "Kind", "Source"] {
-                                ui.strong(h);
-                            }
-                            ui.end_row();
-                            let mut select: Option<(usize, usize)> = None;
-                            for (ti, track) in self.tracks.iter().enumerate() {
-                                for (ei, ev) in track.events.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(
-                                            self.selected == Some((ti, ei)),
-                                            &track.name,
-                                        )
-                                        .clicked()
-                                    {
-                                        select = Some((ti, ei));
-                                    }
-                                    ui.label(format!("{}", ei + 1));
-                                    ui.label(fmt_pos(
-                                        ev.start,
-                                        self.time_sig_num,
-                                        self.time_sig_den,
-                                    ));
-                                    ui.label(format!("{:.2} beats", ev.length));
-                                    ui.label(&track.kind);
-                                    ui.label(&track.source);
-                                    ui.end_row();
-                                }
-                            }
-                            if let Some(s) = select {
-                                self.selected = Some(s);
-                                self.current_track = s.0;
-                            }
-                        });
+            use gui_dialogs::{EventListAction, EventListRow, EventListRowKind};
+            let bpm = self.bpm.max(1.0);
+            let hmsf = |beat: f32| {
+                let secs = (beat.max(0.0) as f64) * 60.0 / bpm;
+                let frames = ((secs.fract()) * 30.0) as u32;
+                let total = secs as u64;
+                format!(
+                    "{:02}:{:02}:{:02}:{:02}",
+                    total / 3600,
+                    (total / 60) % 60,
+                    total % 60,
+                    frames
+                )
+            };
+            let mbt = |beat: f32| fmt_pos(beat, self.time_sig_num, self.time_sig_den);
+            let mut rows: Vec<EventListRow> = vec![
+                EventListRow {
+                    track: 0,
+                    beat: 0.0,
+                    hmsf: hmsf(0.0),
+                    mbt: mbt(0.0),
+                    channel: "-".into(),
+                    message: "Sequence Name".into(),
+                    data: [
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        if self.project_title.is_empty() {
+                            "Untitled".into()
+                        } else {
+                            self.project_title.clone()
+                        },
+                    ],
+                    kind: EventListRowKind::Meta,
+                    select: None,
+                },
+                EventListRow {
+                    track: 0,
+                    beat: 0.0,
+                    hmsf: hmsf(0.0),
+                    mbt: mbt(0.0),
+                    channel: "-".into(),
+                    message: "Tempo".into(),
+                    data: [
+                        format!("{:.3} BPM", self.bpm),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ],
+                    kind: EventListRowKind::Meta,
+                    select: None,
+                },
+                EventListRow {
+                    track: 0,
+                    beat: 0.0,
+                    hmsf: hmsf(0.0),
+                    mbt: mbt(0.0),
+                    channel: "-".into(),
+                    message: "Time Signature".into(),
+                    data: [
+                        format!("{}/{}", self.time_sig_num, self.time_sig_den),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ],
+                    kind: EventListRowKind::Meta,
+                    select: None,
+                },
+                EventListRow {
+                    track: 0,
+                    beat: 0.0,
+                    hmsf: hmsf(0.0),
+                    mbt: mbt(0.0),
+                    channel: "-".into(),
+                    message: "Key Signature".into(),
+                    data: [
+                        gui_dialogs::key_name(self.key_root).to_string(),
+                        if self.key_major { "Major" } else { "Minor" }.into(),
+                        String::new(),
+                        String::new(),
+                    ],
+                    kind: EventListRowKind::Meta,
+                    select: None,
+                },
+            ];
+            for (ti, track) in self.tracks.iter().enumerate() {
+                let channel = (track.midi_channel.clamp(0, 15) + 1).to_string();
+                for note in &track.step_notes {
+                    rows.push(EventListRow {
+                        track: ti + 1,
+                        beat: note.beat,
+                        hmsf: hmsf(note.beat),
+                        mbt: mbt(note.beat),
+                        channel: channel.clone(),
+                        message: "Note".into(),
+                        data: [
+                            gui_piano_step::note_name(note.pitch),
+                            format!("On Velocity ({})", note.velocity),
+                            "Off Velocity (0)".into(),
+                            format!("{:.3}", note.length as f64 * 60.0 / bpm),
+                        ],
+                        kind: EventListRowKind::Note,
+                        select: None,
                     });
+                }
+                for &(beat, controller, value, chan) in &track.cc_events {
+                    let name = match controller {
+                        0 => "Bank MSB",
+                        1 => "Modulation MSB",
+                        7 => "Volume MSB",
+                        10 => "Pan MSB",
+                        11 => "Expression MSB",
+                        32 => "Bank LSB",
+                        64 => "Sustain Pedal",
+                        _ => "Controller",
+                    };
+                    rows.push(EventListRow {
+                        track: ti + 1,
+                        beat,
+                        hmsf: hmsf(beat),
+                        mbt: mbt(beat),
+                        channel: (chan + 1).to_string(),
+                        message: name.into(),
+                        data: [
+                            controller.to_string(),
+                            value.to_string(),
+                            String::new(),
+                            String::new(),
+                        ],
+                        kind: EventListRowKind::Controller,
+                        select: None,
+                    });
+                }
+                for &(beat, value, chan) in &track.bend_events {
+                    rows.push(EventListRow {
+                        track: ti + 1,
+                        beat,
+                        hmsf: hmsf(beat),
+                        mbt: mbt(beat),
+                        channel: (chan + 1).to_string(),
+                        message: "Pitch Bend".into(),
+                        data: [
+                            value.to_string(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        ],
+                        kind: EventListRowKind::Controller,
+                        select: None,
+                    });
+                }
+                for (ei, ev) in track.events.iter().enumerate() {
+                    rows.push(EventListRow {
+                        track: ti + 1,
+                        beat: ev.start,
+                        hmsf: hmsf(ev.start),
+                        mbt: mbt(ev.start),
+                        channel: "-".into(),
+                        message: "Event".into(),
+                        data: [
+                            track.kind.clone(),
+                            format!("{:.2} beats", ev.length),
+                            String::new(),
+                            std::path::Path::new(&track.source)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| track.source.clone()),
+                        ],
+                        kind: EventListRowKind::Note,
+                        select: Some((ti, ei)),
+                    });
+                }
+            }
+            rows.sort_by(|a, b| {
+                a.beat
+                    .partial_cmp(&b.beat)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.track.cmp(&b.track))
+            });
+            rows.truncate(5000);
+            let track_names: Vec<String> = self.tracks.iter().map(|t| t.name.clone()).collect();
+            let title = self
+                .tracks
+                .get(self.current_track)
+                .map(|t| format!("Track Properties - {}", t.name))
+                .unwrap_or_else(|| "Event List".into());
+            let position = mbt(self.cursor_beat);
+            let loop_labels = (mbt(self.loop_region.0), mbt(self.loop_region.1));
+            let playing = self.player.is_some();
+            let mut open = true;
+            let mut actions = Vec::new();
+            egui::Window::new("Event List")
+                .title_bar(false)
+                .collapsible(false)
+                .frame(gui_dialogs::dialog_frame())
+                .open(&mut open)
+                .default_pos([300.0, 80.0])
+                .default_size([1060.0, 600.0])
+                .show(ctx, |ui| {
+                    actions = gui_dialogs::show_event_list(
+                        ui,
+                        &title,
+                        &track_names,
+                        &rows,
+                        &position,
+                        self.loop_region,
+                        loop_labels,
+                        playing,
+                    );
                 });
+            for action in actions {
+                match action {
+                    EventListAction::RowClicked {
+                        beat,
+                        select,
+                        track,
+                    } => {
+                        self.cursor_beat = beat.max(0.0);
+                        if track > 0 && track <= self.tracks.len() {
+                            self.current_track = track - 1;
+                        }
+                        if let Some(s) = select {
+                            self.selected = Some(s);
+                            self.current_track = s.0;
+                        }
+                    }
+                    EventListAction::Play => {
+                        if self.player.is_none() {
+                            self.toggle_play();
+                        }
+                    }
+                    EventListAction::Stop => {
+                        if self.player.is_some() {
+                            self.toggle_play();
+                        }
+                    }
+                    EventListAction::GoToStart => self.cursor_beat = 0.0,
+                    EventListAction::GoToEnd => self.cursor_beat = self.project_beats(),
+                    EventListAction::PrevMeasure => {
+                        self.cursor_beat = (self.cursor_beat - self.per_bar()).max(0.0)
+                    }
+                    EventListAction::NextMeasure => {
+                        self.cursor_beat =
+                            (self.cursor_beat + self.per_bar()).min(self.project_beats())
+                    }
+                    EventListAction::LoopEdited(start, end) => {
+                        self.set_loop_region((start, end));
+                    }
+                    EventListAction::Help => {
+                        self.show_help_contents = true;
+                        self.status =
+                            "Event List: click a row to move the cursor and select its event"
+                                .into();
+                    }
+                    EventListAction::Close => open = false,
+                }
+            }
             if !open {
                 self.show_event_list = false;
             }
@@ -10582,6 +11186,11 @@ impl AlkaliApp {
             self.step_record.duration = self.step_record.step_size;
             self.step_record.pitch = self.step_pitch;
             self.step_record.velocity = self.step_velocity;
+            self.step_record.channel = self
+                .tracks
+                .get(self.current_track)
+                .map(|t| t.midi_channel.clamp(0, 15) as u8)
+                .unwrap_or(0);
             self.step_record.beats_per_bar = self.per_bar() as u32;
             if self.midi_listener.is_none() && self.realtime_midi {
                 if let Ok(listener) = alkali_midi::MidiInputListener::open(
@@ -10666,209 +11275,169 @@ impl AlkaliApp {
         }
         // Project Properties (24/24b)
         if self.show_project_props {
+            use gui_dialogs::ProjectPropsAction;
+            let summary = format!(
+                "{} tracks, {:.3} BPM, key {}, {}/{}",
+                self.tracks.len(),
+                self.bpm,
+                self.key_label(),
+                self.time_sig_num,
+                self.time_sig_den
+            );
+            let inputs: Vec<String> = alkali_engine::list_input_devices()
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            let outputs: Vec<String> = alkali_engine::list_output_devices()
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
             let mut open = true;
+            let mut actions = Vec::new();
             egui::Window::new("Project Properties")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .frame(gui_dialogs::dialog_frame())
                 .open(&mut open)
-                .default_pos([640.0, 220.0])
-                .default_size([460.0, 420.0])
+                .default_pos([620.0, 180.0])
+                .default_size([430.0, 470.0])
                 .show(ctx, |ui| {
-                    gui_dialogs::style_dialog_ui(ui);
-                    ui.horizontal(|ui| {
-                        for (i, label) in ["Summary", "Audio"].iter().enumerate() {
-                            if ui
-                                .selectable_label(self.project_props_tab == i, *label)
-                                .clicked()
-                            {
-                                self.project_props_tab = i;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    if self.project_props_tab == 0 {
-                        egui::Grid::new("proj-props").num_columns(2).show(ui, |ui| {
-                            ui.label("Title:");
-                            ui.text_edit_singleline(&mut self.project_title);
-                            ui.end_row();
-                            ui.label("Artist:");
-                            ui.text_edit_singleline(&mut self.project_artist);
-                            ui.end_row();
-                            ui.label("Engineer:");
-                            ui.text_edit_singleline(&mut self.project_engineer);
-                            ui.end_row();
-                            ui.label("Copyright:");
-                            ui.text_edit_singleline(&mut self.project_copyright);
-                            ui.end_row();
-                            ui.label("Comments:");
-                            ui.text_edit_multiline(&mut self.project_comments);
-                            ui.end_row();
-                        });
-                        ui.label(format!(
-                            "{} tracks, {:.3} BPM, key {}, {}/{}",
-                            self.tracks.len(),
-                            self.bpm,
-                            self.key_label(),
-                            self.time_sig_num,
-                            self.time_sig_den
-                        ));
-                    } else {
-                        egui::Grid::new("proj-audio").num_columns(2).show(ui, |ui| {
-                            ui.label("Master bus mode:");
-                            egui::ComboBox::from_id_salt("proj-master-mode")
-                                .selected_text(if self.master_bus_surround {
-                                    "5.1 Surround"
-                                } else {
-                                    "Stereo"
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.master_bus_surround,
-                                        false,
-                                        "Stereo",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.master_bus_surround,
-                                        true,
-                                        "5.1 Surround",
-                                    );
-                                });
-                            ui.end_row();
-                            ui.label("Number of additional stereo busses:");
-                            ui.add(egui::DragValue::new(&mut self.additional_buses).range(0..=26));
-                            ui.end_row();
-                            ui.label("Sample rate (Hz):");
-                            egui::ComboBox::from_id_salt("proj-sample-rate")
-                                .selected_text(format!("{}", self.ext.device.sample_rate))
-                                .show_ui(ui, |ui| {
-                                    for rate in [22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000]
-                                    {
-                                        ui.selectable_value(
-                                            &mut self.ext.device.sample_rate,
-                                            rate,
-                                            format!("{rate}"),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                            ui.label("Bit depth:");
-                            egui::ComboBox::from_id_salt("proj-bit-depth")
-                                .selected_text(format!(
-                                    "{}",
-                                    self.dialog_state.prefs.record_bit_depth
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for bits in [16u32, 24, 32] {
-                                        ui.selectable_value(
-                                            &mut self.dialog_state.prefs.record_bit_depth,
-                                            bits,
-                                            format!("{bits}"),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                        });
-                        ui.add_enabled(
-                            self.master_bus_surround,
-                            egui::Checkbox::new(
-                                &mut self.lfe_filter,
-                                "Enable low-pass filter on LFE (surround projects only)",
-                            ),
-                        );
-                        ui.add_enabled_ui(self.master_bus_surround && self.lfe_filter, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Cutoff frequency for low-pass filter (Hz):");
-                                egui::ComboBox::from_id_salt("proj-lfe-cutoff")
-                                    .selected_text(self.lfe_cutoff.clone())
-                                    .show_ui(ui, |ui| {
-                                        for opt in ["80", "120 (Dolby pro/film)", "150", "200"] {
-                                            ui.selectable_value(
-                                                &mut self.lfe_cutoff,
-                                                opt.to_string(),
-                                                opt,
-                                            );
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Low-pass filter quality:");
-                                egui::ComboBox::from_id_salt("proj-lfe-quality")
-                                    .selected_text(self.lfe_quality.clone())
-                                    .show_ui(ui, |ui| {
-                                        for opt in ["Good", "Best"] {
-                                            ui.selectable_value(
-                                                &mut self.lfe_quality,
-                                                opt.to_string(),
-                                                opt,
-                                            );
-                                        }
-                                    });
-                            });
-                        });
-                        self.device_settings_ui(ui);
-                        if ui.button("Audio preferences...").clicked() {
-                            self.dialog_state.prefs.tab = gui_dialogs::PrefsTab::Audio;
-                            self.show_prefs = true;
-                        }
-                    }
-                    ui.checkbox(
-                        &mut self.start_new_projects,
-                        "Start all new projects with these settings",
+                    actions = gui_dialogs::show_project_properties(
+                        ui,
+                        &mut self.project_props_tab,
+                        gui_dialogs::ProjectPropsFields {
+                            title: &mut self.project_title,
+                            artist: &mut self.project_artist,
+                            engineer: &mut self.project_engineer,
+                            copyright: &mut self.project_copyright,
+                            comments: &mut self.project_comments,
+                            master_surround: &mut self.master_bus_surround,
+                            additional_buses: &mut self.additional_buses,
+                            sample_rate: &mut self.ext.device.sample_rate,
+                            bit_depth: &mut self.dialog_state.prefs.record_bit_depth,
+                            lfe_filter: &mut self.lfe_filter,
+                            lfe_cutoff: &mut self.lfe_cutoff,
+                            lfe_quality: &mut self.lfe_quality,
+                            start_new_projects: &mut self.start_new_projects,
+                            output_device: &mut self.ext.device.output_device,
+                            input_device: &mut self.ext.device.input_device,
+                            buffer_frames: &mut self.ext.device.buffer_frames,
+                            latency_ms: &mut self.ext.device.latency_ms,
+                        },
+                        &summary,
+                        &inputs,
+                        &outputs,
                     );
-                    ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
-                            self.apply_project_props();
-                            self.show_project_props = false;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.show_project_props = false;
-                        }
-                        if ui.button("Apply").clicked() {
-                            self.apply_project_props();
-                        }
-                    });
                 });
+            for action in actions {
+                match action {
+                    ProjectPropsAction::Ok => {
+                        self.apply_project_props();
+                        self.show_project_props = false;
+                    }
+                    ProjectPropsAction::Cancel | ProjectPropsAction::Close => {
+                        self.show_project_props = false;
+                    }
+                    ProjectPropsAction::Apply => self.apply_project_props(),
+                    ProjectPropsAction::Help => {
+                        self.show_help_contents = true;
+                        self.status =
+                            "Project Properties: Summary tags the project, Audio sets the master bus"
+                                .into();
+                    }
+                    ProjectPropsAction::AudioPreferences => {
+                        self.dialog_state.prefs.tab = gui_dialogs::PrefsTab::Audio;
+                        self.show_prefs = true;
+                    }
+                    ProjectPropsAction::SaveDevices => {
+                        // Same persistence as the device settings
+                        // section: keep embedded preferences in step.
+                        let none = gui_dialogs::NO_DEVICE.to_string();
+                        self.ext.prefs.playback_device = if self.ext.device.output_device.is_empty()
+                        {
+                            none.clone()
+                        } else {
+                            self.ext.device.output_device.clone()
+                        };
+                        self.ext.prefs.record_device = if self.ext.device.input_device.is_empty() {
+                            none
+                        } else {
+                            self.ext.device.input_device.clone()
+                        };
+                        self.ext.prefs.sample_rate = self.ext.device.sample_rate;
+                        self.ext.prefs.buffer_frames = self.ext.device.buffer_frames;
+                        self.ext.prefs.latency_offset_ms = self.ext.device.latency_ms;
+                        self.dialog_state.prefs = self.ext.prefs.clone();
+                        self.ext.persist();
+                        self.status = format!(
+                            "Device settings saved ({} Hz, {}-frame buffer). Applied on next playback/record where the engine supports it.",
+                            self.ext.device.sample_rate, self.ext.device.buffer_frames
+                        );
+                    }
+                }
+            }
             if !open {
                 self.show_project_props = false;
             }
         }
         // About (55, Alkali branding)
         if self.show_about {
+            let mem_gb = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find(|l| l.starts_with("MemTotal:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|kb| kb.parse::<f64>().ok())
+                })
+                .map(|kb| format!("{:.1} GB", kb / 1_048_576.0))
+                .unwrap_or_else(|| "unknown".into());
+            let info = gui_dialogs::AboutInfo {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                computer: vec![
+                    (
+                        "Operating system".into(),
+                        format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+                    ),
+                    (
+                        "CPU cores".into(),
+                        std::thread::available_parallelism()
+                            .map(|n| n.get().to_string())
+                            .unwrap_or_else(|_| "unknown".into()),
+                    ),
+                    ("Memory".into(), mem_gb),
+                    ("Sample rate".into(), format!("{} Hz", SR)),
+                    ("Tracks".into(), self.tracks.len().to_string()),
+                    (
+                        "Project".into(),
+                        format!(
+                            "{:.3} BPM, key {}, {}/{}",
+                            self.bpm,
+                            self.key_label(),
+                            self.time_sig_num,
+                            self.time_sig_den
+                        ),
+                    ),
+                    ("Audio".into(), "cpal; plug-ins: CLAP / VST3".into()),
+                ],
+            };
             let mut open = true;
+            let mut actions = Vec::new();
             egui::Window::new("About Alkali")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .frame(gui_dialogs::dialog_frame())
                 .open(&mut open)
-                .default_pos([700.0, 260.0])
-                .default_size([440.0, 340.0])
+                .default_pos([680.0, 220.0])
+                .default_size([454.0, 400.0])
                 .show(ctx, |ui| {
-                    gui_dialogs::style_dialog_ui(ui);
-                    ui.horizontal(|ui| {
-                        for (i, label) in ["General", "Computer", "Copyrights"].iter().enumerate() {
-                            if ui.selectable_label(self.about_tab == i, *label).clicked() {
-                                self.about_tab = i;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    match self.about_tab {
-                        0 => {
-                            ui.heading("Alkali");
-                            ui.label("Loop-based digital audio workstation");
-                            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                            ui.label("Pure Rust, clean-room implementation.");
-                        }
-                        1 => {
-                            ui.label(format!("Sample rate: {} Hz", SR));
-                            ui.label(format!("Tracks: {}", self.tracks.len()));
-                            ui.label("Audio: cpal; plug-ins: CLAP / VST3");
-                        }
-                        _ => {
-                            ui.label("Alkali is free software (GPL-3.0).");
-                            ui.label("Icons: Phosphor (MIT). See NOTICE.md for");
-                            ui.label("third-party licences.");
-                        }
-                    }
-                    if ui.button("OK").clicked() {
-                        self.show_about = false;
-                    }
+                    actions = gui_dialogs::show_about(ui, &mut self.about_tab, &info);
                 });
+            if !actions.is_empty() {
+                self.show_about = false;
+            }
             if !open {
                 self.show_about = false;
             }
@@ -10938,33 +11507,23 @@ impl AlkaliApp {
                             if self.dock_open[2] || self.dock_tab == DockTab::Synth {
                                 tabs.push((DockTab::Synth, "Soft Synth Properties"));
                             }
+                            // Trapezoid tabs sharing slanted edges.
+                            ui.spacing_mut().item_spacing.x = -gui_ext::DOCK_TAB_SLANT;
                             for (tab, label) in tabs {
                                 let sel = self.dock_tab == tab;
-                                let btn = egui::Button::selectable(
-                                    sel,
-                                    egui::RichText::new(label).size(11.0).strong(),
-                                )
-                                .min_size(egui::vec2(0.0, 18.0))
-                                .fill(if sel {
-                                    gui_theme::palette().tab_active
-                                } else {
-                                    gui_theme::palette().tab_inactive
-                                })
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    gui_theme::palette().border_mid,
-                                ));
-                                if ui.add(btn).clicked() {
-                                    self.dock_tab = tab;
-                                }
                                 let closable = match tab {
                                     DockTab::TrackProps => Some(0usize),
                                     DockTab::Surround => Some(1),
                                     DockTab::Synth => Some(2),
                                     _ => None,
                                 };
-                                if let Some(idx) = closable {
-                                    if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                                let (clicked, close_clicked) =
+                                    gui_ext::dock_tab_ui(ui, label, sel, closable.is_some());
+                                if clicked {
+                                    self.dock_tab = tab;
+                                }
+                                if close_clicked {
+                                    if let Some(idx) = closable {
                                         self.dock_open[idx] = false;
                                         match idx {
                                             0 => self.show_track_props = false,
@@ -11350,12 +11909,10 @@ impl AlkaliApp {
             ph::STOP,
             "Stop Preview",
             false,
-            self.player_is_preview && self.player.is_some(),
+            self.preview_playing(),
             ink,
-        ) && self.player_is_preview
-        {
-            self.player = None;
-            self.player_is_preview = false;
+        ) {
+            self.stop_preview();
             self.status = "Preview stopped".into();
         }
         if icon_btn(
@@ -13057,8 +13614,14 @@ impl eframe::App for AlkaliApp {
                         && !modifiers.shift
                     {
                         if let Some(slices) = self.chopper_slice_undo.pop() {
-                            self.chopper.slices = slices;
-                            self.chopper_slices = self.chopper.slices.clone();
+                            self.chopper.slices = slices.clone();
+                            let ti = self.chopper_track_index();
+                            let source = self
+                                .tracks
+                                .get(ti)
+                                .map(|t| t.source.clone())
+                                .unwrap_or_default();
+                            self.persist_chopper_slices(ti, &source, &slices);
                             self.status = "Chopper slice edit undone".into();
                         }
                         continue;
@@ -13089,7 +13652,7 @@ impl eframe::App for AlkaliApp {
                     self.run_key_action(ctx, action);
                 }
             }
-            if self.player.is_some() {
+            if self.player.is_some() || self.preview_playing() {
                 ctx.request_repaint();
             }
         }
@@ -13150,6 +13713,8 @@ impl eframe::App for AlkaliApp {
                             pitch: n.pitch,
                             velocity: n.velocity,
                             length: n.length,
+                            channel: n.channel,
+                            off_velocity: n.off_velocity,
                         })
                         .collect();
                     let snapshot = self.snapshot();
@@ -13158,7 +13723,13 @@ impl eframe::App for AlkaliApp {
                     if let Some(action) = action {
                         use gui_piano_step::PianoAction;
                         match action {
-                            PianoAction::NoteAdded { note, .. } => {
+                            PianoAction::NoteAdded { index, note } => {
+                                // New notes take the track's channel.
+                                if let Some(added) = notes.get_mut(index) {
+                                    added.channel =
+                                        self.tracks[self.current_track].midi_channel.clamp(0, 15)
+                                            as u8;
+                                }
                                 self.push_undo_snapshot(snapshot);
                                 self.audition_pitch(note.pitch, note.velocity);
                                 self.status = format!(
@@ -13188,6 +13759,8 @@ impl eframe::App for AlkaliApp {
                                 pitch: n.pitch,
                                 velocity: n.velocity,
                                 length: n.length,
+                                channel: n.channel.min(15),
+                                off_velocity: n.off_velocity.min(127),
                             })
                             .collect();
                     }
@@ -13822,7 +14395,12 @@ impl eframe::App for AlkaliApp {
                             ui.id().with(("tname", ti)),
                             egui::Sense::click(),
                         );
-                        if name_resp
+                        if name_resp.secondary_clicked() {
+                            if let Some(pos) = name_resp.interact_pointer_pos() {
+                                self.current_track = ti;
+                                self.ctx_menu = Some((CtxKind::Track, pos, ti, 0));
+                            }
+                        } else if name_resp
                             .clone()
                             .on_hover_text(&track.name)
                             .double_clicked()
@@ -14324,6 +14902,9 @@ impl eframe::App for AlkaliApp {
                         || (self.env_mode == EnvMode::None && !track.vol_env.is_empty());
                     let show_pan = self.env_mode == EnvMode::Pan
                         || (self.env_mode == EnvMode::None && !track.pan_env.is_empty());
+                    // Envelope lines/points clip to the track's
+                    // event extent, never across empty timeline.
+                    let extent = gui_ext::track_extent(track);
                     let draw_env = |points: &[EnvPoint],
                                     vmin: f32,
                                     vmax: f32,
@@ -14335,12 +14916,10 @@ impl eframe::App for AlkaliApp {
                         }
                         let y_of =
                             |v: f32| y + row_h - 4.0 - (v - vmin) / (vmax - vmin) * (row_h - 8.0);
-                        // Clip to the points' own beat range.
-                        let first = points.first().map(|p| p.0).unwrap_or(0.0);
-                        let last = points.last().map(|p| p.0).unwrap_or(first);
-                        let start_b = first.max(view_start);
-                        let end_b = last.min(view_start + grid_w / px_per_beat);
-                        if end_b > start_b {
+                        let view_end = view_start + grid_w / px_per_beat;
+                        if let Some((start_b, end_b)) =
+                            gui_ext::envelope_draw_span(points, extent, view_start, view_end)
+                        {
                             let steps = (((end_b - start_b) * px_per_beat) as i32).clamp(1, 1024);
                             let mut prev = egui::pos2(
                                 grid_x + (start_b - view_start) * px_per_beat,
@@ -14361,6 +14940,9 @@ impl eframe::App for AlkaliApp {
                         }
                         for point in points {
                             let (b, value) = (point.0, point.1);
+                            if !gui_ext::beat_in_extent(b, extent) {
+                                continue;
+                            }
                             let cx = grid_x + (b - view_start) * px_per_beat;
                             if cx < grid_x || cx > rect.right() {
                                 continue;
@@ -14761,6 +15343,7 @@ impl eframe::App for AlkaliApp {
                         let env_hit = |app: &Self| -> Option<(u8, usize, f32)> {
                             // (mode code, point idx or MAX, distance px)
                             let track = app.tracks.get(ti)?;
+                            let extent = gui_ext::track_extent(track);
                             let mut best: Option<(u8, usize, f32)> = None;
                             let mut consider = |code: u8,
                                                 points: &[EnvPoint],
@@ -14771,6 +15354,10 @@ impl eframe::App for AlkaliApp {
                                     y + row_h - 4.0 - (v - vmin) / (vmax - vmin) * (row_h - 8.0)
                                 };
                                 for (idx, pt) in points.iter().enumerate() {
+                                    // Only drawn geometry is hit.
+                                    if !gui_ext::beat_in_extent(pt.0, extent) {
+                                        continue;
+                                    }
                                     let px = grid_x + (pt.0 - view_start) * px_per_beat;
                                     let py = y_of(pt.1);
                                     let d = ((pos.x - px).powi(2) + (pos.y - py).powi(2)).sqrt();
@@ -14778,10 +15365,13 @@ impl eframe::App for AlkaliApp {
                                         best = Some((code, idx, d));
                                     }
                                 }
-                                let line_y = y_of(env_at(points, raw_beat.clamp(0.0, limit), vdef));
-                                let d = (pos.y - line_y).abs();
-                                if best.is_none_or(|(_, _, bd)| d < bd) {
-                                    best = Some((code, usize::MAX, d));
+                                if gui_ext::beat_in_extent(raw_beat, extent) {
+                                    let line_y =
+                                        y_of(env_at(points, raw_beat.clamp(0.0, limit), vdef));
+                                    let d = (pos.y - line_y).abs();
+                                    if best.is_none_or(|(_, _, bd)| d < bd) {
+                                        best = Some((code, usize::MAX, d));
+                                    }
                                 }
                             };
                             match app.env_mode {
@@ -14821,6 +15411,14 @@ impl eframe::App for AlkaliApp {
                             if response.dragged() {
                                 if let Some((dti, code, idx)) = self.env_drag {
                                     if dti == ti {
+                                        // Keep the point on the events
+                                        // (drawn/hit extent).
+                                        let beat_at = match gui_ext::track_extent(
+                                            &self.tracks[ti],
+                                        ) {
+                                            Some((a, b)) => beat_at.clamp(a, b),
+                                            None => beat_at,
+                                        };
                                         let value = match code {
                                             0 => frac * 1.5,
                                             2 => frac,
@@ -14887,6 +15485,14 @@ impl eframe::App for AlkaliApp {
                                         2 => frac,
                                         _ => frac * 2.0 - 1.0,
                                     };
+                                    if !gui_ext::beat_in_extent(
+                                        beat_at,
+                                        gui_ext::track_extent(&self.tracks[ti]),
+                                    ) {
+                                        self.status =
+                                            "Envelope points live on the track's events"
+                                                .into();
+                                    } else {
                                     self.push_undo();
                                     let curve =
                                         self.dialog_state.prefs.default_fade_curve.clone();
@@ -14905,6 +15511,7 @@ impl eframe::App for AlkaliApp {
                                     self.status = format!(
                                         "Envelope point added at beat {beat_at:.2}, value {value:.2}"
                                     );
+                                    }
                                 }
                             }
                         } else {
@@ -15257,6 +15864,35 @@ pub fn run() -> eframe::Result<()> {
                     app.dock_tab = DockTab::TrackProps;
                 }
                 Some("step") => app.show_step_record = true,
+                Some("eventlist") => app.show_event_list = true,
+                Some("surround51") => {
+                    app.master_bus_surround = true;
+                    app.show_surround = true;
+                }
+                Some("projectprops") => app.show_project_props = true,
+                Some("projectprops-audio") => {
+                    app.show_project_props = true;
+                    app.project_props_tab = 1;
+                }
+                Some("about-computer") => {
+                    app.show_about = true;
+                    app.about_tab = 1;
+                }
+                Some("about-copyrights") => {
+                    app.show_about = true;
+                    app.about_tab = 2;
+                }
+                Some(name) if name.starts_with("beatmapper") && name.len() == 11 => {
+                    // beatmapper1..4: wizard pages Step 1..Finished.
+                    app.selected = Some((0, 0));
+                    app.open_beat_map_wizard_track(0);
+                    let steps = name[10..].parse::<usize>().unwrap_or(0);
+                    if let Some(wiz) = &mut app.beat_map_wizard {
+                        for _ in 0..steps {
+                            wiz.advance();
+                        }
+                    }
+                }
                 Some("explorer") => {
                     if let Ok(dir) = std::env::var("ALKALI_DEMO_DIR") {
                         app.explorer_dir = dir;
@@ -15312,10 +15948,19 @@ fn export_midi(tracks: &[Track], bpm: f64) -> Vec<u8> {
     tempo.extend([0xff, 0x2f, 0x00]);
     track_chunks.push(tempo);
     for track in tracks {
-        let mut notes: Vec<(f64, f64, u8, u8)> = track
+        let mut notes: Vec<(f64, f64, u8, u8, u8, u8)> = track
             .step_notes
             .iter()
-            .map(|n| (n.beat as f64, n.length as f64, n.pitch, n.velocity))
+            .map(|n| {
+                (
+                    n.beat as f64,
+                    n.length as f64,
+                    n.pitch,
+                    n.velocity,
+                    n.channel.min(15),
+                    n.off_velocity.min(127),
+                )
+            })
             .collect();
         if track.kind == "midi" && !track.source.is_empty() {
             if let Some(midi) = std::fs::read(&track.source)
@@ -15332,6 +15977,8 @@ fn export_midi(tracks: &[Track], bpm: f64) -> Vec<u8> {
                                 n.length_beats,
                                 n.pitch,
                                 n.velocity,
+                                n.channel.min(15),
+                                n.off_velocity.min(127),
                             )
                         },
                     ));
@@ -15342,11 +15989,17 @@ fn export_midi(tracks: &[Track], bpm: f64) -> Vec<u8> {
             continue;
         }
         let mut events: Vec<(u32, [u8; 3])> = Vec::new();
-        for (beat, length, pitch, velocity) in notes {
+        for (beat, length, pitch, velocity, channel, off_velocity) in notes {
             let start = (beat.max(0.0) * ppq as f64) as u32;
             let len_ticks = ((length.max(0.05) * ppq as f64) as u32).max(1);
-            events.push((start, [0x90, pitch, velocity.clamp(1, 127)]));
-            events.push((start + len_ticks, [0x80, pitch, 0]));
+            events.push((
+                start,
+                [0x90 | (channel & 0x0F), pitch, velocity.clamp(1, 127)],
+            ));
+            events.push((
+                start + len_ticks,
+                [0x80 | (channel & 0x0F), pitch, off_velocity.min(127)],
+            ));
         }
         for &(beat, controller, value, channel) in &track.cc_events {
             let tick = (beat.max(0.0) as f64 * ppq as f64) as u32;
@@ -15855,6 +16508,110 @@ mod tests {
                 .filter(|n| n.start_beat < 4.0)
                 .count()
         );
+    }
+
+    #[test]
+    fn chopper_slices_roundtrip_per_track_source_and_old_projects_load() {
+        let mut app = AlkaliApp::default();
+        assert!(app.tracks.len() >= 2);
+        let src0 = app.tracks[0].source.clone();
+        let src1 = app.tracks[1].source.clone();
+        app.persist_chopper_slices(0, &src0, &[0.2, 0.6]);
+        app.persist_chopper_slices(0, "other.wav", &[0.5]);
+        app.persist_chopper_slices(1, &src1, &[]); // explicitly cleared
+        let json = app.snapshot();
+        assert!(json.contains("chopper_slices_by_source"));
+
+        let mut restored = AlkaliApp::default();
+        restored.restore(&json);
+        assert_eq!(restored.seed_chopper_slices(0, &src0), vec![0.2, 0.6]);
+        assert_eq!(restored.seed_chopper_slices(0, "other.wav"), vec![0.5]);
+        // Cleared stays cleared, not reset to the default quarters.
+        assert!(restored.seed_chopper_slices(1, &src1).is_empty());
+        // Never-sliced pair seeds the defaults.
+        assert_eq!(
+            restored.seed_chopper_slices(1, "never.wav"),
+            gui_ext::DEFAULT_CHOPPER_SLICES.to_vec()
+        );
+
+        // Old project JSON without the field loads and seeds defaults.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for track in value["tracks"].as_array_mut().unwrap() {
+            track
+                .as_object_mut()
+                .unwrap()
+                .remove("chopper_slices_by_source");
+        }
+        let mut old = AlkaliApp::default();
+        old.restore(&value.to_string());
+        assert_eq!(
+            old.seed_chopper_slices(0, &src0),
+            gui_ext::DEFAULT_CHOPPER_SLICES.to_vec()
+        );
+    }
+
+    #[test]
+    fn step_note_channel_off_velocity_serde_compat() {
+        // Pair/triple/full-without-new-fields forms default to 0/0.
+        let pair: StepNote = serde_json::from_str("[1.0, 60]").unwrap();
+        assert_eq!((pair.channel, pair.off_velocity), (0, 0));
+        let triple: StepNote = serde_json::from_str("[1.0, 60, 90]").unwrap();
+        assert_eq!((triple.channel, triple.off_velocity), (0, 0));
+        let old_full: StepNote =
+            serde_json::from_str(r#"{"beat":1.0,"pitch":60,"velocity":90,"length":0.5}"#).unwrap();
+        assert_eq!((old_full.channel, old_full.off_velocity), (0, 0));
+        // New fields roundtrip and clamp.
+        let note = StepNote {
+            channel: 9,
+            off_velocity: 64,
+            ..StepNote::new(2.0, 61)
+        };
+        let back: StepNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(back, note);
+        let clamped: StepNote =
+            serde_json::from_str(r#"{"beat":0.0,"pitch":60,"channel":99,"off_velocity":200}"#)
+                .unwrap();
+        assert_eq!((clamped.channel, clamped.off_velocity), (15, 127));
+    }
+
+    #[test]
+    fn export_midi_respects_step_note_channel_and_off_velocity() {
+        let mut track = test_track("midi");
+        track.kind = "midi".into();
+        track.step_notes = vec![StepNote {
+            channel: 9,
+            off_velocity: 64,
+            ..StepNote::new(0.0, 38)
+        }];
+        let bytes = export_midi(&[track], 120.0);
+        assert!(bytes.windows(3).any(|w| w == [0x99, 38, 100]));
+        assert!(bytes.windows(3).any(|w| w == [0x89, 38, 64]));
+        let midi = alkali_midi::parse_smf(&bytes).expect("valid SMF");
+        assert_eq!(midi.notes.len(), 1);
+        assert_eq!(midi.notes[0].channel, 9);
+        assert_eq!(midi.notes[0].off_velocity, 64);
+    }
+
+    #[test]
+    fn menu_shortcut_label_follows_rebind() {
+        let mut app = AlkaliApp::default();
+        assert_eq!(app.shortcut_label("file.new"), "Ctrl+N");
+        app.key_bindings
+            .map
+            .insert("file.new".into(), KeyBinding::new("M", true, true, false));
+        assert_eq!(app.shortcut_label("file.new"), "Ctrl+Shift+M");
+        assert_eq!(
+            gui_ext::context_shortcut(&app.key_bindings, "Cut", "Ctrl+X"),
+            app.shortcut_label("edit.cut")
+        );
+        // New reference actions exist with their defaults.
+        assert_eq!(app.shortcut_label("edit.select_all"), "Ctrl+A");
+        assert_eq!(app.shortcut_label("view.zoom_normal"), "F9");
+        assert_eq!(app.shortcut_label("view.minimize_tracks"), "~");
+        assert_eq!(app.shortcut_label("track.rename"), "F2");
+        assert_eq!(app.shortcut_label("help.contents"), "F1");
+        assert_eq!(app.shortcut_label("view.show_bus"), "U");
+        assert_eq!(app.shortcut_label("view.snap_mode"), "Ctrl+F8");
     }
 
     #[test]
@@ -16468,7 +17225,9 @@ mod tests {
         assert!(app.tracks[0].clip_gain > gain);
         app.run_key_action(&ctx, "track.mute");
         assert!(app.tracks[0].muted);
-        // Window toggles. Mixer and classic light theme are on by default.
+        // Window toggles (set explicitly: persisted prefs may vary).
+        app.show_mixer = true;
+        app.light_theme = true;
         assert!(app.show_mixer && app.light_theme);
         app.run_key_action(&ctx, "window.mixer");
         assert!(!app.show_mixer);

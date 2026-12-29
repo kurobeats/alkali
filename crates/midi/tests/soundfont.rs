@@ -7,6 +7,7 @@ fn note(start_beat: f64, length_beats: f64, pitch: u8, velocity: u8, channel: u8
         pitch,
         velocity,
         channel,
+        off_velocity: 0,
     }
 }
 

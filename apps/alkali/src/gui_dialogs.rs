@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke, Ui};
+use egui_phosphor::regular as ph;
 use serde::{Deserialize, Serialize};
 
 use super::gui_theme::{is_dark, palette, remap};
@@ -170,12 +171,18 @@ fn sunken<R>(
 }
 
 /// Sunken list/field area in the field colour (see [`sunken`]).
-fn sunken_field<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+pub(crate) fn sunken_field<R>(
+    ui: &mut Ui,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
     sunken(ui, field(), Margin::symmetric(4, 3), add_contents)
 }
 
 /// Sunken tab-page / group area in the face colour (see [`sunken`]).
-fn sunken_group<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+pub(crate) fn sunken_group<R>(
+    ui: &mut Ui,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
     sunken(ui, face(), Margin::symmetric(8, 7), add_contents)
 }
 
@@ -372,15 +379,173 @@ pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> O
     clicked
 }
 
+/// What the custom dialog title bar reported this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialogTitleAction {
+    /// The `?` help button (only drawn where the reference shows one).
+    Help,
+    /// The `×` close button.
+    Close,
+}
+
+/// Left-aligned dialog title bar, as in the reference captures: title
+/// at the left edge, an optional `?` help button and a `×` close
+/// button at the right. Use inside an `egui::Window` with
+/// `.title_bar(false)` (egui's own title is centred and carries a
+/// collapse triangle the reference does not have). The bar itself
+/// takes no drag sense, so the window still drags by it through the
+/// underlying area.
+pub(crate) fn dialog_title_bar(
+    ui: &mut Ui,
+    title: &str,
+    show_help: bool,
+) -> Option<DialogTitleAction> {
+    let mut action = None;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.text(
+        egui::pos2(rect.left() + 2.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(11.0),
+        text(),
+    );
+    // Right-aligned square buttons: [?] [×].
+    let mut right = rect.right();
+    for (label, act, hover) in [
+        ("\u{00d7}", DialogTitleAction::Close, "Close"),
+        ("?", DialogTitleAction::Help, "Help"),
+    ] {
+        if act == DialogTitleAction::Help && !show_help {
+            continue;
+        }
+        let btn = egui::Rect::from_min_size(
+            egui::pos2(right - 20.0, rect.top() + 1.0),
+            egui::vec2(18.0, 18.0),
+        );
+        right -= 22.0;
+        let resp = ui
+            .interact(
+                btn,
+                ui.id().with(("title-btn", label)),
+                egui::Sense::click(),
+            )
+            .on_hover_text(hover);
+        let fill = if resp.hovered() {
+            button_hover()
+        } else {
+            face()
+        };
+        painter.rect_filled(btn, CornerRadius::ZERO, fill);
+        painter.rect_stroke(
+            btn,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, border()),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            btn.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.0),
+            text(),
+        );
+        if resp.clicked() {
+            action = Some(act);
+        }
+    }
+    ui.add_space(2.0);
+    action
+}
+
+/// Tab strip over a sunken page, as in the reference property dialogs:
+/// the selected tab merges into the page below it. Returns the tab
+/// clicked this frame (if any) and the page closure's value.
+pub(crate) fn tabbed_page<R>(
+    ui: &mut Ui,
+    labels: &[&str],
+    selected: usize,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (Option<usize>, R) {
+    let clicked = dialog_tab_bar(ui, labels, selected);
+    // Pull the page up under the tab strip so they share a border.
+    ui.add_space(-3.0);
+    let page_w = ui.available_width();
+    let inner = sunken_group(ui, |ui| {
+        ui.set_min_width((page_w - 18.0).max(120.0));
+        add_contents(ui)
+    })
+    .inner;
+    (clicked, inner)
+}
+
+/// Closed-by-default "More" section for superset controls that the
+/// reference dialog does not show: the wiring stays, the clutter
+/// folds away. `id_salt` must be unique per dialog/section.
+pub(crate) fn more_section<R>(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    egui::CollapsingHeader::new(egui::RichText::new(label).size(11.0))
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, add_contents)
+        .body_returned
+}
+
+/// Small square toolbar button (reference dock/dialog toolbars are
+/// rows of ~20px icon buttons). `glyph` is a Phosphor icon or text.
+pub(crate) fn tool_square(ui: &mut Ui, glyph: &str, hover: &str, enabled: bool) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(glyph).size(12.0))
+            .fill(face())
+            .stroke(Stroke::new(1.0_f32, border()))
+            .corner_radius(CornerRadius::ZERO)
+            .min_size(egui::vec2(22.0, 21.0)),
+    )
+    .on_hover_text(hover)
+}
+
+/// Slider with a visible classic groove: the dialog visuals paint
+/// inactive widget faces in the dialog colour, which would hide an
+/// egui slider rail, so swap in the palette groove for the call.
+pub(crate) fn classic_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> egui::Response {
+    let groove = palette().groove;
+    ui.style_mut().visuals.widgets.inactive.bg_fill = groove;
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = groove;
+    ui.style_mut().visuals.widgets.hovered.bg_fill = groove;
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = groove;
+    let resp = ui.add(slider);
+    ui.style_mut().visuals.widgets.inactive.bg_fill = face();
+    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = face();
+    ui.style_mut().visuals.widgets.hovered.bg_fill = button_hover();
+    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = button_hover();
+    resp
+}
+
 /// Bottom-right OK/Cancel(/Apply) row: buttons are laid out
 /// right-to-left, so pass labels in visual left-to-right order and
 /// the returned flags follow the same order.
-fn bottom_right_buttons<const N: usize>(ui: &mut Ui, labels: [&str; N]) -> [bool; N] {
+pub(crate) fn bottom_right_buttons<const N: usize>(ui: &mut Ui, labels: [&str; N]) -> [bool; N] {
+    bottom_right_buttons_enabled(ui, labels, [true; N])
+}
+
+/// [`bottom_right_buttons`] with per-button enabled flags (disabled
+/// buttons are greyed, e.g. Apply with no changes).
+fn bottom_right_buttons_enabled<const N: usize>(
+    ui: &mut Ui,
+    labels: [&str; N],
+    enabled: [bool; N],
+) -> [bool; N] {
     let mut clicked = [false; N];
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         for i in (0..N).rev() {
-            if dialog_button(ui, labels[i]).clicked() {
+            if dialog_button_enabled(ui, enabled[i], labels[i]).clicked() {
                 clicked[i] = true;
             }
         }
@@ -389,7 +554,7 @@ fn bottom_right_buttons<const N: usize>(ui: &mut Ui, labels: [&str; N]) -> [bool
 }
 
 /// Single-line text field of the given width, in the field colour.
-fn text_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
+pub(crate) fn text_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(text)
             .desired_width(width)
@@ -400,7 +565,7 @@ fn text_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
 
 /// Combo box editing a `String`, choosing from fixed `(value, label)`
 /// pairs. Returns true when the value changed this frame.
-fn combo_str(
+pub(crate) fn combo_str(
     ui: &mut Ui,
     id: &str,
     value: &mut String,
@@ -457,7 +622,13 @@ fn combo_i32(ui: &mut Ui, id: &str, value: &mut i32, options: &[i32], width: f32
 }
 
 /// Combo box editing a `String` where value and label are the same.
-fn combo_plain(ui: &mut Ui, id: &str, value: &mut String, options: &[&str], width: f32) -> bool {
+pub(crate) fn combo_plain(
+    ui: &mut Ui,
+    id: &str,
+    value: &mut String,
+    options: &[&str],
+    width: f32,
+) -> bool {
     let pairs: Vec<(&str, &str)> = options.iter().map(|o| (*o, *o)).collect();
     combo_str(ui, id, value, &pairs, width)
 }
@@ -786,6 +957,11 @@ pub enum PrefsAction {
     /// OK or Apply was pressed: persist/apply `PrefsState` now. OK
     /// also closes the dialog; Apply leaves it open.
     Applied,
+    /// "Default All" was confirmed: the dialog fields have already
+    /// been reset to defaults; the caller should also reset any
+    /// state it owns (e.g. key bindings). Not yet applied/persisted
+    /// until OK/Apply.
+    DefaultAll,
     /// Refresh on the Instruments tab: rescan `plugin_paths()` and
     /// pass the result back in via [`PrefsLists::instruments`] next
     /// frame. The dialog stays open.
@@ -969,6 +1145,9 @@ pub fn device_option(name: &str) -> Option<String> {
 pub struct PrefsState {
     #[serde(skip)]
     pub tab: PrefsTab,
+    /// "Default All" confirmation is showing. UI state only.
+    #[serde(skip)]
+    pub confirm_default_all: bool,
 
     // General
     /// Enable autosave / crash-recovery snapshots.
@@ -1033,6 +1212,9 @@ pub struct PrefsState {
     /// Open files as loops if between these lengths, in seconds.
     pub loop_min_seconds: f32,
     pub loop_max_seconds: f32,
+    /// Beat Map Wizard intro checkbox: offer the wizard automatically
+    /// for long files.
+    pub beatmap_auto_start_long_files: bool,
     pub quick_fade_edges: bool,
     pub quick_fade_ms: u32,
 
@@ -1105,6 +1287,7 @@ impl Default for PrefsState {
     fn default() -> Self {
         Self {
             tab: PrefsTab::General,
+            confirm_default_all: false,
             autosave: true,
             autosave_minutes: 5,
             theme_light: true,
@@ -1142,6 +1325,7 @@ impl Default for PrefsState {
             latency_offset_ms: 0.0,
             loop_min_seconds: 0.5,
             loop_max_seconds: 30.0,
+            beatmap_auto_start_long_files: true,
             quick_fade_edges: true,
             quick_fade_ms: 10,
 
@@ -1240,6 +1424,28 @@ impl PrefsState {
         self.preview_tempo_mapped_measures = self.preview_tempo_mapped_measures.clamp(1, 256);
         self.disabled_instruments.sort();
         self.disabled_instruments.dedup();
+    }
+
+    /// Whether any setting differs from `baseline` (the state when
+    /// the dialog opened / was last applied). UI-only state (active
+    /// tab, Default All confirmation) does not count, so switching
+    /// tabs alone never enables Apply.
+    pub fn is_dirty_vs(&self, baseline: &Self) -> bool {
+        let mut a = self.clone();
+        let mut b = baseline.clone();
+        a.tab = PrefsTab::General;
+        b.tab = PrefsTab::General;
+        a.confirm_default_all = false;
+        b.confirm_default_all = false;
+        a != b
+    }
+
+    /// Reset every preference to its default, keeping the active tab
+    /// (the confirmed "Default All" action).
+    pub fn reset_to_defaults(&mut self) {
+        let tab = self.tab;
+        *self = PrefsState::default();
+        self.tab = tab;
     }
 
     /// Serialise to pretty JSON (the persisted form).
@@ -1643,6 +1849,22 @@ pub fn show_preferences_with(
     state: &mut PrefsState,
     open: &mut bool,
     lists: &PrefsLists<'_>,
+    keyboard_ui: impl FnMut(&mut Ui),
+) -> PrefsAction {
+    show_preferences_dirty(ctx, state, open, lists, None, false, keyboard_ui)
+}
+
+/// [`show_preferences_with`] with dirty tracking: Apply is greyed
+/// while `state` matches `baseline` (the opened/last-applied state)
+/// and `extra_dirty` (caller-owned state such as key bindings) is
+/// false. With no baseline, Apply is always enabled.
+pub fn show_preferences_dirty(
+    ctx: &egui::Context,
+    state: &mut PrefsState,
+    open: &mut bool,
+    lists: &PrefsLists<'_>,
+    baseline: Option<&PrefsState>,
+    extra_dirty: bool,
     mut keyboard_ui: impl FnMut(&mut Ui),
 ) -> PrefsAction {
     if !*open {
@@ -1693,15 +1915,22 @@ pub fn show_preferences_with(
             );
             ui.add_space(4.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if dialog_button(ui, "Default All").clicked() {
-                    let tab = state.tab;
-                    *state = PrefsState::default();
-                    state.tab = tab;
+                if dialog_button_enabled(ui, !state.confirm_default_all, "Default All").clicked() {
+                    state.confirm_default_all = true;
                 }
             });
         });
         ui.add_space(6.0);
-        let [ok, cancel, apply] = bottom_right_buttons(ui, ["OK", "Cancel", "Apply"]);
+        let dirty = extra_dirty || baseline.is_none_or(|base| state.is_dirty_vs(base));
+        let [ok, cancel, apply] = bottom_right_buttons_enabled(
+            ui,
+            ["OK", "Cancel", "Apply"],
+            [
+                !state.confirm_default_all,
+                !state.confirm_default_all,
+                dirty && !state.confirm_default_all,
+            ],
+        );
         if ok {
             action = PrefsAction::Applied;
             close = true;
@@ -1713,6 +1942,45 @@ pub fn show_preferences_with(
             action = PrefsAction::Applied;
         }
     });
+    // "Default All" confirmation, modal over the preferences dialog.
+    if state.confirm_default_all {
+        let mut confirm_open = true;
+        let mut decision: Option<bool> = None;
+        dialog_window("Default All", &mut confirm_open, 340.0, true).show(ctx, |ui| {
+            style_dialog_ui(ui);
+            ui.label(
+                "Reset all preferences to their defaults?\n\
+                 This replaces every setting in this dialog (including \
+                 key bindings). Nothing is saved until you click OK or Apply.",
+            );
+            ui.add_space(8.0);
+            let [yes, no] = bottom_right_buttons(ui, ["Yes", "No"]);
+            if yes {
+                decision = Some(true);
+            }
+            if no {
+                decision = Some(false);
+            }
+        });
+        if esc_pressed(ctx) {
+            decision = Some(false);
+        } else if enter_pressed(ctx) {
+            decision = Some(true);
+        }
+        match decision {
+            Some(true) => {
+                state.reset_to_defaults();
+                action = PrefsAction::DefaultAll;
+            }
+            Some(false) => state.confirm_default_all = false,
+            None => {}
+        }
+        if !confirm_open {
+            state.confirm_default_all = false;
+        }
+        // The confirmation owns Esc/Enter this frame.
+        return action;
+    }
     if esc_pressed(ctx) {
         close = true;
     } else if enter_pressed(ctx) {
@@ -3628,6 +3896,773 @@ pub fn show_tempo_key(
 }
 
 // ---------------------------------------------------------------------
+// Event List (reference 17: MIDI list editor columns)
+// ---------------------------------------------------------------------
+
+/// One row of the Event List, in the reference list-editor columns:
+/// Track | H:M:S:F | M.B.T | Channel | Message | Data 1..4. The
+/// caller builds rows from the project (conductor rows first, then
+/// notes/controllers/bends and timeline events); this module only
+/// renders them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventListRow {
+    /// 0 = conductor track, otherwise 1-based track number.
+    pub track: usize,
+    /// Start beat (for sorting / seeking).
+    pub beat: f32,
+    pub hmsf: String,
+    pub mbt: String,
+    /// "-" for conductor rows, else 1-based channel.
+    pub channel: String,
+    pub message: String,
+    pub data: [String; 4],
+    /// Conductor/meta rows render in the reference's muted red;
+    /// controller rows in blue; notes/events in the text colour.
+    pub kind: EventListRowKind,
+    /// Timeline event to select on click, if this row is one.
+    pub select: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventListRowKind {
+    #[default]
+    Note,
+    Controller,
+    Meta,
+}
+
+/// What the Event List body reported this frame.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventListAction {
+    /// Row clicked: select this timeline event (if any) and move the
+    /// cursor to the row's beat.
+    RowClicked {
+        beat: f32,
+        select: Option<(usize, usize)>,
+        track: usize,
+    },
+    Play,
+    Stop,
+    GoToStart,
+    GoToEnd,
+    PrevMeasure,
+    NextMeasure,
+    /// Loop start/end fields edited (beats).
+    LoopEdited(f32, f32),
+    Help,
+    Close,
+}
+
+/// Column widths for the reference list-editor grid (Data 4 flexes).
+const EVENT_LIST_COLS: [f32; 8] = [44.0, 78.0, 62.0, 52.0, 150.0, 110.0, 130.0, 90.0];
+
+fn event_row_colour(kind: EventListRowKind) -> Color32 {
+    match kind {
+        EventListRowKind::Note => text(),
+        EventListRowKind::Controller => {
+            if is_dark() {
+                Color32::from_rgb(0x7F, 0xB8, 0xE8)
+            } else {
+                Color32::from_rgb(0x1E, 0x5A, 0xB0)
+            }
+        }
+        EventListRowKind::Meta => {
+            if is_dark() {
+                Color32::from_rgb(0xE0, 0x90, 0x90)
+            } else {
+                Color32::from_rgb(0xA0, 0x3C, 0x46)
+            }
+        }
+    }
+}
+
+/// Event List body (reference 17): header row with the current track
+/// name, a grey banner, Track filter + position + toolbar, the
+/// column grid in a sunken pane, and a transport/loop footer.
+/// `track_names` feeds the filter combo (index 0 = conductor is not
+/// offered; "All Tracks" shows everything). Filter and the selected
+/// row live in egui temp data, so the caller keeps no extra state.
+#[allow(clippy::too_many_arguments)]
+pub fn show_event_list(
+    ui: &mut Ui,
+    title: &str,
+    track_names: &[String],
+    rows: &[EventListRow],
+    position_label: &str,
+    loop_region: (f32, f32),
+    loop_labels: (String, String),
+    playing: bool,
+) -> Vec<EventListAction> {
+    style_dialog_ui(ui);
+    let mut actions = Vec::new();
+    if let Some(act) = dialog_title_bar(ui, title, false) {
+        if act == DialogTitleAction::Close {
+            actions.push(EventListAction::Close);
+        }
+    }
+    // Grey banner strip (reference: product banner left, About right).
+    let banner_h = 20.0;
+    let (banner, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), banner_h),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(banner);
+    painter.rect_filled(banner, CornerRadius::ZERO, remap(Color32::from_gray(0x8A)));
+    painter.text(
+        egui::pos2(banner.left() + 6.0, banner.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Alkali MIDI List Editor",
+        egui::FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+    let about_rect = egui::Rect::from_min_size(
+        egui::pos2(banner.right() - 52.0, banner.top() + 2.0),
+        egui::vec2(50.0, 16.0),
+    );
+    let about = ui
+        .interact(
+            about_rect,
+            ui.id().with("event-list-about"),
+            egui::Sense::click(),
+        )
+        .on_hover_text("About the list editor (opens Help)");
+    painter.text(
+        about_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "About ?",
+        egui::FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+    if about.clicked() {
+        actions.push(EventListAction::Help);
+    }
+
+    // Track filter + position + toolbar row.
+    let filter_id = egui::Id::new("event-list-track-filter");
+    let mut filter: i32 = ui.ctx().data(|d| d.get_temp(filter_id).unwrap_or(-1));
+    ui.horizontal(|ui| {
+        ui.label("Track:");
+        let selected = if filter < 0 {
+            "All Tracks".to_string()
+        } else {
+            track_names
+                .get(filter as usize)
+                .cloned()
+                .unwrap_or_else(|| "All Tracks".into())
+        };
+        ui.style_mut().visuals.widgets.inactive.bg_fill = field();
+        ui.style_mut().visuals.widgets.hovered.bg_fill = field();
+        egui::ComboBox::from_id_salt("event-list-track")
+            .selected_text(selected)
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut filter, -1, "All Tracks");
+                for (i, name) in track_names.iter().enumerate() {
+                    ui.selectable_value(&mut filter, i as i32, name);
+                }
+            });
+        ui.style_mut().visuals.widgets.inactive.bg_fill = face();
+        ui.style_mut().visuals.widgets.hovered.bg_fill = button_hover();
+        ui.add_space(8.0);
+        ui.monospace(position_label);
+        ui.add_space(8.0);
+        // Toolbar: seek/measure navigation (reference icon row).
+        if tool_square(ui, ph::SKIP_BACK, "Go to start", true).clicked() {
+            actions.push(EventListAction::GoToStart);
+        }
+        if tool_square(ui, ph::CARET_LEFT, "Previous measure", true).clicked() {
+            actions.push(EventListAction::PrevMeasure);
+        }
+        if tool_square(ui, ph::CARET_RIGHT, "Next measure", true).clicked() {
+            actions.push(EventListAction::NextMeasure);
+        }
+        if tool_square(ui, ph::SKIP_FORWARD, "Go to end", true).clicked() {
+            actions.push(EventListAction::GoToEnd);
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter));
+
+    // Column grid in a sunken pane; header row stays put.
+    let footer_h = 30.0;
+    let grid_h = (ui.available_height() - footer_h).max(120.0);
+    let visible: Vec<&EventListRow> = rows
+        .iter()
+        .filter(|r| filter < 0 || r.track == filter as usize + 1 || r.track == 0)
+        .collect();
+    let selected_id = egui::Id::new("event-list-selected-row");
+    let mut selected: Option<usize> = ui.ctx().data(|d| d.get_temp(selected_id).unwrap_or(None));
+    let grid_w = ui.available_width();
+    sunken_field(ui, |ui| {
+        ui.set_min_size(egui::vec2((grid_w - 10.0).max(200.0), grid_h));
+        // Header.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, head) in [
+                "Track", "H:M:S:F", "M.B.T", "Channel", "Message", "Data 1", "Data 2", "Data 3",
+                "Data 4",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let w = if i == 8 {
+                    (grid_w - EVENT_LIST_COLS.iter().sum::<f32>() - 14.0).max(120.0)
+                } else {
+                    EVENT_LIST_COLS[i]
+                };
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, CornerRadius::ZERO, face());
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0_f32, border()),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 4.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    head,
+                    egui::FontId::proportional(11.0),
+                    text(),
+                );
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("event-list-rows")
+            .auto_shrink([false, false])
+            .max_height(grid_h - 20.0)
+            .show(ui, |ui| {
+                if visible.is_empty() {
+                    ui.weak("No events. Paint events or add MIDI notes to see them here.");
+                }
+                for (vi, row) in visible.iter().enumerate() {
+                    let colour = event_row_colour(row.kind);
+                    let cells = [
+                        row.track.to_string(),
+                        row.hmsf.clone(),
+                        row.mbt.clone(),
+                        row.channel.clone(),
+                        row.message.clone(),
+                        row.data[0].clone(),
+                        row.data[1].clone(),
+                        row.data[2].clone(),
+                        row.data[3].clone(),
+                    ];
+                    let mut row_clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (i, cell) in cells.iter().enumerate() {
+                            let w = if i == 8 {
+                                (grid_w - EVENT_LIST_COLS.iter().sum::<f32>() - 14.0).max(120.0)
+                            } else {
+                                EVENT_LIST_COLS[i]
+                            };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(egui::vec2(w, 15.0), egui::Sense::click());
+                            let painter = ui.painter_at(rect);
+                            if selected == Some(vi) {
+                                painter.rect_filled(rect, CornerRadius::ZERO, selection());
+                            }
+                            painter.line_segment(
+                                [rect.right_top(), rect.right_bottom()],
+                                Stroke::new(1.0_f32, remap(Color32::from_gray(0xD8))),
+                            );
+                            // Clip long cell text to its column.
+                            let clip = painter.with_clip_rect(rect);
+                            clip.text(
+                                egui::pos2(rect.left() + 4.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                cell,
+                                egui::FontId::proportional(11.0),
+                                colour,
+                            );
+                            if resp.clicked() {
+                                row_clicked = true;
+                            }
+                        }
+                    });
+                    if row_clicked {
+                        selected = Some(vi);
+                        actions.push(EventListAction::RowClicked {
+                            beat: row.beat,
+                            select: row.select,
+                            track: row.track,
+                        });
+                    }
+                }
+            });
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(selected_id, selected));
+
+    // Transport + loop footer (reference bottom strip).
+    ui.horizontal(|ui| {
+        if tool_square(ui, ph::SKIP_BACK, "Go to start", true).clicked() {
+            actions.push(EventListAction::GoToStart);
+        }
+        if tool_square(ui, ph::PLAY, "Play", !playing).clicked() {
+            actions.push(EventListAction::Play);
+        }
+        if tool_square(ui, ph::PAUSE, "Pause / stop", playing).clicked() {
+            actions.push(EventListAction::Stop);
+        }
+        if tool_square(ui, ph::STOP, "Stop", playing).clicked() {
+            actions.push(EventListAction::Stop);
+        }
+        if tool_square(ui, ph::SKIP_FORWARD, "Go to end", true).clicked() {
+            actions.push(EventListAction::GoToEnd);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (mut start, mut end) = loop_region;
+            let mut edited = false;
+            // Right-to-left: end field first visually last.
+            let end_resp = ui.add(
+                egui::DragValue::new(&mut end)
+                    .range(0.0..=100000.0)
+                    .speed(0.05)
+                    .custom_formatter(|v, _| {
+                        let _ = v;
+                        loop_labels.1.clone()
+                    }),
+            );
+            let start_resp = ui.add(
+                egui::DragValue::new(&mut start)
+                    .range(0.0..=100000.0)
+                    .speed(0.05)
+                    .custom_formatter(|v, _| {
+                        let _ = v;
+                        loop_labels.0.clone()
+                    }),
+            );
+            ui.label("Loop:");
+            if start_resp.changed() || end_resp.changed() {
+                edited = true;
+            }
+            if edited && end > start {
+                actions.push(EventListAction::LoopEdited(start, end));
+            }
+        });
+    });
+    actions
+}
+
+// ---------------------------------------------------------------------
+// Project Properties (reference 24 / 24b)
+// ---------------------------------------------------------------------
+
+/// Editable fields for Project Properties, borrowed from the app so
+/// edits land in place exactly as before.
+pub struct ProjectPropsFields<'a> {
+    pub title: &'a mut String,
+    pub artist: &'a mut String,
+    pub engineer: &'a mut String,
+    pub copyright: &'a mut String,
+    pub comments: &'a mut String,
+    pub master_surround: &'a mut bool,
+    pub additional_buses: &'a mut u32,
+    pub sample_rate: &'a mut u32,
+    pub bit_depth: &'a mut u32,
+    pub lfe_filter: &'a mut bool,
+    pub lfe_cutoff: &'a mut String,
+    pub lfe_quality: &'a mut String,
+    pub start_new_projects: &'a mut bool,
+    // Device superset, folded into the Audio tab's More section.
+    pub output_device: &'a mut String,
+    pub input_device: &'a mut String,
+    pub buffer_frames: &'a mut u32,
+    pub latency_ms: &'a mut f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectPropsAction {
+    Ok,
+    Cancel,
+    Apply,
+    Help,
+    Close,
+    AudioPreferences,
+    SaveDevices,
+}
+
+/// Project Properties body (reference 24 Summary / 24b Audio):
+/// tabbed sunken page, label/field rows, "Start all new projects
+/// with these settings" under the page, OK/Cancel/Apply bottom
+/// right, `?` help in the title bar. Device controls (not in the
+/// reference) fold into a closed More section on the Audio tab.
+/// `summary_line` is the project stats line shown under Comments;
+/// `inputs`/`outputs` are the device names for the More section.
+pub fn show_project_properties(
+    ui: &mut Ui,
+    tab: &mut usize,
+    fields: ProjectPropsFields<'_>,
+    summary_line: &str,
+    inputs: &[String],
+    outputs: &[String],
+) -> Vec<ProjectPropsAction> {
+    style_dialog_ui(ui);
+    let mut actions = Vec::new();
+    match dialog_title_bar(ui, "Project Properties", true) {
+        Some(DialogTitleAction::Help) => actions.push(ProjectPropsAction::Help),
+        Some(DialogTitleAction::Close) => actions.push(ProjectPropsAction::Close),
+        None => {}
+    }
+    let page_h = 300.0;
+    let (clicked, ()) = tabbed_page(ui, &["Summary", "Audio"], *tab, |ui| {
+        ui.set_min_height(page_h);
+        if *tab == 0 {
+            let label_w = 72.0;
+            let field_w = (ui.available_width() - label_w - 12.0).max(160.0);
+            egui::Grid::new("project-props-summary")
+                .num_columns(2)
+                .spacing([6.0, 5.0])
+                .show(ui, |ui| {
+                    for (label, value) in [
+                        ("Title:", &mut *fields.title),
+                        ("Artist:", &mut *fields.artist),
+                        ("Engineer:", &mut *fields.engineer),
+                        ("Copyright:", &mut *fields.copyright),
+                    ] {
+                        ui.label(label);
+                        text_field(ui, value, field_w);
+                        ui.end_row();
+                    }
+                    ui.label("Comments:");
+                    ui.add(
+                        egui::TextEdit::multiline(fields.comments)
+                            .desired_width(field_w)
+                            .desired_rows(9)
+                            .background_color(field()),
+                    );
+                    ui.end_row();
+                });
+            ui.add_space(4.0);
+            ui.weak(summary_line);
+        } else {
+            let label_w = 210.0;
+            let field_w = 150.0;
+            egui::Grid::new("project-props-audio")
+                .num_columns(2)
+                .spacing([6.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label("Master bus mode:");
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(field_w, 21.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let mut mode = if *fields.master_surround {
+                                "5.1 Surround".to_string()
+                            } else {
+                                "Stereo".to_string()
+                            };
+                            if combo_plain(
+                                ui,
+                                "proj-master-mode",
+                                &mut mode,
+                                &["Stereo", "5.1 Surround"],
+                                field_w,
+                            ) {
+                                *fields.master_surround = mode == "5.1 Surround";
+                            }
+                        },
+                    );
+                    ui.end_row();
+                    ui.label("Number of additional stereo busses:");
+                    ui.add(
+                        egui::DragValue::new(fields.additional_buses)
+                            .range(0..=26)
+                            .speed(1.0),
+                    );
+                    ui.end_row();
+                    ui.label("Sample rate (Hz):");
+                    let mut rate = fields.sample_rate.to_string();
+                    // Reference shows thousands separators (44,100).
+                    let rate_label = match *fields.sample_rate {
+                        44_100 => "44,100".to_string(),
+                        22_050 => "22,050".to_string(),
+                        48_000 => "48,000".to_string(),
+                        88_200 => "88,200".to_string(),
+                        96_000 => "96,000".to_string(),
+                        192_000 => "192,000".to_string(),
+                        other => other.to_string(),
+                    };
+                    let _ = label_w;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(field_w, 21.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.style_mut().visuals.widgets.inactive.bg_fill = field();
+                            ui.style_mut().visuals.widgets.hovered.bg_fill = field();
+                            egui::ComboBox::from_id_salt("proj-sample-rate")
+                                .selected_text(rate_label)
+                                .width(field_w)
+                                .show_ui(ui, |ui| {
+                                    for r in [22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000] {
+                                        let text = match r {
+                                            44_100 => "44,100",
+                                            22_050 => "22,050",
+                                            48_000 => "48,000",
+                                            88_200 => "88,200",
+                                            96_000 => "96,000",
+                                            _ => "192,000",
+                                        };
+                                        if ui
+                                            .selectable_value(&mut rate, r.to_string(), text)
+                                            .changed()
+                                        {
+                                            *fields.sample_rate = r;
+                                        }
+                                    }
+                                });
+                            ui.style_mut().visuals.widgets.inactive.bg_fill = face();
+                            ui.style_mut().visuals.widgets.hovered.bg_fill = button_hover();
+                        },
+                    );
+                    ui.end_row();
+                    ui.label("Bit depth:");
+                    let mut bits = fields.bit_depth.to_string();
+                    if combo_plain(ui, "proj-bit-depth", &mut bits, &["16", "24", "32"], 90.0) {
+                        if let Ok(v) = bits.parse() {
+                            *fields.bit_depth = v;
+                        }
+                    }
+                    ui.end_row();
+                });
+            ui.add_space(2.0);
+            ui.add_enabled(
+                *fields.master_surround,
+                egui::Checkbox::new(
+                    fields.lfe_filter,
+                    "Enable low-pass filter on LFE (surround projects only)",
+                ),
+            );
+            ui.add_enabled_ui(*fields.master_surround && *fields.lfe_filter, |ui| {
+                egui::Grid::new("project-props-lfe")
+                    .num_columns(2)
+                    .spacing([6.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label("Cutoff frequency for low-pass filter (Hz):");
+                        combo_plain(
+                            ui,
+                            "proj-lfe-cutoff",
+                            fields.lfe_cutoff,
+                            &["80", "120 (Dolby pro/film)", "150", "200"],
+                            170.0,
+                        );
+                        ui.end_row();
+                        ui.label("Low-pass filter quality:");
+                        combo_plain(
+                            ui,
+                            "proj-lfe-quality",
+                            fields.lfe_quality,
+                            &["Good", "Best"],
+                            90.0,
+                        );
+                        ui.end_row();
+                    });
+            });
+            ui.add_space(6.0);
+            // Superset: device selection lives in Preferences in the
+            // reference; keep it reachable but folded away.
+            more_section(ui, "project-props-more", "More: audio devices", |ui| {
+                egui::Grid::new("project-props-devices")
+                    .num_columns(2)
+                    .spacing([6.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label("Output:");
+                        device_combo(ui, "proj-out-device", fields.output_device, outputs);
+                        ui.end_row();
+                        ui.label("Input:");
+                        device_combo(ui, "proj-in-device", fields.input_device, inputs);
+                        ui.end_row();
+                        ui.label("Buffer (frames):");
+                        ui.horizontal(|ui| {
+                            for buf in [64u32, 128, 256, 512, 1024, 2048] {
+                                ui.selectable_value(fields.buffer_frames, buf, buf.to_string());
+                            }
+                        });
+                        ui.end_row();
+                    });
+                if ui
+                    .add(
+                        egui::Slider::new(fields.latency_ms, -100.0..=100.0)
+                            .text("Record latency offset (ms)"),
+                    )
+                    .changed()
+                {
+                    // Applied when saved / on next record.
+                }
+                ui.horizontal(|ui| {
+                    if dialog_button(ui, "Save device settings").clicked() {
+                        actions.push(ProjectPropsAction::SaveDevices);
+                    }
+                    if dialog_button(ui, "Audio preferences...").clicked() {
+                        actions.push(ProjectPropsAction::AudioPreferences);
+                    }
+                });
+                ui.weak(
+                    "Project audio is rendered at 44.1 kHz; the device rate is honoured by resampling on playback.",
+                );
+            });
+        }
+    });
+    if let Some(i) = clicked {
+        *tab = i;
+    }
+    ui.add_space(4.0);
+    ui.checkbox(
+        fields.start_new_projects,
+        "Start all new projects with these settings",
+    );
+    ui.separator();
+    let [ok, cancel, apply] = bottom_right_buttons(ui, ["OK", "Cancel", "Apply"]);
+    if ok {
+        actions.push(ProjectPropsAction::Ok);
+    }
+    if cancel {
+        actions.push(ProjectPropsAction::Cancel);
+    }
+    if apply {
+        actions.push(ProjectPropsAction::Apply);
+    }
+    actions
+}
+
+fn device_combo(ui: &mut Ui, id: &str, value: &mut String, names: &[String]) {
+    ui.style_mut().visuals.widgets.inactive.bg_fill = field();
+    ui.style_mut().visuals.widgets.hovered.bg_fill = field();
+    let selected = if value.is_empty() {
+        "System default".to_string()
+    } else {
+        value.clone()
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(220.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, String::new(), "System default");
+            for name in names {
+                ui.selectable_value(value, name.clone(), name);
+            }
+        });
+    ui.style_mut().visuals.widgets.inactive.bg_fill = face();
+    ui.style_mut().visuals.widgets.hovered.bg_fill = button_hover();
+}
+
+// ---------------------------------------------------------------------
+// About Alkali (reference 55, Alkali branding)
+// ---------------------------------------------------------------------
+
+/// Facts for the About dialog, gathered by the caller.
+pub struct AboutInfo {
+    pub version: String,
+    /// Computer tab rows (label, value).
+    pub computer: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AboutAction {
+    Ok,
+    Close,
+}
+
+/// About body (reference 55): General / Computer / Copyrights tabs
+/// over a sunken page, logo block + name/version on General, OK
+/// bottom right. Alkali branding throughout; no reference artwork.
+pub fn show_about(ui: &mut Ui, tab: &mut usize, info: &AboutInfo) -> Vec<AboutAction> {
+    style_dialog_ui(ui);
+    let mut actions = Vec::new();
+    if let Some(DialogTitleAction::Close) = dialog_title_bar(ui, "About Alkali", false) {
+        actions.push(AboutAction::Close);
+    }
+    let (clicked, ()) = tabbed_page(ui, &["General", "Computer", "Copyrights"], *tab, |ui| {
+        ui.set_min_height(250.0);
+        match *tab {
+            0 => {
+                ui.horizontal_top(|ui| {
+                    // Alkali logo block: drawn, not copied artwork.
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(
+                        rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgb(0x2E, 0x6E, 0x5E),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0_f32, border()),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "A",
+                        egui::FontId::proportional(44.0),
+                        Color32::WHITE,
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Alkali").size(14.0).strong());
+                        ui.label(format!("Version {}", info.version));
+                        ui.label("Loop-based multitrack audio editor.");
+                        ui.label("Pure Rust, clean-room implementation.");
+                    });
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    "Alkali is free software: you can redistribute it and/or modify \
+                     it under the terms of the GNU General Public License, version 3. \
+                     It is distributed in the hope that it will be useful, but \
+                     WITHOUT ANY WARRANTY; without even the implied warranty of \
+                     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
+                );
+                ui.add_space(6.0);
+                ui.hyperlink_to(
+                    "GNU General Public License v3",
+                    "https://www.gnu.org/licenses/gpl-3.0.html",
+                );
+            }
+            1 => {
+                egui::Grid::new("about-computer")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        for (label, value) in &info.computer {
+                            ui.label(format!("{label}:"));
+                            ui.label(value);
+                            ui.end_row();
+                        }
+                    });
+            }
+            _ => {
+                ui.label("Alkali is free software (GPL-3.0).");
+                ui.add_space(4.0);
+                ui.label("Third-party components (see NOTICE.md for the full list):");
+                for line in [
+                    "Phosphor icons via egui-phosphor (MIT)",
+                    "Liberation Sans (SIL Open Font License 1.1)",
+                    "egui / eframe, cpal, midir (MIT OR Apache-2.0)",
+                    "symphonia (MPL-2.0), claxon (Apache-2.0)",
+                    "rfd (MIT), rtrb (MIT OR Apache-2.0)",
+                    "clack-host, vst3-host, fluidsynth-rs (MIT OR Apache-2.0)",
+                ] {
+                    ui.label(format!("- {line}"));
+                }
+            }
+        }
+    });
+    if let Some(i) = clicked {
+        *tab = i;
+    }
+    ui.add_space(4.0);
+    ui.separator();
+    let [ok] = bottom_right_buttons(ui, ["OK"]);
+    if ok {
+        actions.push(AboutAction::Ok);
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------
 
@@ -3994,5 +5029,30 @@ mod tests {
         assert_eq!(plan.device, None);
         assert_eq!(plan.count_in_beats, 0.0);
         assert_eq!(plan.punch, None);
+    }
+
+    #[test]
+    fn prefs_dirty_tracking_ignores_tab_and_confirm() {
+        let baseline = PrefsState::default();
+        let mut state = baseline.clone();
+        assert!(!state.is_dirty_vs(&baseline));
+        state.tab = PrefsTab::Audio;
+        state.confirm_default_all = true;
+        assert!(
+            !state.is_dirty_vs(&baseline),
+            "tab/confirm are not settings"
+        );
+        state.autosave = !state.autosave;
+        assert!(state.is_dirty_vs(&baseline));
+        // Resetting to defaults (confirmed Default All) is dirty
+        // against a changed baseline, clean against defaults, and
+        // keeps the active tab.
+        state.reset_to_defaults();
+        assert_eq!(state.tab, PrefsTab::Audio);
+        assert!(!state.confirm_default_all);
+        assert!(!state.is_dirty_vs(&baseline));
+        let mut changed = baseline.clone();
+        changed.autosave = !changed.autosave;
+        assert!(state.is_dirty_vs(&changed));
     }
 }
