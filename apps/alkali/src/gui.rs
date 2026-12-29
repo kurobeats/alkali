@@ -7990,7 +7990,7 @@ impl AlkaliApp {
         // 02-main-project.png): 86px strip pitch, chip x+12, name
         // band x+36, link/mute/solo row below it, a reserved pan
         // row on every strip so meter tops align across strips,
-        // "-Inf." over each meter, meters 9px at x+47 and x+77,
+        // "-Inf." over each meter, meters 9px at x+44 and x+74 (3px right padding, labels clamped),
         // scale numbers (no minus) between them, fader groove
         // centred x+27 with a 21x18 thumb, lock + dB labels under
         // the meters, separator at the strip's right edge.
@@ -8193,7 +8193,13 @@ impl AlkaliApp {
         // Meters + fader share top/bottom guides on every strip.
         let meter_top = if compact { y0 + 42.0 } else { y0 + 68.0 };
         let meter_bottom = (rect.bottom() - 18.0).max(meter_top + 24.0);
-        for cx in [x0 + 51.5 + extra * 0.5, x0 + 81.5 + extra] {
+        for cx in [x0 + 48.5 + extra * 0.5, x0 + 78.5 + extra] {
+            // Clamp label centre so "-Inf." never clips at strip edge.
+            let w = painter
+                .layout_no_wrap("-Inf.".into(), egui::FontId::proportional(9.0), ink)
+                .size()
+                .x;
+            let cx = cx.clamp(rect.left() + w / 2.0 + 1.0, rect.right() - w / 2.0 - 2.0);
             painter.text(
                 egui::pos2(cx, meter_top - 14.0),
                 egui::Align2::CENTER_TOP,
@@ -8202,7 +8208,7 @@ impl AlkaliApp {
                 ink,
             );
         }
-        for (i, mx) in [x0 + 47.0 + extra * 0.5, x0 + 77.0 + extra]
+        for (i, mx) in [x0 + 44.0 + extra * 0.5, x0 + 74.0 + extra]
             .iter()
             .enumerate()
         {
@@ -8248,20 +8254,20 @@ impl AlkaliApp {
             let tick = egui::Stroke::new(1.0_f32, ink);
             painter.line_segment(
                 [
-                    egui::pos2(x0 + 56.0 + extra * 0.5, y),
-                    egui::pos2(x0 + 58.0 + extra * 0.5, y),
+                    egui::pos2(x0 + 53.0 + extra * 0.5, y),
+                    egui::pos2(x0 + 55.0 + extra * 0.5, y),
                 ],
                 tick,
             );
             painter.line_segment(
                 [
-                    egui::pos2(x0 + 74.0 + extra, y),
-                    egui::pos2(x0 + 76.0 + extra, y),
+                    egui::pos2(x0 + 71.0 + extra, y),
+                    egui::pos2(x0 + 73.0 + extra, y),
                 ],
                 tick,
             );
             painter.text(
-                egui::pos2(x0 + 60.0 + extra * 0.5, y - 4.0),
+                egui::pos2(x0 + 57.0 + extra * 0.5, y - 4.0),
                 egui::Align2::LEFT_TOP,
                 format!("{db}"),
                 egui::FontId::proportional(8.0),
@@ -8324,11 +8330,17 @@ impl AlkaliApp {
             egui::FontId::proportional(10.0),
             ink,
         );
-        for cx in [x0 + 51.5 + extra * 0.5, x0 + 81.5 + extra] {
+        for cx in [x0 + 48.5 + extra * 0.5, x0 + 78.5 + extra] {
+            let label = db_label(*volume);
+            let w = painter
+                .layout_no_wrap(label.clone(), egui::FontId::proportional(9.0), ink)
+                .size()
+                .x;
+            let cx = cx.clamp(rect.left() + w / 2.0 + 1.0, rect.right() - w / 2.0 - 2.0);
             painter.text(
                 egui::pos2(cx, meter_bottom + 3.0),
                 egui::Align2::CENTER_TOP,
-                db_label(*volume),
+                label,
                 egui::FontId::proportional(9.0),
                 ink,
             );
