@@ -44,7 +44,7 @@ end with something playable.
 ## M6 — Agent-native + everywhere
 - [x] CLI + feature-complete MCP server (stdio JSON-RPC 2.0: info, beatmap, convert, demo, render_legacy, scan_plugins, scan_plugin, import_legacy, list_midi_ports; errors, notifications, batches, version negotiation)
 - WASM: dropped by request 2026-12-28; desktop app only
-- [x] Releases: GitHub Actions matrix Linux/Windows/macOS + FreeBSD VM job on tag
+- [x] Releases: GitHub Actions matrix Linux/Windows on tag (macOS/FreeBSD dropped 2026-12-28; macOS editor code still cross-compile-checked)
 
 ## M7 — ACID 4 parity hardening (in progress, 2026-12-28)
 - [x] Event model v2: source offset/slip, fade in/out + smooth/sharp/hold curves, split preserves source offset, join; legacy tuple JSON still loads
@@ -108,7 +108,8 @@ end with something playable.
 - [x] Time signatures 1..99 / 1..32, beatmapper editor, plugin state/presets, surround XY keyframes + LFE env
 - [x] release.yml aligned with CI (Linux+Windows)
 - [ ] Hardware acceptance: real audio/MIDI devices, real CLAP/VST3 plugins, Windows GUI
-- [ ] VST2; native editor on Windows/macOS
+- [ ] VST2
+- [x] Native plug-in editor on Windows/macOS (CLAP + VST3; compile-verified, behaviour acceptance on real machines pending — see docs/testing.md)
 - [x] Session-snapshot live edits during playback (block-boundary swap, crossfade, FX/insert state carried over)
 - [x] Streaming plug-in latency compensation (per-track delay lines, metronome delayed)
 - [x] Sync-chase transport: MIDI Start/Continue/Stop/SPP, clock + MTC chase

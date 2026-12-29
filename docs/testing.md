@@ -6,8 +6,8 @@ hardware or third-party tools.
 
 ## Test layout and current counts
 
-The workspace has **390 `#[test]` functions** in the current tree (counted
-2026-12-28; 389 run by default and 1 slow Hybrid golden test is `#[ignore]`d)
+The workspace has **474 `#[test]` functions** in the current tree (counted
+2026-12-29; 473 run by default and 1 slow Hybrid golden test is `#[ignore]`d)
 split between unit tests beside the source and integration tests under each
 crate's `tests/` directory. Recount with
 `grep -rn '#\[test\]' crates apps --include='*.rs' | wc -l` or
@@ -18,14 +18,14 @@ crate's `tests/` directory. Recount with
 | `alkali-core` | 5 | `crates/core/tests/core_contracts.rs` (19) | 24 |
 | `alkali-audiofile` | `lib.rs` (4), `decode.rs` (7) | `analysis.rs` (10), `dsp.rs` (3), `encoders.rs` (9), `fuzz.rs` (3), `wav.rs` (16), `wav24.rs` (5) | 57 |
 | `alkali-stretch` | 7 | `crates/stretch/tests/stretch_integration.rs` (26) | 33 |
-| `alkali-engine` | 19 | `engine_integration.rs` (26), `new_features.rs` (13), `streaming.rs` (10) | 68 |
-| `alkali-midi` | 3 | `audio.rs` (5), `fuzz.rs` (3), `input.rs` (4), `musicxml.rs` (8), `ports.rs` (1), `render.rs` (9), `smf.rs` (18), `soundfont.rs` (2) | 53 |
-| `alkali-plugins` | 1 | `discovery.rs` (5), `errors.rs` (6), `instrument.rs` (4), `instance.rs` (12) | 28 |
+| `alkali-engine` | 19 | `engine_integration.rs` (26), `new_features.rs` (13), `streaming.rs` (11) | 69 |
+| `alkali-midi` | 5 | `audio.rs` (5), `fuzz.rs` (3), `input.rs` (4), `musicxml.rs` (8), `ports.rs` (1), `render.rs` (9), `smf.rs` (18), `soundfont.rs` (2) | 55 |
+| `alkali-plugins` | `lib.rs` (1), `editor.rs` (6) | `discovery.rs` (5), `errors.rs` (6), `instrument.rs` (4), `instance.rs` (12) | 34 |
 | `alkali-project` | 1 | `fuzz.rs` (3), `legacy_contracts.rs` (35) | 39 |
 | `alkali-ui` | 0 | none | 0 |
-| `alkali` (app) | `main.rs` (7), `gui.rs` (38), `gui_ext.rs` (5) | `cli.rs` (22), `mcp.rs` (14), `golden.rs` (2) | 88 |
+| `alkali` (app) | `main.rs` (7), `gui.rs` (52), `gui_dialogs.rs` (9), `gui_explorer_full.rs` (5), `gui_ext.rs` (5), `gui_full_c.rs` (19), `gui_parity.rs` (14), `gui_piano_step.rs` (7), `gui_prefs_wire.rs` (7) | `cli.rs` (22), `mcp.rs` (14), `golden.rs` (2) | 163 |
 | `xtask` | 0 | none | 0 |
-| **Total** | **97** | **293** | **390** |
+| **Total** | **179** | **293** | **474** |
 
 What the suites cover:
 
@@ -252,7 +252,9 @@ default `cargo test` run.
 | `coverage` | `ubuntu-latest` | installs `libasound2-dev` and `cargo-llvm-cov`; `cargo llvm-cov --workspace --all-targets --summary-only`, LCOV report, uploads `coverage-report` artifact | No (`continue-on-error`) |
 
 The release workflow `.github/workflows/release.yml` is separate and triggers
-on `v*` tags; it builds release binaries for Linux, Windows, macOS and FreeBSD.
+on `v*` tags (or manual dispatch); it builds release binaries for Linux and
+Windows only. macOS is compile-checked for the native plug-in editor (see
+below) but has no release binary; FreeBSD is not built.
 
 Local equivalents:
 
@@ -275,9 +277,6 @@ commit and device/tool versions.
 - [ ] Linux (Ubuntu and Fedora): `cargo run -p alkali` opens the GUI and
       Space plays audible output; if silent, record the status-line message.
 - [ ] Windows: release binary runs, GUI opens, Space plays the demo project.
-- [ ] macOS: release binary runs, GUI opens, Space plays the demo project.
-- [ ] FreeBSD: release binary starts and CLI commands work
-      (e.g. `./alkali demo /tmp/freebsd-demo.wav`).
 - [ ] Audio output device selected by cpal works at 44.1 kHz (and at a
       non-44.1 kHz device rate if available); no crashes on headless/no-device
       boxes (playback reports an error instead).
@@ -297,6 +296,34 @@ commit and device/tool versions.
 - [ ] **MIDI clock** and **MTC out** toolbar buttons report the port used (or
       a clean error when no port exists).
 
+### Live playback, recording and sync (added 2026-12-29)
+
+These paths are unit-tested headlessly but have never run against real
+hardware; they are the current acceptance frontier on Fedora.
+
+- [ ] Live edits: while playing, paint/erase events, move FX sliders, change
+      tempo/key and loop points; audio continues without restart, clicks or
+      stuck tails (snapshot swap crossfades at a block boundary).
+- [ ] Latency compensation: put a high-latency plug-in insert on one track
+      and a click/loop on another; the two stay audibly aligned, metronome
+      included.
+- [ ] Recording: input selection, arm, monitor pass-through, punch in/out,
+      overdub and take lanes; check the latency-offset setting against a
+      clap/click recorded to the metronome. Note: recording still blocks the
+      UI for the take duration.
+- [ ] Live MIDI: controller notes audition the armed track's synth / CLAP /
+      VST3 instrument while stopped, respect per-track channel/arm routing,
+      and record with velocity and length while playing; unplug the
+      controller mid-note and confirm no stuck notes.
+- [ ] Sync chase: external MIDI clock Start/Continue/Stop and Song Position
+      Pointer move the transport; MTC chase (25 fps assumed) lands within
+      half a beat. Chase jumps rather than varispeed-nudging — note any
+      audible lurch.
+- [ ] Wayland session: main window runs native Wayland, file dialogs come
+      from the XDG desktop portal, and a plug-in's native editor opens via
+      XWayland (generic parameter editor is the fallback). Force X11 with
+      `WINIT_UNIX_BACKEND=x11` to compare.
+
 ### Plug-ins
 
 - [ ] `CLAP_PATH=/path/to/clap alkali scan-plugins` discovers valid bundles and
@@ -310,6 +337,12 @@ commit and device/tool versions.
       differs from dry and remains finite.
 - [ ] Crash isolation: a deliberately crashing plug-in does not take down the
       scan process.
+- [ ] Native editors (added 2026-12-29, compile-verified only so far): on
+      Windows and macOS, open a real CLAP and a real VST3 editor from the
+      GUI; check embedding/floating fallback, resize, close, reopen and DPI
+      scaling. A plug-in with no GUI reports a clean error, not a hang.
+      Known limit: the Linux VST3 editor has no close detection in
+      vst3-host and lives until exit.
 
 ### Video
 
@@ -359,11 +392,6 @@ After a `v*` tag creates the release artifacts:
       /tmp/smoke.wav`, `./alkali info /tmp/smoke.wav`, and launch GUI.
 - [ ] **Windows**: download `alkali-windows-latest`, run `alkali.exe demo
       %TEMP%\smoke.wav`, `alkali.exe info %TEMP%\smoke.wav`, launch GUI.
-- [ ] **macOS**: download `alkali-macos-latest`, run `./alkali demo
-      /tmp/smoke.wav` and launch GUI (allow unsigned-binary prompt as documented
-      for the release).
-- [ ] **FreeBSD**: run the FreeBSD release binary CLI smoke (`demo`, `info`,
-      `convert`).
 - [ ] All artifacts include only the expected binary (no fixtures or
       `reference/` content).
 
@@ -397,6 +425,6 @@ Record this in the release note or PR:
 - `ffmpeg`/`ffprobe` and CD burning tools (`wodim`, `cdrecord`, `cdrdao`,
   `xorriso`) are external and not installed in CI; disc-image burning and the
   tool-detection button are manual checks. Video functionality is out of scope.
-- FreeBSD CI runs inside a VM action and can be slow/flaky; the GUI and audio
-  device paths are not exercised there.
+- macOS native-editor code is cross-compile-checked only; no macOS runner or
+  release binary exists, so editor behaviour there is manual acceptance.
 - Deterministic parser fuzz suites exist; no coverage threshold is enforced yet.
