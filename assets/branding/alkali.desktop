@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Alkali
+GenericName=Loop-based music studio
+Comment=Paint loops onto a timeline; tempo and key conform in real time
+Exec=alkali
+Icon=alkali
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=DAW;loop;audio;music;MIDI;
+StartupWMClass=alkali

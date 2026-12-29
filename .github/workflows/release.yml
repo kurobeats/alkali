@@ -25,6 +25,10 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/alkali/Cargo.toml | head -1)
           mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} dist
           cp target/release/alkali rpmbuild/SOURCES/alkali
+          cp assets/branding/alkali.desktop rpmbuild/SOURCES/alkali.desktop
+          for s in 16 24 32 48 64 128 256 512; do
+            cp assets/branding/png/alkali-$s.png rpmbuild/SOURCES/alkali-$s.png
+          done
           cat > rpmbuild/SPECS/alkali.spec <<EOF
           Name: alkali
           Version: ${version}
@@ -33,17 +37,40 @@ jobs:
           License: GPL-3.0-only
           URL: https://github.com/kurobeats/alkali
           Source0: alkali
+          Source1: alkali.desktop
+          Source2: alkali-16.png
+          Source3: alkali-24.png
+          Source4: alkali-32.png
+          Source5: alkali-48.png
+          Source6: alkali-64.png
+          Source7: alkali-128.png
+          Source8: alkali-256.png
+          Source9: alkali-512.png
           BuildArch: x86_64
 
           %description
           Alkali is a loop-based digital audio workstation written in Rust.
 
           %install
-          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/applications
           install -m 0755 %{SOURCE0} %{buildroot}/usr/bin/alkali
+          install -m 0644 %{SOURCE1} %{buildroot}/usr/share/applications/alkali.desktop
+          for s in 16 24 32 48 64 128 256 512; do
+            mkdir -p %{buildroot}/usr/share/icons/hicolor/${s}x${s}/apps
+          done
+          install -m 0644 %{SOURCE2} %{buildroot}/usr/share/icons/hicolor/16x16/apps/alkali.png
+          install -m 0644 %{SOURCE3} %{buildroot}/usr/share/icons/hicolor/24x24/apps/alkali.png
+          install -m 0644 %{SOURCE4} %{buildroot}/usr/share/icons/hicolor/32x32/apps/alkali.png
+          install -m 0644 %{SOURCE5} %{buildroot}/usr/share/icons/hicolor/48x48/apps/alkali.png
+          install -m 0644 %{SOURCE6} %{buildroot}/usr/share/icons/hicolor/64x64/apps/alkali.png
+          install -m 0644 %{SOURCE7} %{buildroot}/usr/share/icons/hicolor/128x128/apps/alkali.png
+          install -m 0644 %{SOURCE8} %{buildroot}/usr/share/icons/hicolor/256x256/apps/alkali.png
+          install -m 0644 %{SOURCE9} %{buildroot}/usr/share/icons/hicolor/512x512/apps/alkali.png
 
           %files
           /usr/bin/alkali
+          /usr/share/applications/alkali.desktop
+          /usr/share/icons/hicolor/*/apps/alkali.png
           EOF
           rpmbuild --define "_topdir $PWD/rpmbuild" -bb rpmbuild/SPECS/alkali.spec
           cp rpmbuild/RPMS/x86_64/alkali-*.rpm dist/
@@ -54,6 +81,8 @@ jobs:
           path: |
             target/release/alkali
             target/release/alkali.exe
+            assets/branding/alkali.ico
+            assets/branding/alkali.icns
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'

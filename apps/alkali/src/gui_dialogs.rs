@@ -278,7 +278,7 @@ pub fn style_dialog_ui(ui: &mut Ui) {
             ),
         );
     }
-    style.spacing.item_spacing = egui::vec2(4.0, 3.0);
+    style.spacing.item_spacing = egui::vec2(4.0, 1.0);
     style.spacing.button_padding = egui::vec2(4.0, 2.0);
     style.spacing.interact_size = egui::vec2(20.0, 21.0);
     style.spacing.combo_width = 180.0;
@@ -4685,28 +4685,11 @@ pub fn show_about(ui: &mut Ui, tab: &mut usize, info: &AboutInfo) -> Vec<AboutAc
         match *tab {
             0 => {
                 ui.horizontal_top(|ui| {
-                    // Alkali logo block: drawn, not copied artwork.
+                    // Alkali logo: original branding (assets/branding),
+                    // drawn in code; light/dark variant follows theme.
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(72.0, 72.0), egui::Sense::hover());
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(
-                        rect,
-                        CornerRadius::ZERO,
-                        Color32::from_rgb(0x2E, 0x6E, 0x5E),
-                    );
-                    painter.rect_stroke(
-                        rect,
-                        CornerRadius::ZERO,
-                        Stroke::new(1.0_f32, border()),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "A",
-                        egui::FontId::proportional(44.0),
-                        Color32::WHITE,
-                    );
+                    super::gui_brand::draw_logo(&ui.painter_at(rect), rect, is_dark());
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Alkali").size(14.0).strong());
                         ui.label(format!("Version {}", info.version));

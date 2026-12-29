@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/branding/wordmark.svg" alt="Alkali — loop-based music studio" width="640"></p>
+
 # Alkali
 
 Alkali is a loop-based digital audio workstation for the desktop, written

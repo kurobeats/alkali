@@ -14,6 +14,8 @@ use alkali_audiofile::{read_wav, write_wav, write_wav24, Wav};
 #[cfg(test)]
 #[path = "click_audit_tests.rs"]
 mod click_audit_tests;
+#[path = "gui_brand.rs"]
+mod gui_brand;
 #[path = "gui_dialogs.rs"]
 #[allow(dead_code)]
 mod gui_dialogs;
@@ -5998,13 +6000,24 @@ fn db_label(volume: f32) -> String {
         format!("{:.1}", 20.0 * volume.log10())
     }
 }
-/// Header fader taper: position 0..=1 <-> -60..=+12 dB (0 = -Inf).
-/// -6 dB (the default) sits at ~0.66 of travel, as in the reference.
+/// Header/mixer fader taper: position 0..=1 <-> -60..=+12 dB
+/// (0 = -Inf), piecewise-linear in dB through the thumb positions
+/// measured in the reference captures: -6 dB (the default) sits at
+/// 0.32 of travel (header thumb centre x190 in a 162..246 groove;
+/// Preview thumb 0.30 from the bottom) and 0 dB at 0.65 (Master
+/// thumb centre 0.65 from the bottom of its groove).
 fn fader_pos_to_volume(pos: f32) -> f32 {
     if pos <= 0.001 {
         0.0
     } else {
-        let db = -60.0 + 72.0 * pos.clamp(0.0, 1.0).powf(0.7);
+        let pos = pos.clamp(0.0, 1.0);
+        let db = if pos < 0.32 {
+            -60.0 + 54.0 * pos / 0.32
+        } else if pos < 0.65 {
+            -6.0 + 6.0 * (pos - 0.32) / 0.33
+        } else {
+            12.0 * (pos - 0.65) / 0.35
+        };
         10f32.powf(db / 20.0)
     }
 }
@@ -6013,7 +6026,13 @@ fn volume_to_fader_pos(volume: f32) -> f32 {
         0.0
     } else {
         let db = (20.0 * volume.log10()).clamp(-60.0, 12.0);
-        ((db + 60.0) / 72.0).powf(1.0 / 0.7)
+        if db < -6.0 {
+            0.32 * (db + 60.0) / 54.0
+        } else if db < 0.0 {
+            0.32 + 0.33 * (db + 6.0) / 6.0
+        } else {
+            0.65 + 0.35 * db / 12.0
+        }
     }
 }
 /// Effective Preview/Master gains. Solo on either strip mutes the
@@ -7410,71 +7429,147 @@ impl AlkaliApp {
         let avail = ui.available_size();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            // Left: tempo / time signature / key in the 258px header column.
+            // Left: master slider + tempo / time signature / key in
+            // the 258px header column, at the reference guides:
+            // preview slider groove x16..112, BPM right-aligned to x164
+            // with "BPM" under it, signature x176, key x196.
             let (left_rect, _) =
-                ui.allocate_exact_size(egui::vec2(254.0, 48.0), egui::Sense::hover());
-            let mut left = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(left_rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            left.add_space(96.0);
-            left.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                // Drag or click-to-type; range always includes the
-                // current tempo so an out-of-prefs-range project is
-                // never snapped into range by touching the field.
-                let lo = (self.tempo_min_bpm as f64).min(self.bpm).min(20.0);
-                let hi = (self.tempo_max_bpm as f64).max(self.bpm).max(400.0);
-                let resp = ui.add(
-                    egui::DragValue::new(&mut self.bpm)
-                        .range(lo..=hi)
-                        .speed(0.1)
-                        .fixed_decimals(3),
-                );
-                if resp.changed() {
-                    self.status = format!("Project tempo {:.3} BPM", self.bpm);
-                }
-                resp.on_hover_text("Tempo (BPM) - drag, or click to type");
-                ui.label("BPM");
-            });
-            left.add_space(10.0);
-            if left
-                .add(
-                    egui::Button::new(format!("{}\n{}", self.time_sig_num, self.time_sig_den))
-                        .frame(false),
-                )
-                .on_hover_text("Time signature - click to change")
-                .clicked()
+                ui.allocate_exact_size(egui::vec2(254.0, 52.0), egui::Sense::hover());
             {
-                self.act(ctx, "marker.tempo_key");
-                self.dialog_state.tempo_key.change_tempo = false;
-                self.dialog_state.tempo_key.change_sig = true;
-            }
-            left.add_space(8.0);
-            let names = [
-                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-            ];
-            if left
-                .add(
-                    egui::Button::new(format!(
+                let painter = ui.painter_at(left_rect);
+                let ink = gui_theme::palette().text;
+                let cy = left_rect.top() + 30.0;
+                let gl = left_rect.left() + 16.0;
+                let gr = left_rect.left() + 112.0;
+                painter.line_segment(
+                    [egui::pos2(gl, cy), egui::pos2(gr, cy)],
+                    egui::Stroke::new(3.0_f32, gui_theme::remap(egui::Color32::from_gray(192))),
+                );
+                let thumb = egui::Rect::from_center_size(
+                    egui::pos2(
+                        gl + volume_to_fader_pos(self.preview_volume) * (gr - gl),
+                        cy,
+                    ),
+                    egui::vec2(12.0, 18.0),
+                );
+                painter.rect_filled(thumb, 0.0, gui_theme::palette().face);
+                painter.rect_stroke(
+                    thumb,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(100))),
+                    egui::StrokeKind::Inside,
+                );
+                let resp = ui
+                    .interact(
+                        egui::Rect::from_min_max(
+                            egui::pos2(gl - 6.0, cy - 10.0),
+                            egui::pos2(gr + 6.0, cy + 10.0),
+                        ),
+                        ui.id().with("transport-master-slider"),
+                        egui::Sense::click_and_drag(),
+                    )
+                    .on_hover_text("Preview volume");
+                if resp.double_clicked() {
+                    self.preview_volume = 0.5;
+                } else if resp.dragged() || resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let f = ((pos.x - gl) / (gr - gl)).clamp(0.0, 1.0);
+                        self.preview_volume = fader_pos_to_volume(f);
+                    }
+                }
+                // Tempo readout: drag vertically to change, click
+                // opens the tempo/key dialog.
+                painter.text(
+                    egui::pos2(left_rect.left() + 164.0, left_rect.top() + 12.0),
+                    egui::Align2::RIGHT_TOP,
+                    format!("{:.3}", self.bpm),
+                    egui::FontId::proportional(11.0),
+                    ink,
+                );
+                painter.text(
+                    egui::pos2(left_rect.left() + 164.0, left_rect.top() + 26.0),
+                    egui::Align2::RIGHT_TOP,
+                    "BPM",
+                    egui::FontId::proportional(11.0),
+                    ink,
+                );
+                let bpm_resp = ui
+                    .interact(
+                        egui::Rect::from_min_size(
+                            egui::pos2(left_rect.left() + 118.0, left_rect.top() + 10.0),
+                            egui::vec2(50.0, 30.0),
+                        ),
+                        ui.id().with("transport-bpm"),
+                        egui::Sense::click_and_drag(),
+                    )
+                    .on_hover_text("Tempo (BPM) - drag, or click to change");
+                if bpm_resp.dragged() {
+                    let lo = (self.tempo_min_bpm as f64).min(self.bpm).min(20.0);
+                    let hi = (self.tempo_max_bpm as f64).max(self.bpm).max(400.0);
+                    self.bpm = (self.bpm - bpm_resp.drag_delta().y as f64 * 0.1).clamp(lo, hi);
+                    self.status = format!("Project tempo {:.3} BPM", self.bpm);
+                } else if bpm_resp.clicked() {
+                    self.act(ctx, "marker.tempo_key");
+                }
+                painter.text(
+                    egui::pos2(left_rect.left() + 176.0, left_rect.top() + 12.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{}\n{}", self.time_sig_num, self.time_sig_den),
+                    egui::FontId::proportional(11.0),
+                    ink,
+                );
+                if ui
+                    .interact(
+                        egui::Rect::from_min_size(
+                            egui::pos2(left_rect.left() + 172.0, left_rect.top() + 10.0),
+                            egui::vec2(18.0, 30.0),
+                        ),
+                        ui.id().with("transport-sig"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Time signature - click to change")
+                    .clicked()
+                {
+                    self.act(ctx, "marker.tempo_key");
+                    self.dialog_state.tempo_key.change_tempo = false;
+                    self.dialog_state.tempo_key.change_sig = true;
+                }
+                let names = [
+                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                ];
+                painter.text(
+                    egui::pos2(left_rect.left() + 196.0, left_rect.top() + 16.0),
+                    egui::Align2::LEFT_TOP,
+                    format!(
                         "{} = {}",
                         ph::MUSIC_NOTE,
                         names[self.key_root.rem_euclid(12) as usize]
-                    ))
-                    .frame(false),
-                )
-                .on_hover_text("Project key - click to change")
-                .clicked()
-            {
-                self.act(ctx, "marker.tempo_key");
-                self.dialog_state.tempo_key.change_tempo = false;
-                self.dialog_state.tempo_key.change_key = true;
+                    ),
+                    egui::FontId::proportional(11.0),
+                    ink,
+                );
+                if ui
+                    .interact(
+                        egui::Rect::from_min_size(
+                            egui::pos2(left_rect.left() + 192.0, left_rect.top() + 10.0),
+                            egui::vec2(52.0, 30.0),
+                        ),
+                        ui.id().with("transport-key"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Project key - click to change")
+                    .clicked()
+                {
+                    self.act(ctx, "marker.tempo_key");
+                    self.dialog_state.tempo_key.change_tempo = false;
+                    self.dialog_state.tempo_key.change_key = true;
+                }
             }
+
             // Right: scrollbar row + transport buttons row.
             let right_w = (avail.x - 254.0).max(300.0);
             let (right_rect, _) =
-                ui.allocate_exact_size(egui::vec2(right_w, 48.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(right_w, 52.0), egui::Sense::hover());
             let mut right = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(right_rect)
@@ -7538,8 +7633,10 @@ impl AlkaliApp {
                     self.view_start = 0.0;
                 }
             });
+            right.add_space(6.0);
             right.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(7.0);
                 if tool_btn(ui, ph::RECORD, "Record", false, true, 24.0) {
                     self.act(ctx, "transport.record");
                 }
@@ -7712,122 +7809,308 @@ impl AlkaliApp {
         meter: &mut gui_parity::MeterState,
         pan: Option<&mut f32>,
     ) -> bool {
+        // Absolute layout at the reference guides (13-mixer.png /
+        // 02-main-project.png): 86px strip pitch, chip x+12, name
+        // band x+36, link/mute/solo row below it, a reserved pan
+        // row on every strip so meter tops align across strips,
+        // "-Inf." over each meter, meters 9px at x+47 and x+77,
+        // scale numbers (no minus) between them, fader groove
+        // centred x+27 with a 21x18 thumb, lock + dB labels under
+        // the meters, separator at the strip's right edge.
         meter.update(level, 1.0 / 60.0);
         let h = ui.available_height();
-        let mut secondary = false;
-        ui.allocate_ui_with_layout(
-            egui::vec2(92.0, h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                let short_name: String = if name.chars().count() > 13 {
-                    format!("{}…", name.chars().take(12).collect::<String>())
-                } else {
-                    name.to_string()
-                };
-                let name_resp = ui
-                    .add(
-                        egui::Label::new(egui::RichText::new(short_name).size(11.0))
-                            .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text(name);
-                if name_resp.secondary_clicked() {
-                    secondary = true;
-                }
-                ui.horizontal(|ui| {
-                    let m = egui::Button::selectable(
-                        *muted,
-                        egui::RichText::new(ph::SPEAKER_X).size(13.0),
-                    )
-                    .min_size(egui::vec2(14.0, 14.0));
-                    if ui.add(m).on_hover_text("Mute (Z)").clicked() {
-                        *muted = !*muted;
-                    }
-                    let s = egui::Button::selectable(*solo, "!").min_size(egui::vec2(14.0, 14.0));
-                    if ui.add(s).on_hover_text("Solo (X)").clicked() {
-                        *solo = !*solo;
-                    }
-                });
-                if let Some(pan) = pan {
-                    ui.horizontal(|ui| {
-                        ui.label("Pan");
-                        ui.spacing_mut().slider_width = 52.0;
-                        let resp = ui.add(egui::Slider::new(pan, -1.0..=1.0).show_value(false));
-                        if resp.double_clicked() {
-                            *pan = 0.0;
-                        }
-                        resp.on_hover_text("Pan (double-click centres)");
-                    });
-                }
-                let meter_h = (h - 118.0).max(70.0);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(84.0, meter_h), egui::Sense::hover());
-                let top = rect.top() + 12.0;
-                let bottom = rect.bottom() - 4.0;
-                for (i, x) in [rect.left() + 32.0, rect.left() + 64.0].iter().enumerate() {
-                    let bar =
-                        egui::Rect::from_min_max(egui::pos2(*x, top), egui::pos2(x + 9.0, bottom));
-                    let peak = if i == 0 { level.0 } else { level.1 };
-                    let hold = if i == 0 {
-                        meter.peak_hold.0
-                    } else {
-                        meter.peak_hold.1
-                    };
-                    let clip = if i == 0 {
-                        &mut meter.clip.0
-                    } else {
-                        &mut meter.clip.1
-                    };
-                    gui_parity::draw_meter(
-                        ui,
-                        bar,
-                        gui_parity::meter_db(peak),
-                        gui_parity::meter_db(hold),
-                        clip,
-                    );
-                }
-                let painter = ui.painter_at(rect);
-                let text_col = gui_theme::palette().text;
-                for db in [
-                    3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57,
-                ] {
-                    let y = top + (bottom - top) * (db as f32 / 60.0);
-                    painter.text(
-                        egui::pos2(rect.left() + 52.0, y - 4.0),
-                        egui::Align2::CENTER_TOP,
-                        format!("-{db}"),
-                        egui::FontId::proportional(8.0),
-                        text_col,
-                    );
-                }
-                painter.text(
-                    egui::pos2(rect.center().x, rect.top()),
-                    egui::Align2::CENTER_TOP,
-                    db_label(*volume),
-                    egui::FontId::proportional(9.0),
-                    text_col,
-                );
-                let mut fader_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + 8.0, top),
-                            egui::pos2(rect.left() + 28.0, bottom),
-                        ))
-                        .layout(egui::Layout::top_down(egui::Align::Center)),
-                );
-                fader_ui.spacing_mut().slider_width = meter_h - 16.0;
-                let mut pos = volume_to_fader_pos(*volume);
-                let resp = fader_ui.add(
-                    egui::Slider::new(&mut pos, 0.0..=1.0)
-                        .vertical()
-                        .show_value(false),
-                );
-                if resp.double_clicked() {
-                    *volume = 1.0;
-                } else if resp.changed() {
-                    *volume = fader_pos_to_volume(pos);
-                }
-                resp.on_hover_text(format!("{} dB (double-click = 0 dB)", db_label(*volume)));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(86.0, h), egui::Sense::hover());
+        let pal = gui_theme::palette();
+        let ink = pal.text;
+        let painter = ui.painter_at(rect);
+        let x0 = rect.left();
+        let y0 = rect.top();
+        // Name band: chip + name.
+        let chip =
+            egui::Rect::from_min_size(egui::pos2(x0 + 12.0, y0 + 2.0), egui::vec2(22.0, 18.0));
+        painter.rect_filled(chip, 0.0, egui::Color32::from_rgb(143, 148, 170));
+        painter.rect_stroke(
+            chip,
+            0.0,
+            egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(100))),
+            egui::StrokeKind::Inside,
+        );
+        let chip_glyph = if name == "Master" {
+            ph::SPEAKER_HIGH.to_string()
+        } else {
+            name.chars().next().unwrap_or('?').to_string()
+        };
+        painter.text(
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
+            chip_glyph,
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+        let band =
+            egui::Rect::from_min_size(egui::pos2(x0 + 36.0, y0 + 2.0), egui::vec2(48.0, 18.0));
+        if name == "Master" {
+            painter.rect_filled(band, 0.0, pal.selection_soft);
+        }
+        let short_name: String = if name.chars().count() > 8 {
+            format!("{}…", name.chars().take(7).collect::<String>())
+        } else {
+            name.to_string()
+        };
+        painter.text(
+            egui::pos2(x0 + 38.0, y0 + 5.0),
+            egui::Align2::LEFT_TOP,
+            short_name,
+            egui::FontId::proportional(11.0),
+            ink,
+        );
+        let name_rect = egui::Rect::from_min_max(
+            egui::pos2(x0 + 12.0, y0 + 2.0),
+            egui::pos2(x0 + 84.0, y0 + 20.0),
+        );
+        let secondary = ui
+            .interact(
+                name_rect,
+                ui.id().with(("mixer-name", name)),
+                egui::Sense::click(),
+            )
+            .on_hover_text(name)
+            .secondary_clicked();
+        // Link / mute / solo row, baselines shared by every strip.
+        painter.text(
+            egui::pos2(x0 + 19.0, y0 + 30.0),
+            egui::Align2::CENTER_CENTER,
+            ph::LINK_SIMPLE_HORIZONTAL,
+            egui::FontId::proportional(12.0),
+            ink,
+        );
+        let mute_rect =
+            egui::Rect::from_min_size(egui::pos2(x0 + 36.0, y0 + 22.0), egui::vec2(16.0, 16.0));
+        if *muted {
+            painter.rect_filled(mute_rect, 0.0, pal.sunken);
+        }
+        painter.text(
+            mute_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            ph::SPEAKER_X,
+            egui::FontId::proportional(13.0),
+            if *muted {
+                egui::Color32::from_rgb(200, 170, 0)
+            } else {
+                ink
             },
+        );
+        if ui
+            .interact(
+                mute_rect,
+                ui.id().with(("mixer-mute", name)),
+                egui::Sense::click(),
+            )
+            .on_hover_text("Mute (Z)")
+            .clicked()
+        {
+            *muted = !*muted;
+        }
+        let solo_rect =
+            egui::Rect::from_min_size(egui::pos2(x0 + 58.0, y0 + 22.0), egui::vec2(12.0, 16.0));
+        if *solo {
+            painter.rect_filled(solo_rect, 0.0, pal.sunken);
+        }
+        painter.text(
+            solo_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "!",
+            egui::FontId::proportional(12.0),
+            if *solo {
+                egui::Color32::from_rgb(204, 51, 255)
+            } else {
+                ink
+            },
+        );
+        if ui
+            .interact(
+                solo_rect,
+                ui.id().with(("mixer-solo", name)),
+                egui::Sense::click(),
+            )
+            .on_hover_text("Solo (X)")
+            .clicked()
+        {
+            *solo = !*solo;
+        }
+        // Reserved pan row (blank on Preview/bus/Master): keeps the
+        // meter/fader tops on one baseline across all strips.
+        if let Some(pan) = pan {
+            painter.text(
+                egui::pos2(x0 + 12.0, y0 + 40.0),
+                egui::Align2::LEFT_TOP,
+                "Pan",
+                egui::FontId::proportional(9.0),
+                ink,
+            );
+            let gl = x0 + 34.0;
+            let gr = x0 + 82.0;
+            painter.line_segment(
+                [egui::pos2(gl, y0 + 46.0), egui::pos2(gr, y0 + 46.0)],
+                egui::Stroke::new(3.0_f32, gui_theme::remap(egui::Color32::from_gray(208))),
+            );
+            let thumb = egui::Rect::from_center_size(
+                egui::pos2(gl + (*pan + 1.0) / 2.0 * (gr - gl), y0 + 46.0),
+                egui::vec2(6.0, 10.0),
+            );
+            painter.rect_filled(thumb, 0.0, pal.face);
+            painter.rect_stroke(
+                thumb,
+                0.0,
+                egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(100))),
+                egui::StrokeKind::Inside,
+            );
+            let resp = ui
+                .interact(
+                    egui::Rect::from_min_max(
+                        egui::pos2(gl - 3.0, y0 + 40.0),
+                        egui::pos2(gr + 3.0, y0 + 52.0),
+                    ),
+                    ui.id().with(("mixer-pan", name)),
+                    egui::Sense::click_and_drag(),
+                )
+                .on_hover_text("Pan (double-click centres)");
+            if resp.double_clicked() {
+                *pan = 0.0;
+            } else if resp.dragged() || resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    *pan =
+                        (((pos.x - gl) / (gr - gl)).clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                }
+            }
+        }
+        // Meters + fader share top/bottom guides on every strip.
+        let meter_top = y0 + 68.0;
+        let meter_bottom = (rect.bottom() - 18.0).max(meter_top + 70.0);
+        for cx in [x0 + 51.5, x0 + 81.5] {
+            painter.text(
+                egui::pos2(cx, y0 + 54.0),
+                egui::Align2::CENTER_TOP,
+                "-Inf.",
+                egui::FontId::proportional(9.0),
+                ink,
+            );
+        }
+        for (i, mx) in [x0 + 47.0, x0 + 77.0].iter().enumerate() {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(*mx, meter_top),
+                egui::pos2(mx + 9.0, meter_bottom),
+            );
+            let peak = if i == 0 { level.0 } else { level.1 };
+            let hold = if i == 0 {
+                meter.peak_hold.0
+            } else {
+                meter.peak_hold.1
+            };
+            let clip = if i == 0 {
+                &mut meter.clip.0
+            } else {
+                &mut meter.clip.1
+            };
+            gui_parity::draw_meter(
+                ui,
+                bar,
+                gui_parity::meter_db(peak),
+                gui_parity::meter_db(hold),
+                clip,
+            );
+        }
+        // Scale: +3 at the bar top (below the 13px clip box) to
+        // -57 at the bottom; numbers carry no minus in the
+        // reference, with ticks against both meters.
+        let bar_top = meter_top + 13.0;
+        let bar_h = meter_bottom - bar_top;
+        for db in [
+            3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57,
+        ] {
+            let y = bar_top + bar_h * (db as f32 + 3.0) / 60.0;
+            let tick = egui::Stroke::new(1.0_f32, ink);
+            painter.line_segment([egui::pos2(x0 + 56.0, y), egui::pos2(x0 + 58.0, y)], tick);
+            painter.line_segment([egui::pos2(x0 + 74.0, y), egui::pos2(x0 + 76.0, y)], tick);
+            painter.text(
+                egui::pos2(x0 + 60.0, y - 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("{db}"),
+                egui::FontId::proportional(8.0),
+                ink,
+            );
+        }
+        // Fader: groove inset from the meter guides, 21x18 thumb
+        // split by a centre line, as captured.
+        let fader_top = meter_top + 9.0;
+        let fader_bottom = meter_bottom - 14.0;
+        painter.line_segment(
+            [
+                egui::pos2(x0 + 27.0, fader_top),
+                egui::pos2(x0 + 27.0, fader_bottom),
+            ],
+            egui::Stroke::new(3.0_f32, gui_theme::remap(egui::Color32::from_gray(192))),
+        );
+        let pos = volume_to_fader_pos(*volume);
+        let thumb = egui::Rect::from_center_size(
+            egui::pos2(x0 + 27.0, fader_bottom - pos * (fader_bottom - fader_top)),
+            egui::vec2(21.0, 18.0),
+        );
+        painter.rect_filled(thumb, 0.0, pal.face);
+        painter.rect_stroke(
+            thumb,
+            0.0,
+            egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(100))),
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(thumb.center().x, thumb.top() + 1.0),
+                egui::pos2(thumb.center().x, thumb.bottom() - 1.0),
+            ],
+            egui::Stroke::new(1.0_f32, gui_theme::remap(egui::Color32::from_gray(160))),
+        );
+        let resp = ui
+            .interact(
+                egui::Rect::from_min_max(
+                    egui::pos2(x0 + 12.0, fader_top - 9.0),
+                    egui::pos2(x0 + 42.0, fader_bottom + 9.0),
+                ),
+                ui.id().with(("mixer-fader", name)),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_text(format!("{} dB (double-click = 0 dB)", db_label(*volume)));
+        if resp.double_clicked() {
+            *volume = 1.0;
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let f = ((fader_bottom - p.y) / (fader_bottom - fader_top)).clamp(0.0, 1.0);
+                *volume = fader_pos_to_volume(f);
+            }
+        }
+        // Bottom row: lock under the fader, dB value under each meter.
+        painter.text(
+            egui::pos2(x0 + 27.0, meter_bottom + 3.0),
+            egui::Align2::CENTER_TOP,
+            ph::LOCK_SIMPLE,
+            egui::FontId::proportional(10.0),
+            ink,
+        );
+        for cx in [x0 + 51.5, x0 + 81.5] {
+            painter.text(
+                egui::pos2(cx, meter_bottom + 3.0),
+                egui::Align2::CENTER_TOP,
+                db_label(*volume),
+                egui::FontId::proportional(9.0),
+                ink,
+            );
+        }
+        painter.line_segment(
+            [
+                egui::pos2(rect.right() - 0.5, y0 + 2.0),
+                egui::pos2(rect.right() - 0.5, rect.bottom() - 2.0),
+            ],
+            egui::Stroke::new(1.0_f32, pal.separator),
         );
         secondary
     }
@@ -11301,7 +11584,15 @@ impl AlkaliApp {
                 .help(false)
                 .show(ctx, |ui| {
                     gui_dialogs::style_dialog_ui(ui);
-                    ui.heading("Alkali");
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                        gui_brand::draw_logo(&ui.painter_at(rect), rect, gui_theme::is_dark());
+                        ui.vertical(|ui| {
+                            ui.heading("ALKALI");
+                            ui.label("loop-based music studio");
+                        });
+                    });
                     ui.label("Loop-based multitrack audio editor.");
                     ui.label(format!("{} tracks, {:.1} BPM", self.tracks.len(), self.bpm));
                     if ui.button("OK").clicked() {
@@ -11504,17 +11795,10 @@ impl AlkaliApp {
             .resize(self.tracks.len(), gui_parity::MeterState::default());
         self.track_peaks.resize(self.tracks.len(), (0.0, 0.0));
         self.bus_peaks.resize(bus_idx.len(), (0.0, 0.0));
+        // Reference Mixer dock is ~210px wide regardless of strip
+        // count; strips scroll horizontally inside it.
         let mixer_w = if self.show_mixer {
-            // Preview + Master + one strip per bus/track, so strips
-            // are not clipped at the right edge.
-            let strips = 2
-                + bus_idx.len()
-                + self
-                    .tracks
-                    .iter()
-                    .filter(|t| t.kind != "bus" && t.kind != "video")
-                    .count();
-            (strips as f32 * 76.0 + 8.0).clamp(220.0, (avail.x * 0.45).max(220.0))
+            212.0f32.min(avail.x * 0.6)
         } else {
             0.0
         };
@@ -11591,33 +11875,44 @@ impl AlkaliApp {
                     egui::vec2(mixer_w, avail.y),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let strip_count = 2 + bus_idx.len();
+                        let strip_count = 2
+                            + bus_idx.len()
+                            + self
+                                .tracks
+                                .iter()
+                                .filter(|t| t.kind != "bus" && t.kind != "video")
+                                .count();
                         let header = ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             if tool_btn(ui, ph::X, "Hide Mixer (Alt+3)", false, true, 14.0) {
                                 self.show_mixer = false;
                             }
-                            let _ = strip_count;
-                            ui.label(egui::RichText::new("Mixer").strong().size(11.0))
-                                .on_hover_text("Preview, track, bus and Master strips");
-                            ui.add_space(8.0);
-                            if tool_btn(ui, ph::FADERS, "Track properties", false, true, 18.0) {
+                            ui.label(
+                                egui::RichText::new(format!("Mixer: {strip_count}"))
+                                    .strong()
+                                    .size(12.0),
+                            )
+                            .on_hover_text("Preview, track, bus and Master strips");
+                            ui.separator();
+                            if tool_btn(ui, ph::FADERS, "Track properties", false, true, 21.0) {
                                 self.act(&ui.ctx().clone(), "window.track_props");
                             }
-                            if tool_btn(ui, ph::SPEAKER_HIGH, "Surround panner", false, true, 18.0)
+                            if tool_btn(ui, ph::SPEAKER_HIGH, "Surround panner", false, true, 21.0)
                             {
                                 self.act(&ui.ctx().clone(), "window.surround");
                             }
-                            if tool_btn(ui, ph::PIANO_KEYS, "Soft synth", false, true, 18.0) {
+                            if tool_btn(ui, ph::PIANO_KEYS, "Soft synth", false, true, 21.0) {
                                 self.act(&ui.ctx().clone(), "window.synth");
                             }
-                            if tool_btn(ui, ph::CHART_BAR, "Analysis / meters", false, true, 18.0) {
+                            if tool_btn(ui, ph::CHART_BAR, "Analysis / meters", false, true, 21.0) {
                                 self.show_analysis = !self.show_analysis;
                             }
                         });
-                        let scroll_alloc = ui.spacing().scroll.allocated_width();
+                        ui.add_space(6.0);
+                        // Reserve the horizontal scrollbar's 14px so
+                        // strips end above it, not under the status bar.
                         let body_h =
-                            (avail.y - header.response.rect.height() - scroll_alloc).max(120.0);
+                            (avail.y - header.response.rect.height() - 6.0 - 14.0).max(120.0);
                         egui::ScrollArea::horizontal()
                             .id_salt("mixer-strips")
                             .scroll_bar_visibility(
@@ -11625,7 +11920,7 @@ impl AlkaliApp {
                             )
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.set_min_height(body_h);
                                     let mut ctx_at: Option<(usize, egui::Pos2)> = None;
                                     if Self::mixer_strip_ui(
@@ -11770,7 +12065,7 @@ impl AlkaliApp {
         let combo_w = (avail.x - 16.0 - 7.0 * (btn_w + 2.0)).max(200.0);
         let combo = egui::Rect::from_min_size(
             egui::pos2(rect.left() + 16.0, rect.top()),
-            egui::vec2(combo_w, 23.0),
+            egui::vec2(combo_w, 20.0),
         );
         sunken(&painter, combo, pane_fill);
         let folder_name = std::path::Path::new(&self.explorer_dir)
@@ -11800,7 +12095,7 @@ impl AlkaliApp {
             egui::StrokeKind::Inside,
         );
         painter.text(
-            egui::pos2(combo.left() + 22.0, combo.top() + 5.0),
+            egui::pos2(combo.left() + 22.0, combo.top() + 4.0),
             egui::Align2::LEFT_TOP,
             &folder_name,
             egui::FontId::proportional(11.0),
@@ -11988,7 +12283,7 @@ impl AlkaliApp {
         }
         // --- Panes ---
         let panes_top = rect.top() + 28.0;
-        let info_h = 18.0;
+        let info_h = 12.0;
         let panes_h = (avail.y - 28.0 - info_h - 2.0).max(60.0);
         let tree_rect = egui::Rect::from_min_size(
             egui::pos2(rect.left() + 16.0, panes_top),
@@ -12003,7 +12298,7 @@ impl AlkaliApp {
         );
         sunken(&painter, tree_rect, pane_fill);
         sunken(&painter, file_rect, pane_fill);
-        let row_h = 16.0;
+        let row_h = 17.0;
         // Folder tree: roots with +/- boxes and dotted connectors;
         // the current folder's subfolders nest under it.
         let roots = gui_parity::explorer_roots();
@@ -13160,36 +13455,81 @@ impl eframe::App for AlkaliApp {
                 ctx.request_repaint();
             }
         }
-        let panel_frame = egui::Frame::new()
+        // Panel sizes include the reference 2px separator gaps
+        // between regions (menu 18 + gap, toolbar 25, transport
+        // 52, dock 408, status 21), so every region boundary lands
+        // on its measured guide at 1920x1033.
+        let top_frame = egui::Frame::new()
             .fill(gui_theme::palette().face)
-            .inner_margin(egui::Margin::symmetric(4, 0));
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 4,
+                top: 0,
+                bottom: 2,
+            });
         egui::Panel::top("menu")
-            .exact_size(18.0)
-            .frame(panel_frame)
+            .exact_size(20.0)
+            .frame(top_frame)
             .show_inside(root_ui, |ui| self.menu_bar_ui(ui, ctx));
         if self.show_toolbar {
             egui::Panel::top("toolbar")
-                .exact_size(25.0)
-                .frame(panel_frame)
+                .exact_size(27.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(gui_theme::palette().face)
+                        .inner_margin(egui::Margin {
+                            left: 8,
+                            right: 4,
+                            top: 2,
+                            bottom: 0,
+                        }),
+                )
                 .show_inside(root_ui, |ui| self.toolbar_ui(ui, ctx));
         }
         // Bottom panels are added outermost-first: status, dock, transport.
         if self.show_status_bar {
             egui::Panel::bottom("status")
-                .exact_size(21.0)
-                .frame(panel_frame)
+                .exact_size(23.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(gui_theme::palette().face)
+                        .inner_margin(egui::Margin {
+                            left: 4,
+                            right: 4,
+                            top: 3,
+                            bottom: 0,
+                        }),
+                )
                 .show_inside(root_ui, |ui| self.status_bar_ui(ui));
         }
         if self.show_explorer || self.show_mixer {
             egui::Panel::bottom("dock")
                 .resizable(true)
-                .default_size(408.0)
-                .frame(panel_frame)
+                .default_size(409.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(gui_theme::palette().face)
+                        .inner_margin(egui::Margin {
+                            left: 4,
+                            right: 4,
+                            top: 2,
+                            bottom: 0,
+                        }),
+                )
                 .show_inside(root_ui, |ui| self.dock_ui(ui));
         }
         egui::Panel::bottom("transport-strip")
-            .exact_size(52.0)
-            .frame(panel_frame)
+            .exact_size(53.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(gui_theme::palette().face)
+                    .inner_margin(egui::Margin {
+                        left: 4,
+                        right: 4,
+                        top: 1,
+                        bottom: 0,
+                    }),
+            )
             .show_inside(root_ui, |ui| self.transport_strip_ui(ui, ctx));
         self.dialogs_ui(ctx);
         self.marker_prompt_ui(ctx);
@@ -13980,7 +14320,7 @@ impl eframe::App for AlkaliApp {
                 let (rect, _resp) = ui.allocate_exact_size(avail, egui::Sense::hover());
                 let painter = ui.painter_at(rect);
                 let grid_x = rect.left() + header_w;
-                let readout_h = 36.0f32;
+                let readout_h = 38.0f32;
                 let grid_y = rect.top() + readout_h;
                 let master_h = 46.0f32;
                 let master_y = (rect.bottom() - master_h).max(grid_y + tracks_h);
@@ -13997,7 +14337,7 @@ impl eframe::App for AlkaliApp {
                     panel_bg,
                 );
                 painter.text(
-                    egui::pos2(rect.left() + 10.0, rect.top() + 6.0),
+                    egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
                     egui::Align2::LEFT_TOP,
                     fmt_time(secs),
                     bold_font(20.0),
@@ -14045,7 +14385,7 @@ impl eframe::App for AlkaliApp {
                     }
                 } else {
                     painter.text(
-                        egui::pos2(rect.left() + 172.0, rect.top() + 8.0),
+                        egui::pos2(rect.left() + 172.0, rect.top() + 10.0),
                         egui::Align2::LEFT_TOP,
                         if self.show_timecode {
                             self.ruler_readout_c(beat)
@@ -14057,13 +14397,16 @@ impl eframe::App for AlkaliApp {
                     );
                 }
                 // Ruler background: loop/marker bar 9px + beat ruler 16px.
+                // Loop bar 9px at readout+11, beat ruler 17px below
+                // it, 1px divider, then track rows (reference guides
+                // relative to the readout band top).
                 let loop_bar = egui::Rect::from_min_max(
-                    egui::pos2(grid_x, rect.top() + 4.0),
-                    egui::pos2(rect.right(), rect.top() + 13.0),
+                    egui::pos2(grid_x, rect.top() + 13.0),
+                    egui::pos2(rect.right(), rect.top() + 22.0),
                 );
                 let ruler = egui::Rect::from_min_max(
-                    egui::pos2(grid_x, rect.top() + 13.0),
-                    egui::pos2(rect.right(), rect.top() + 29.0),
+                    egui::pos2(grid_x, rect.top() + 22.0),
+                    egui::pos2(rect.right(), rect.top() + 37.0),
                 );
                 painter.rect_filled(loop_bar, 0.0, pal.ruler_bg);
                 painter.rect_filled(ruler, 0.0, pal.ruler_bg);
@@ -14478,7 +14821,7 @@ impl eframe::App for AlkaliApp {
                     }
                     // FX / bus selector / mute / solo cluster.
                     let fx_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 152.0, y + 3.0),
+                        egui::pos2(rect.left() + 158.0, y + 3.0),
                         egui::vec2(15.0, 15.0),
                     );
                     {
@@ -14510,8 +14853,8 @@ impl eframe::App for AlkaliApp {
                         }
                     }
                     let bus_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 172.0, y + 3.0),
-                        egui::vec2(20.0, 15.0),
+                        egui::pos2(rect.left() + 176.0, y + 3.0),
+                        egui::vec2(28.0, 15.0),
                     );
                     let bus_label = if track.kind == "midi" {
                         format!("{}{}", ph::PIANO_KEYS, track.midi_channel.max(0) + 1)
@@ -14597,7 +14940,7 @@ impl eframe::App for AlkaliApp {
                     }
                     // Mute (circle-slash, yellow when active).
                     let mute_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 198.0, y + 3.0),
+                        egui::pos2(rect.left() + 214.0, y + 3.0),
                         egui::vec2(15.0, 15.0),
                     );
                     painter.rect_filled(
@@ -14631,7 +14974,7 @@ impl eframe::App for AlkaliApp {
                     }
                     // Solo (!, magenta when active).
                     let solo_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 218.0, y + 3.0),
+                        egui::pos2(rect.left() + 234.0, y + 3.0),
                         egui::vec2(12.0, 15.0),
                     );
                     painter.rect_filled(
@@ -14663,32 +15006,38 @@ impl eframe::App for AlkaliApp {
                             if track.solo { "on" } else { "off" }
                         );
                     }
-                    // Second row: fader mode dropdown + readout + slider.
+                    // Second row: fader mode + readout + slider, at the
+                    // reference guides: caret x62, "Vol:" x78, readout
+                    // right-aligned to x154, groove x162..246 centred
+                    // on y+33, thumb 12x18.
                     if !collapsed {
                         let mode = self.fader_modes[ti];
-                        let mut mode_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(egui::Rect::from_min_size(
-                                    egui::pos2(rect.left() + 50.0, y + 24.0),
-                                    egui::vec2(46.0, 18.0),
-                                ))
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
                         let mode_label = ["Vol:", "Pan:", "Bus:"][mode as usize];
-                        mode_ui
-                            .menu_button(format!("{} {mode_label}", ph::CARET_DOWN), |ui| {
-                                for (m, label) in [(0u8, "Vol:"), (1, "Pan:"), (2, "Bus:")] {
-                                    if ui
-                                        .selectable_label(self.fader_modes[ti] == m, label)
-                                        .clicked()
-                                    {
-                                        self.fader_modes[ti] = m;
-                                        ui.close();
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Multipurpose fader mode");
+                        painter.text(
+                            egui::pos2(rect.left() + 62.0, y + 27.0),
+                            egui::Align2::LEFT_TOP,
+                            ph::CARET_DOWN,
+                            egui::FontId::proportional(9.0),
+                            ink,
+                        );
+                        painter.text(
+                            egui::pos2(rect.left() + 78.0, y + 26.0),
+                            egui::Align2::LEFT_TOP,
+                            mode_label,
+                            egui::FontId::proportional(11.0),
+                            ink,
+                        );
+                        let mode_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + 58.0, y + 24.0),
+                            egui::vec2(46.0, 18.0),
+                        );
+                        if ui
+                            .interact(mode_rect, ui.id().with(("fmode", ti)), egui::Sense::click())
+                            .on_hover_text("Multipurpose fader mode (click to cycle Vol/Pan/Bus)")
+                            .clicked()
+                        {
+                            self.fader_modes[ti] = (mode + 1) % 3;
+                        }
                         let readout = match mode {
                             1 => format!(
                                 "{:.0}",
@@ -14704,79 +15053,105 @@ impl eframe::App for AlkaliApp {
                             }
                         };
                         painter.text(
-                            egui::pos2(rect.left() + 100.0, y + 27.0),
-                            egui::Align2::LEFT_TOP,
+                            egui::pos2(rect.left() + 154.0, y + 26.0),
+                            egui::Align2::RIGHT_TOP,
                             readout,
                             egui::FontId::proportional(11.0),
                             ink,
                         );
+                        // Groove + thumb, custom-drawn so the thumb
+                        // centre lands on the measured taper position.
+                        let groove_l = rect.left() + 162.0;
+                        let groove_r = rect.left() + 246.0;
+                        let frac = match mode {
+                            1 => (env_at(&track.pan_env, self.cursor_beat, 0.0) + 1.0) / 2.0,
+                            2 => track.bus_send.clamp(0.0, 1.0),
+                            _ => volume_to_fader_pos(track.volume),
+                        };
                         painter.line_segment(
                             [
-                                egui::pos2(rect.left() + 150.0, y + 33.0),
-                                egui::pos2(rect.left() + 246.0, y + 33.0),
+                                egui::pos2(groove_l, y + 33.0),
+                                egui::pos2(groove_r, y + 33.0),
                             ],
                             egui::Stroke::new(
                                 4.0_f32,
                                 gui_theme::remap(egui::Color32::from_rgb(208, 208, 208)),
                             ),
                         );
-                        let mut slider_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(egui::Rect::from_min_size(
-                                    egui::pos2(rect.left() + 148.0, y + 24.0),
-                                    egui::vec2(102.0, 18.0),
-                                ))
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        let thumb = egui::Rect::from_center_size(
+                            egui::pos2(groove_l + frac.clamp(0.0, 1.0) * (groove_r - groove_l), y + 33.0),
+                            egui::vec2(12.0, 18.0),
                         );
-                        slider_ui.spacing_mut().slider_width = 96.0;
-                        match mode {
-                            1 => {
-                                let mut pan = env_at(&track.pan_env, self.cursor_beat, 0.0);
-                                let old_pan = pan;
-                                let resp = slider_ui
-                                    .add(egui::Slider::new(&mut pan, -1.0..=1.0).show_value(false))
-                                    .on_hover_text("Pan — offsets the whole envelope, shape preserved");
-                                if resp.double_clicked() {
-                                    pan = 0.0;
-                                }
-                                if (pan - old_pan).abs() > f32::EPSILON {
-                                    let delta = pan - old_pan;
-                                    if track.pan_env.is_empty() {
-                                        track.pan_env = vec![
-                                            EnvPoint::new(0.0, pan),
-                                            EnvPoint::new(total_beats, pan),
-                                        ];
-                                    } else {
-                                        for pt in &mut track.pan_env {
-                                            pt.1 = (pt.1 + delta).clamp(-1.0, 1.0);
-                                        }
+                        painter.rect_filled(thumb, 0.0, pal.face);
+                        painter.rect_stroke(
+                            thumb,
+                            0.0,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                gui_theme::remap(egui::Color32::from_gray(100)),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(thumb.center().x, thumb.top() + 1.0),
+                                egui::pos2(thumb.center().x, thumb.bottom() - 1.0),
+                            ],
+                            egui::Stroke::new(
+                                1.0_f32,
+                                gui_theme::remap(egui::Color32::from_gray(160)),
+                            ),
+                        );
+                        let slider_rect = egui::Rect::from_min_max(
+                            egui::pos2(groove_l - 6.0, y + 24.0),
+                            egui::pos2(groove_r + 6.0, y + 42.0),
+                        );
+                        let resp = ui
+                            .interact(
+                                slider_rect,
+                                ui.id().with(("hfader", ti)),
+                                egui::Sense::click_and_drag(),
+                            )
+                            .on_hover_text("Multipurpose fader");
+                        if resp.double_clicked() {
+                            match mode {
+                                1 => {
+                                    let old = env_at(&track.pan_env, self.cursor_beat, 0.0);
+                                    for pt in &mut track.pan_env {
+                                        pt.1 = (pt.1 - old).clamp(-1.0, 1.0);
                                     }
                                 }
+                                2 => track.bus_send = 1.0,
+                                _ => track.volume = 1.0,
                             }
-                            2 => {
-                                slider_ui
-                                    .add(
-                                        egui::Slider::new(&mut track.bus_send, 0.0..=1.0)
-                                            .show_value(false),
-                                    )
-                                    .on_hover_text("Multipurpose fader (bus send)");
-                            }
-                            _ => {
-                                // Tapered fader: -Inf..+12 dB, default
-                                // -6.0 dB (MIDI tracks 0). Double-click
-                                // resets to 0.0 dB as in the reference.
-                                let mut pos = volume_to_fader_pos(track.volume);
-                                let resp = slider_ui
-                                    .add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false))
-                                    .on_hover_text("Multipurpose fader");
-                                if resp.double_clicked() {
-                                    track.volume = 1.0;
-                                } else if resp.changed() {
-                                    track.volume = fader_pos_to_volume(pos);
+                        } else if resp.dragged() || resp.clicked() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let f = ((pos.x - groove_l) / (groove_r - groove_l))
+                                    .clamp(0.0, 1.0);
+                                match mode {
+                                    1 => {
+                                        let pan = f * 2.0 - 1.0;
+                                        let old =
+                                            env_at(&track.pan_env, self.cursor_beat, 0.0);
+                                        if track.pan_env.is_empty() {
+                                            track.pan_env = vec![
+                                                EnvPoint::new(0.0, pan),
+                                                EnvPoint::new(total_beats, pan),
+                                            ];
+                                        } else {
+                                            for pt in &mut track.pan_env {
+                                                pt.1 =
+                                                    (pt.1 + pan - old).clamp(-1.0, 1.0);
+                                            }
+                                        }
+                                    }
+                                    2 => track.bus_send = f,
+                                    _ => track.volume = fader_pos_to_volume(f),
                                 }
                             }
                         }
                     }
+
                     // --- Events: track-colour fill, white waveform
                     // (MIDI events stay white with coloured note marks) ---
                     for (ei, ev) in track.events.iter().enumerate() {
@@ -15103,7 +15478,7 @@ impl eframe::App for AlkaliApp {
                     ink,
                 );
                 let m_mute = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + 198.0, master_y + 3.0),
+                    egui::pos2(rect.left() + 214.0, master_y + 3.0),
                     egui::vec2(15.0, 15.0),
                 );
                 painter.rect_filled(
@@ -15134,7 +15509,7 @@ impl eframe::App for AlkaliApp {
                     self.master_muted = !self.master_muted;
                 }
                 let m_solo = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + 218.0, master_y + 3.0),
+                    egui::pos2(rect.left() + 234.0, master_y + 3.0),
                     egui::vec2(12.0, 15.0),
                 );
                 painter.rect_filled(
@@ -15800,6 +16175,7 @@ impl eframe::App for AlkaliApp {
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(gui_brand::window_icon())
             .with_inner_size([1600.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
             .with_maximized(true),
@@ -16145,7 +16521,7 @@ mod tests {
         assert_eq!(fader_pos_to_volume(0.0), 0.0);
         assert!((20.0 * fader_pos_to_volume(1.0).log10() - 12.0).abs() < 0.01);
         let pos = volume_to_fader_pos(10f32.powf(-6.0 / 20.0));
-        assert!((0.6..0.72).contains(&pos), "-6 dB pos {pos}");
+        assert!((0.28..0.36).contains(&pos), "-6 dB pos {pos}");
         for db in [-40.0f32, -20.0, -6.0, 0.0, 12.0] {
             let vol = 10f32.powf(db / 20.0);
             let back = fader_pos_to_volume(volume_to_fader_pos(vol));
