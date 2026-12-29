@@ -16,8 +16,9 @@ pub use devices::{
 pub use live::{LiveInstrument, LiveSynth};
 pub use recording::{RecordBuffer, Recorder, Take};
 pub use streaming::{
-    snapshot_slot, BlockMixer, ChainParams, FxChainState, MixBus, MixTrack, PitchShiftState,
-    RingDrainer, RingFiller, SnapshotMixer, SnapshotSlot, StreamingPlayer, TrackInsert,
+    snapshot_slot, BlockMixer, ChainParams, FxChainState, MeterSink, MixBus, MixTrack,
+    PitchShiftState, RingDrainer, RingFiller, SnapshotMixer, SnapshotSlot, StreamingPlayer,
+    TrackInsert,
 };
 
 pub struct Player {

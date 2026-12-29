@@ -13,6 +13,9 @@ use crate::fx::{FxParams, FxState};
 use crate::fx2::{Fx2Params, Fx2State};
 use crate::fx3::{Fx3Params, Fx3State};
 
+/// Shared peak accumulator for per-track and per-bus meters.
+pub type MeterSink = Arc<Mutex<Vec<(f32, f32)>>>;
+
 /// Combined per-track FX parameters (fx -> fx2 -> fx3, as in offline render).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChainParams {
@@ -314,6 +317,10 @@ pub struct BlockMixer {
     /// Overall insert latency the graph is compensating for; the
     /// metronome is delayed by this so clicks align with tracks.
     pub latency_frames: usize,
+    /// Shared peak sink for per-track and per-bus meters:
+    /// `[tracks..., buses...]`. Values accumulate until the GUI reads
+    /// them (the producer thread updates this, not the audio callback).
+    pub meter_sink: Option<MeterSink>,
     states: Vec<FxChainState>,
     conv_states: Vec<ConvState>,
     sidechain_envs: Vec<f32>,
@@ -372,6 +379,7 @@ impl BlockMixer {
             tempo_markers: Vec::new(),
             key_env: Vec::new(),
             latency_frames: 0,
+            meter_sink: None,
             states: Vec::new(),
             conv_states: Vec::new(),
             sidechain_envs: Vec::new(),
@@ -809,14 +817,19 @@ impl BlockMixer {
         }
 
         // 3. Sum tracks to master, legacy reverb bus and named buses.
+        let mut track_peaks = vec![(0.0f32, 0.0f32); self.tracks.len()];
         for (i, track) in self.tracks.iter().enumerate() {
             let audible = !track.mute && (!any_solo || track.solo);
             if !audible {
                 continue;
             }
+            let mut peak_l = 0.0f32;
+            let mut peak_r = 0.0f32;
             for f in 0..frames {
                 let l = self.track_bufs[i][f * 2];
                 let r = self.track_bufs[i][f * 2 + 1];
+                peak_l = peak_l.max(l.abs());
+                peak_r = peak_r.max(r.abs());
                 out[f * 2] += l;
                 out[f * 2 + 1] += r;
                 if track.bus_send != 0.0 {
@@ -832,17 +845,45 @@ impl BlockMixer {
                     }
                 }
             }
+            track_peaks[i] = (peak_l, peak_r);
         }
 
         // 4. Named buses: FX chain, then return gain, into master.
         //    Processed every block (even muted) for tails.
+        let mut bus_peaks = vec![(0.0f32, 0.0f32); self.buses.len()];
         for (i, bus) in self.buses.iter().enumerate() {
             self.bus_states[i].set_params(bus.fx);
             self.bus_states[i].process(&mut self.bus_bufs[i]);
             if !bus.mute && bus.gain != 0.0 {
+                let mut peak_l = 0.0f32;
+                let mut peak_r = 0.0f32;
                 for f in 0..frames {
-                    out[f * 2] += self.bus_bufs[i][f * 2] * bus.gain;
-                    out[f * 2 + 1] += self.bus_bufs[i][f * 2 + 1] * bus.gain;
+                    let l = self.bus_bufs[i][f * 2] * bus.gain;
+                    let r = self.bus_bufs[i][f * 2 + 1] * bus.gain;
+                    peak_l = peak_l.max(l.abs());
+                    peak_r = peak_r.max(r.abs());
+                    out[f * 2] += l;
+                    out[f * 2 + 1] += r;
+                }
+                bus_peaks[i] = (peak_l, peak_r);
+            }
+        }
+        if let Some(sink) = &self.meter_sink {
+            if let Ok(mut values) = sink.lock() {
+                let total = self.tracks.len() + self.buses.len();
+                if values.len() < total {
+                    values.resize(total, (0.0, 0.0));
+                } else {
+                    values.truncate(total);
+                }
+                for (i, (l, r)) in track_peaks.iter().enumerate() {
+                    values[i].0 = values[i].0.max(*l);
+                    values[i].1 = values[i].1.max(*r);
+                }
+                let offset = self.tracks.len();
+                for (i, (l, r)) in bus_peaks.iter().enumerate() {
+                    values[offset + i].0 = values[offset + i].0.max(*l);
+                    values[offset + i].1 = values[offset + i].1.max(*r);
                 }
             }
         }

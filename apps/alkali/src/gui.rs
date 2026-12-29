@@ -1540,6 +1540,9 @@ pub struct AlkaliApp {
     player_is_preview: bool,
     master_peak: (f32, f32),
     preview_peak: (f32, f32),
+    track_peaks: Vec<(f32, f32)>,
+    bus_peaks: Vec<(f32, f32)>,
+    play_meter_sink: Option<alkali_engine::MeterSink>,
     last_grid_w: f32,
     noise_profile: Option<Vec<f32>>,
     spec_lo: f32,
@@ -1971,6 +1974,9 @@ impl Default for AlkaliApp {
             player_is_preview: false,
             master_peak: (0.0, 0.0),
             preview_peak: (0.0, 0.0),
+            track_peaks: vec![],
+            bus_peaks: vec![],
+            play_meter_sink: None,
             last_grid_w: 1600.0,
             ext,
             dock_tab: DockTab::Explorer,
@@ -3041,7 +3047,11 @@ impl AlkaliApp {
         // with a short crossfade — no restart.
         let settings = self.ext.device.to_engine();
         let device_rate = alkali_engine::output_sample_rate(&settings).unwrap_or(SR);
-        let (mixer, plugin_note) = self.build_play_mixer(device_rate);
+        let meter_sink: alkali_engine::MeterSink =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut mixer, plugin_note) = self.build_play_mixer(device_rate);
+        mixer.meter_sink = Some(meter_sink.clone());
+        self.play_meter_sink = Some(meter_sink);
         let markers = self.play_markers.clone();
         let start_frame = (beat_to_seconds(&markers, self.bpm, start_beat) * device_rate as f64)
             .max(0.0) as usize;
@@ -3077,6 +3087,7 @@ impl AlkaliApp {
             }
             Err(e) => {
                 self.snapshot_slot = None;
+                self.play_meter_sink = None;
                 self.status = format!("Playback unavailable: {e}");
             }
         }
@@ -3109,7 +3120,8 @@ impl AlkaliApp {
             return;
         };
         let rate = self.play_device_rate;
-        let (mixer, note) = self.build_play_mixer(rate);
+        let (mut mixer, note) = self.build_play_mixer(rate);
+        mixer.meter_sink = self.play_meter_sink.clone();
         if let Ok(mut s) = slot.lock() {
             *s = Some(mixer);
         }
@@ -6271,6 +6283,14 @@ impl AlkaliApp {
         let decay = 0.82f32;
         self.master_peak = (self.master_peak.0 * decay, self.master_peak.1 * decay);
         self.preview_peak = (self.preview_peak.0 * decay, self.preview_peak.1 * decay);
+        for (l, r) in &mut self.track_peaks {
+            *l *= decay;
+            *r *= decay;
+        }
+        for (l, r) in &mut self.bus_peaks {
+            *l *= decay;
+            *r *= decay;
+        }
         if let Some(player) = &self.player {
             player.set_gain(if self.player_is_preview {
                 preview_gain
@@ -6286,6 +6306,27 @@ impl AlkaliApp {
             slot.0 = slot.0.max(l);
             slot.1 = slot.1.max(r);
             ctx.request_repaint();
+        }
+        if self.player.is_some() && !self.player_is_preview {
+            let values = self
+                .play_meter_sink
+                .as_ref()
+                .and_then(|sink| sink.lock().ok())
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default();
+            for (ti, slot) in self.track_peaks.iter_mut().enumerate() {
+                if let Some(&(l, r)) = values.get(ti) {
+                    slot.0 = slot.0.max(l);
+                    slot.1 = slot.1.max(r);
+                }
+            }
+            let bus_offset = self.tracks.len();
+            for (bi, slot) in self.bus_peaks.iter_mut().enumerate() {
+                if let Some(&(l, r)) = values.get(bus_offset + bi) {
+                    slot.0 = slot.0.max(l);
+                    slot.1 = slot.1.max(r);
+                }
+            }
         }
     }
 
@@ -9345,6 +9386,8 @@ impl AlkaliApp {
             .resize(bus_idx.len(), gui_parity::MeterState::default());
         self.track_meters
             .resize(self.tracks.len(), gui_parity::MeterState::default());
+        self.track_peaks.resize(self.tracks.len(), (0.0, 0.0));
+        self.bus_peaks.resize(bus_idx.len(), (0.0, 0.0));
         let mixer_w = if self.show_mixer { 190.0 } else { 0.0 };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -9435,17 +9478,9 @@ impl AlkaliApp {
                                         ));
                                     }
                                     for &ti in &track_idx {
-                                        let (name, level) = {
-                                            let tr = &self.tracks[ti];
-                                            let gain = if tr.muted { 0.0 } else { tr.volume };
-                                            (
-                                                tr.name.clone(),
-                                                (
-                                                    (self.master_peak.0 * gain).clamp(0.0, 1.5),
-                                                    (self.master_peak.1 * gain).clamp(0.0, 1.5),
-                                                ),
-                                            )
-                                        };
+                                        let name = self.tracks[ti].name.clone();
+                                        let level =
+                                            self.track_peaks.get(ti).copied().unwrap_or((0.0, 0.0));
                                         let tr = &mut self.tracks[ti];
                                         if Self::mixer_strip_ui(
                                             ui,
@@ -9466,17 +9501,9 @@ impl AlkaliApp {
                                         }
                                     }
                                     for (bi, &ti) in bus_idx.iter().enumerate() {
-                                        let (name, level) = {
-                                            let tr = &self.tracks[ti];
-                                            let gain = if tr.muted { 0.0 } else { tr.volume };
-                                            (
-                                                tr.name.clone(),
-                                                (
-                                                    (self.master_peak.0 * gain).clamp(0.0, 1.5),
-                                                    (self.master_peak.1 * gain).clamp(0.0, 1.5),
-                                                ),
-                                            )
-                                        };
+                                        let name = self.tracks[ti].name.clone();
+                                        let level =
+                                            self.bus_peaks.get(bi).copied().unwrap_or((0.0, 0.0));
                                         let tr = &mut self.tracks[ti];
                                         if Self::mixer_strip_ui(
                                             ui,

@@ -314,3 +314,24 @@ fn snapshot_adopt_carries_insert_instance() {
     next.process_block(&mut out, 128);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn meter_sink_reports_per_track_and_bus_peaks() {
+    use std::sync::Mutex;
+    let sr = 8_000;
+    let mut mixer = BlockMixer::new(sr);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    mixer.meter_sink = Some(sink.clone());
+    let bus = mixer.add_bus("Bus A", ChainParams::default(), 1.0);
+    let mut track = MixTrack::new(Arc::from(vec![0.25f32; 512 * 2].into_boxed_slice()));
+    track.gain = 1.0;
+    track.bus_sends = vec![(bus, 1.0)];
+    mixer.add_track(track);
+    let mut out = vec![0.0f32; 256 * 2];
+    mixer.process_block(&mut out, 0);
+    let peaks = std::mem::take(&mut *sink.lock().unwrap());
+    assert_eq!(peaks.len(), 2, "one track + one bus");
+    assert!((peaks[0].0 - 0.25).abs() < 0.02, "track L {}", peaks[0].0);
+    assert!((peaks[0].1 - 0.25).abs() < 0.02, "track R {}", peaks[0].1);
+    assert!(peaks[1].0 > 0.1, "bus L {}", peaks[1].0);
+}
