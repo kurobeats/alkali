@@ -710,25 +710,35 @@ impl AlkaliApp {
             self.ext.recovery_prompt = newer;
         }
         if self.ext.recovery_prompt {
-            egui::Window::new("Recover autosave?").show(ctx, |ui| {
-                ui.label("An autosave newer than the project file was found.");
-                ui.horizontal(|ui| {
-                    if ui.button("Restore autosave").clicked() {
-                        if let Ok(s) = std::fs::read_to_string("alkali-autosave.json") {
-                            self.request_action(super::PendingAction::Replace {
-                                json: s,
-                                path: String::new(),
-                                status: "Recovered autosave (unsaved)".into(),
-                            });
+            let mut open = true;
+            gui_dialogs::DialogWindow::new("Recover autosave?")
+                .open(&mut open)
+                .resizable(false)
+                .modal(true)
+                .default_width(360.0)
+                .help(false)
+                .show(ctx, |ui| {
+                    ui.label("An autosave newer than the project file was found.");
+                    ui.horizontal(|ui| {
+                        if gui_dialogs::dialog_button(ui, "Restore autosave").clicked() {
+                            if let Ok(s) = std::fs::read_to_string("alkali-autosave.json") {
+                                self.request_action(super::PendingAction::Replace {
+                                    json: s,
+                                    path: String::new(),
+                                    status: "Recovered autosave (unsaved)".into(),
+                                });
+                            }
+                            self.ext.recovery_prompt = false;
                         }
-                        self.ext.recovery_prompt = false;
-                    }
-                    if ui.button("Discard").clicked() {
-                        let _ = std::fs::remove_file("alkali-autosave.json");
-                        self.ext.recovery_prompt = false;
-                    }
+                        if gui_dialogs::dialog_button(ui, "Discard").clicked() {
+                            let _ = std::fs::remove_file("alkali-autosave.json");
+                            self.ext.recovery_prompt = false;
+                        }
+                    });
                 });
-            });
+            if !open {
+                self.ext.recovery_prompt = false;
+            }
         }
         if self.ext.show_beatmapper {
             // Legacy flag: open the real wizard for the current track.
@@ -739,7 +749,17 @@ impl AlkaliApp {
             }
         }
         if self.ext.show_recording {
-            egui::Window::new("Recording").show(ctx, |ui| self.recording_ui(ui));
+            let mut open = true;
+            gui_dialogs::DialogWindow::new("Recording")
+                .open(&mut open)
+                .default_pos([520.0, 160.0])
+                .default_size([460.0, 360.0])
+                .resizable(true)
+                .help(false)
+                .show(ctx, |ui| self.recording_ui(ui));
+            if !open {
+                self.ext.show_recording = false;
+            }
         }
     }
 

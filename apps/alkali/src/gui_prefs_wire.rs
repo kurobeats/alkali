@@ -520,12 +520,12 @@ impl AlkaliApp {
         } else {
             "Insert Marker"
         };
-        egui::Window::new(title)
+        gui_dialogs::DialogWindow::new(title)
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
-            .frame(gui_dialogs::dialog_frame())
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .modal(true)
+            .default_width(340.0)
+            .help(true)
             .show(ctx, |ui| {
                 gui_dialogs::style_dialog_ui(ui);
                 if let Some(prompt) = &mut self.wire.marker_prompt {

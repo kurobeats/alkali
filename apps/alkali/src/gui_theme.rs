@@ -132,7 +132,7 @@ pub fn palette() -> Palette {
         Palette {
             dark: false,
             face: rgb(240, 240, 240),
-            face_raised: rgb(240, 240, 240),
+            face_raised: rgb(243, 243, 243),
             sunken: Color32::WHITE,
             faint: rgb(232, 232, 232),
             text: Color32::BLACK,

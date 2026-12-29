@@ -404,6 +404,7 @@ pub(crate) fn dialog_title_bar(
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, palette().face_raised);
     painter.text(
         egui::pos2(rect.left() + 2.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -636,27 +637,133 @@ pub(crate) fn combo_plain(
 /// Start a dialog window with the classic frame. `modal` dialogs are
 /// centred and not movable; floating ones (event properties) can be
 /// dragged and keep their position.
+/// Classic Win32-style dialog shell: grey frame, left-aligned title bar
+/// with optional `?` help and `×` close buttons, and the caller's body
+/// below. Every dialog uses this so floating dialogs look like one
+/// consistent family of windows rather than mixed egui panels.
+pub(crate) struct DialogWindow<'a> {
+    title: &'a str,
+    open: Option<&'a mut bool>,
+    default_pos: Option<[f32; 2]>,
+    default_size: Option<[f32; 2]>,
+    width: Option<f32>,
+    resizable: bool,
+    modal: bool,
+    show_help: bool,
+}
+
+impl<'a> DialogWindow<'a> {
+    pub(crate) fn new(title: &'a str) -> Self {
+        Self {
+            title,
+            open: None,
+            default_pos: None,
+            default_size: None,
+            width: None,
+            resizable: false,
+            modal: false,
+            show_help: false,
+        }
+    }
+    pub(crate) fn open(mut self, open: &'a mut bool) -> Self {
+        self.open = Some(open);
+        self
+    }
+    pub(crate) fn default_pos(mut self, pos: [f32; 2]) -> Self {
+        self.default_pos = Some(pos);
+        self
+    }
+    pub(crate) fn default_size(mut self, size: [f32; 2]) -> Self {
+        self.default_size = Some(size);
+        self
+    }
+    pub(crate) fn default_width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+    pub(crate) fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+    pub(crate) fn modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
+        self
+    }
+    pub(crate) fn help(mut self, show_help: bool) -> Self {
+        self.show_help = show_help;
+        self
+    }
+    pub(crate) fn show<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<egui::InnerResponse<Option<R>>> {
+        let DialogWindow {
+            title,
+            open,
+            default_pos,
+            default_size,
+            width,
+            resizable,
+            modal,
+            show_help,
+        } = self;
+        let mut close_clicked = false;
+        let mut window = egui::Window::new(title)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(resizable)
+            .frame(dialog_frame());
+        if let Some(pos) = default_pos {
+            window = window.default_pos(pos);
+        }
+        if let Some(size) = default_size {
+            window = window.default_size(size);
+        }
+        if let Some(width) = width {
+            window = window
+                .default_width(width)
+                .min_width(width)
+                .max_width(width);
+        }
+        if modal {
+            window = window
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .movable(false)
+                .order(egui::Order::Foreground);
+        }
+        let resp = window.show(ctx, |ui| {
+            style_dialog_ui(ui);
+            if let Some(DialogTitleAction::Close) = dialog_title_bar(ui, title, show_help) {
+                close_clicked = true;
+            }
+            add_contents(ui)
+        });
+        if close_clicked {
+            if let Some(open) = open {
+                *open = false;
+            }
+        }
+        resp
+    }
+}
+
 fn dialog_window<'a>(
     title: &'a str,
     open: &'a mut bool,
     width: f32,
     modal: bool,
-) -> egui::Window<'a> {
-    let mut window = egui::Window::new(title)
+) -> DialogWindow<'a> {
+    let help = matches!(
+        title,
+        "Preferences" | "Render As" | "Record" | "Tempo/Key/Time Signature Change"
+    );
+    DialogWindow::new(title)
         .open(open)
-        .collapsible(false)
-        .resizable(false)
         .default_width(width)
-        .min_width(width)
-        .max_width(width)
-        .frame(dialog_frame());
-    if modal {
-        window = window
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .movable(false)
-            .order(egui::Order::Foreground);
-    }
-    window
+        .resizable(false)
+        .modal(modal)
+        .help(help)
 }
 
 /// Esc pressed this frame (modal dialogs own it: Cancel).

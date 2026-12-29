@@ -490,13 +490,12 @@ pub fn show_delete_confirm(
         state.open = false;
         return Some(ExplorerAction::Cancelled);
     }
-    egui::Window::new("Confirm File Delete")
+    super::gui_dialogs::DialogWindow::new("Confirm File Delete")
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .movable(false)
-        .frame(dialog_frame())
+        .modal(true)
+        .default_width(400.0)
+        .help(false)
         .show(ctx, |ui| {
             style_ui(ui);
             ui.set_min_width(380.0);
@@ -591,13 +590,12 @@ pub fn show_rename(ctx: &egui::Context, state: &mut RenameState) -> Option<Explo
         state.open = false;
         return Some(ExplorerAction::Cancelled);
     }
-    egui::Window::new("Rename")
+    super::gui_dialogs::DialogWindow::new("Rename")
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .movable(false)
-        .frame(dialog_frame())
+        .modal(true)
+        .default_width(400.0)
+        .help(false)
         .show(ctx, |ui| {
             style_ui(ui);
             ui.set_min_width(380.0);

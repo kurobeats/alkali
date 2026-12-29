@@ -9240,9 +9240,12 @@ impl AlkaliApp {
         }
         if self.show_publish_setup {
             let mut open = true;
-            egui::Window::new("Publish Setup")
+            gui_dialogs::DialogWindow::new("Publish Setup")
                 .open(&mut open)
                 .resizable(false)
+                .modal(true)
+                .default_width(360.0)
+                .help(true)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Title:");
@@ -9269,9 +9272,12 @@ impl AlkaliApp {
         }
         if self.show_fit_to_time {
             let mut open = true;
-            egui::Window::new("Fit to Time")
+            gui_dialogs::DialogWindow::new("Fit to Time")
                 .open(&mut open)
                 .resizable(false)
+                .modal(true)
+                .default_width(380.0)
+                .help(true)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Fit selected event to (beats):");
@@ -9306,9 +9312,12 @@ impl AlkaliApp {
         }
         if self.show_insert_time {
             let mut open = true;
-            egui::Window::new("Insert Time")
+            gui_dialogs::DialogWindow::new("Insert Time")
                 .open(&mut open)
                 .resizable(false)
+                .modal(true)
+                .default_width(380.0)
+                .help(true)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Insert at cursor (beats):");
@@ -9336,9 +9345,11 @@ impl AlkaliApp {
         }
         if self.show_help_contents {
             let mut open = true;
-            egui::Window::new("Contents and Index")
+            gui_dialogs::DialogWindow::new("Contents and Index")
                 .open(&mut open)
                 .default_size([420.0, 480.0])
+                .resizable(true)
+                .help(true)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (head, body) in [
@@ -9365,9 +9376,11 @@ impl AlkaliApp {
         }
         if self.show_shortcuts {
             let mut open = true;
-            egui::Window::new("Keyboard Shortcuts")
+            gui_dialogs::DialogWindow::new("Keyboard Shortcuts")
                 .open(&mut open)
                 .default_size([440.0, 520.0])
+                .resizable(true)
+                .help(true)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (id, label, ..) in KEY_ACTIONS {
@@ -9395,9 +9408,12 @@ impl AlkaliApp {
         }
         if self.show_customize_toolbar {
             let mut open = true;
-            egui::Window::new("Customize Toolbar")
+            gui_dialogs::DialogWindow::new("Customize Toolbar")
                 .open(&mut open)
                 .resizable(false)
+                .modal(true)
+                .default_width(320.0)
+                .help(true)
                 .show(ctx, |ui| {
                     for (i, label) in [
                         "File",
@@ -9426,9 +9442,12 @@ impl AlkaliApp {
         if let Some((ti, ei, mut text)) = self.env_set_to.clone() {
             let mut open = true;
             let mut done = false;
-            egui::Window::new("Set Envelope Point")
+            gui_dialogs::DialogWindow::new("Set Envelope Point")
                 .open(&mut open)
                 .resizable(false)
+                .modal(true)
+                .default_width(340.0)
+                .help(true)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Value (dB for volume, -1..1 for pan):");
@@ -9620,11 +9639,13 @@ impl AlkaliApp {
                 self.do_action(action, Some(ctx));
             } else {
                 let mut decision: Option<&str> = None;
-                egui::Window::new("Unsaved changes")
-                    .collapsible(false)
+                let mut open = true;
+                gui_dialogs::DialogWindow::new("Unsaved changes")
+                    .open(&mut open)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                    .order(egui::Order::Foreground)
+                    .modal(true)
+                    .default_width(330.0)
+                    .help(false)
                     .show(ctx, |ui| {
                         ui.label("The current project has unsaved changes.");
                         ui.horizontal(|ui| {
@@ -9639,6 +9660,9 @@ impl AlkaliApp {
                             }
                         });
                     });
+                if !open && decision.is_none() {
+                    decision = Some("cancel");
+                }
                 if gui_dialogs::esc_pressed(ctx) {
                     decision = Some("cancel");
                 } else if gui_dialogs::enter_pressed(ctx) {
@@ -9666,18 +9690,20 @@ impl AlkaliApp {
         }
         if let Some(message) = self.error_dialog.clone() {
             let mut close = false;
-            egui::Window::new("Alkali")
-                .collapsible(false)
+            let mut open = true;
+            gui_dialogs::DialogWindow::new("Alkali")
+                .open(&mut open)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .order(egui::Order::Foreground)
+                .modal(true)
+                .default_width(360.0)
+                .help(false)
                 .show(ctx, |ui| {
                     ui.label(&message);
                     if ui.button("OK").clicked() {
                         close = true;
                     }
                 });
-            if gui_dialogs::esc_pressed(ctx) || gui_dialogs::enter_pressed(ctx) {
+            if !open || gui_dialogs::esc_pressed(ctx) || gui_dialogs::enter_pressed(ctx) {
                 close = true;
             }
             if close {
@@ -9868,11 +9894,13 @@ impl AlkaliApp {
         if let Some(st) = self.render_overwrite.clone() {
             let name = st.file_name_with_extension();
             let mut decision: Option<bool> = None;
-            egui::Window::new("Overwrite file?")
-                .collapsible(false)
+            let mut open = true;
+            gui_dialogs::DialogWindow::new("Overwrite file?")
+                .open(&mut open)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .order(egui::Order::Foreground)
+                .modal(true)
+                .default_width(340.0)
+                .help(false)
                 .show(ctx, |ui| {
                     ui.label(format!("{name} already exists. Overwrite it?"));
                     ui.horizontal(|ui| {
@@ -9884,6 +9912,9 @@ impl AlkaliApp {
                         }
                     });
                 });
+            if !open && decision.is_none() {
+                decision = Some(false);
+            }
             if gui_dialogs::esc_pressed(ctx) {
                 decision = Some(false);
             }
@@ -11224,10 +11255,12 @@ impl AlkaliApp {
                 .unwrap_or_else(|| "(no MIDI input — keyboard entry works)".into());
             let mut open = true;
             let mut action = None;
-            egui::Window::new("MIDI Step Recording")
+            gui_dialogs::DialogWindow::new("MIDI Step Recording")
                 .open(&mut open)
                 .default_pos([560.0, 180.0])
                 .default_size([485.0, 410.0])
+                .resizable(true)
+                .help(true)
                 .show(ctx, |ui| {
                     gui_dialogs::style_dialog_ui(ui);
                     action = gui_piano_step::show_step_record(
@@ -11260,10 +11293,12 @@ impl AlkaliApp {
             if !close_splash {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
-            egui::Window::new("Alkali")
+            gui_dialogs::DialogWindow::new("Alkali")
                 .open(&mut open)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .modal(true)
+                .default_width(260.0)
+                .help(false)
                 .show(ctx, |ui| {
                     gui_dialogs::style_dialog_ui(ui);
                     ui.heading("Alkali");
@@ -13164,9 +13199,12 @@ impl eframe::App for AlkaliApp {
         // video / plug-in / track properties / surround / soft synth).
         if self.show_clip_editor {
             let mut open = true;
-            egui::Window::new("Chopper")
+            gui_dialogs::DialogWindow::new("Chopper")
                 .open(&mut open)
+                .default_pos([360.0, 120.0])
                 .default_size([760.0, 460.0])
+                .resizable(true)
+                .help(true)
                 .show(ctx, |ui| {
                     ui.push_id("chopper-window", |ui| {
                         self.chopper_ui(ui);
@@ -13210,31 +13248,40 @@ impl eframe::App for AlkaliApp {
         }
         if self.show_video {
             let mut open = true;
-            egui::Window::new("Video").open(&mut open).show(ctx, |ui| {
-                let videos: Vec<String> = self
-                    .tracks
-                    .iter()
-                    .filter(|t| t.kind == "video")
-                    .map(|t| format!("{} ({})", t.name, t.source))
-                    .collect();
-                if videos.is_empty() {
-                    ui.label("No video track. Add one from the Explorer (.mp4/.mov/.mkv).");
-                } else {
-                    for v in videos {
-                        ui.label(v);
+            gui_dialogs::DialogWindow::new("Video")
+                .open(&mut open)
+                .default_pos([620.0, 220.0])
+                .default_size([420.0, 300.0])
+                .resizable(true)
+                .help(true)
+                .show(ctx, |ui| {
+                    let videos: Vec<String> = self
+                        .tracks
+                        .iter()
+                        .filter(|t| t.kind == "video")
+                        .map(|t| format!("{} ({})", t.name, t.source))
+                        .collect();
+                    if videos.is_empty() {
+                        ui.label("No video track. Add one from the Explorer (.mp4/.mov/.mkv).");
+                    } else {
+                        for v in videos {
+                            ui.label(v);
+                        }
+                        ui.label(format!("Cursor beat {:.2}", self.cursor_beat));
                     }
-                    ui.label(format!("Cursor beat {:.2}", self.cursor_beat));
-                }
-            });
+                });
             if !open {
                 self.show_video = false;
             }
         }
         if self.show_plugin {
             let mut open = true;
-            egui::Window::new("Audio plug-in")
+            gui_dialogs::DialogWindow::new("Audio plug-in")
                 .open(&mut open)
+                .default_pos([560.0, 180.0])
                 .default_size([420.0, 300.0])
+                .resizable(true)
+                .help(true)
                 .show(ctx, |ui| {
                     if let Some(track) = self.tracks.get(self.current_track) {
                         ui.label(format!("Track: {}", track.name));
@@ -13312,9 +13359,11 @@ impl eframe::App for AlkaliApp {
         }
         if self.show_analysis {
             let mut open = true;
-            egui::Window::new("Analysis / restoration")
+            gui_dialogs::DialogWindow::new("Analysis / restoration")
                 .open(&mut open)
                 .default_size([560.0, 520.0])
+                .resizable(true)
+                .help(true)
                 .show(ctx, |ui| {
                     use alkali_audiofile::analysis;
                     let track_name = self
@@ -13532,7 +13581,12 @@ impl eframe::App for AlkaliApp {
         }
         if self.show_dock {
             let mut open = true;
-            egui::Window::new("Dock").open(&mut open).default_size([520.0, 300.0]).show(ctx, |ui| {
+            gui_dialogs::DialogWindow::new("Dock")
+                .open(&mut open)
+                .default_size([520.0, 300.0])
+                .resizable(true)
+                .help(false)
+                .show(ctx, |ui| {
                 struct Viewer<'a> { status: &'a str, tracks: usize, bpm: f64 }
                 impl egui_dock::TabViewer for Viewer<'_> {
                     type Tab = String;
