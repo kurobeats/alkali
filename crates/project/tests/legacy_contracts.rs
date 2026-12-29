@@ -997,3 +997,54 @@ fn referenced_media_dedupes_case_variants() {
         vec!["C:\\Loops\\Drums.WAV", "C:\\Loops\\BASS.MID"]
     );
 }
+
+#[test]
+fn legacy_project_path_routing_and_save_as_name() {
+    use alkali_project::{is_legacy_project_path, legacy_project_save_as_name};
+    for yes in [
+        "Hybrid.acd",
+        "Hybrid.acd.bak",
+        "Hybrid.ACD.BAK",
+        "/x/y.Acd",
+        "a.b.acd.bak",
+    ] {
+        assert!(is_legacy_project_path(yes), "{yes}");
+    }
+    for no in [
+        "Hybrid.bak",
+        "Hybrid.acd.txt",
+        "Hybrid.json",
+        ".acd",
+        ".acd.bak",
+        "acd",
+        "x.acdbak",
+    ] {
+        assert!(!is_legacy_project_path(no), "{no}");
+    }
+    assert_eq!(
+        legacy_project_save_as_name("Hybrid.acd.bak").as_deref(),
+        Some("Hybrid.acd.json")
+    );
+    assert_eq!(
+        legacy_project_save_as_name("/x/Hybrid.ACD.BAK").as_deref(),
+        Some("Hybrid.ACD.json")
+    );
+    assert_eq!(
+        legacy_project_save_as_name("Hybrid.acd").as_deref(),
+        Some("Hybrid.acd.json")
+    );
+    assert_eq!(legacy_project_save_as_name("Hybrid.bak"), None);
+}
+
+#[test]
+fn hybrid_renamed_acd_bak_parses_same() {
+    let dir = std::env::temp_dir().join(format!("alkali-bak-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bak = dir.join("Hybrid.acd.bak");
+    std::fs::write(&bak, fixture_bytes()).unwrap();
+    assert!(alkali_project::is_legacy_project_path(&bak));
+    let p = parse_legacy_project(&std::fs::read(&bak).unwrap()).expect("parse .acd.bak");
+    assert_eq!(p.tempo_bpm, 122.0);
+    assert_eq!(p.tracks.len(), 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}

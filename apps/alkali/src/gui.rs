@@ -1575,6 +1575,9 @@ pub struct AlkaliApp {
     key_major: bool,
     end_beat: f32,
     project_path: String,
+    /// Legacy file (.acd/.acd.bak) this project was opened from;
+    /// drives the Save-As default name. Empty otherwise.
+    legacy_source_path: String,
     window_title: String,
     event_clipboard: Option<Event>,
     tool: Tool,
@@ -1822,6 +1825,7 @@ impl Default for AlkaliApp {
             key_major: true,
             end_beat: TOTAL_BEATS,
             project_path: String::new(),
+            legacy_source_path: String::new(),
             window_title: "Alkali".into(),
             event_clipboard: None,
             tool: Tool::Draw,
@@ -4712,6 +4716,7 @@ impl AlkaliApp {
                     Ok(project) => {
                         self.apply_project(project);
                         self.project_path = path;
+                        self.legacy_source_path = String::new();
                         self.undo_stack.clear();
                         self.redo_stack.clear();
                         self.selected = None;
@@ -4746,6 +4751,7 @@ impl AlkaliApp {
         self.key_major = true;
         self.end_beat = TOTAL_BEATS;
         self.project_path = String::new();
+        self.legacy_source_path = String::new();
         self.selected = None;
         self.selected_events.clear();
         self.current_track = 0;
@@ -4834,18 +4840,48 @@ impl AlkaliApp {
     }
 
     fn save(&mut self) -> bool {
-        if self.project_path.is_empty() {
+        // Legacy projects (incl. .acd.bak backups) are never
+        // overwritten: Save always goes through Save As.
+        if self.project_path.is_empty()
+            || alkali_project::is_legacy_project_path(&self.project_path)
+        {
             return self.save_as_dialog();
         }
         let path = self.project_path.clone();
         self.save_to(&path)
     }
     fn save_as_dialog(&mut self) -> bool {
-        let Some(path) = rfd::FileDialog::new()
+        // Default name: current file, else the legacy source name
+        // with .bak stripped (+ .json), else the generic name.
+        let (default_name, default_dir) = if !self.project_path.is_empty()
+            && !alkali_project::is_legacy_project_path(&self.project_path)
+        {
+            let p = std::path::Path::new(&self.project_path);
+            (
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "alkali-project.json".into()),
+                p.parent().map(|d| d.to_path_buf()),
+            )
+        } else if let Some(name) =
+            alkali_project::legacy_project_save_as_name(&self.legacy_source_path)
+        {
+            (
+                name,
+                std::path::Path::new(&self.legacy_source_path)
+                    .parent()
+                    .map(|d| d.to_path_buf()),
+            )
+        } else {
+            ("alkali-project.json".into(), None)
+        };
+        let mut dialog = rfd::FileDialog::new()
             .add_filter("Alkali project", &["json"])
-            .set_file_name("alkali-project.json")
-            .save_file()
-        else {
+            .set_file_name(&default_name);
+        if let Some(dir) = default_dir.filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
             self.status = "Save cancelled".into();
             return false;
         };
@@ -4853,6 +4889,15 @@ impl AlkaliApp {
     }
     /// Atomic save; project_path only changes after a successful write.
     fn save_to(&mut self, path: &str) -> bool {
+        if alkali_project::is_legacy_project_path(path) {
+            // Alkali saves JSON; writing it over a legacy project
+            // or its .acd.bak backup would destroy the original.
+            self.status = format!("Refusing to overwrite legacy project {path}; save as .json");
+            self.error_dialog = Some(format!(
+                "{path} is a legacy project file. Alkali saves its own .json format, so choose a .json name instead of overwriting it."
+            ));
+            return false;
+        }
         self.capture_plugin_states();
         let project = self.project_state();
         let result = serde_json::to_string_pretty(&project)
@@ -4861,6 +4906,7 @@ impl AlkaliApp {
         match result {
             Ok(()) => {
                 self.project_path = path.to_string();
+                self.legacy_source_path = String::new();
                 self.saved_snapshot = self.snapshot();
                 self.ext.note_recent(path);
                 self.status = format!("Saved {path}");
@@ -4883,6 +4929,7 @@ impl AlkaliApp {
             Ok(project) => {
                 self.apply_project(project);
                 self.project_path = path.to_string();
+                self.legacy_source_path = String::new();
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.selected = None;
@@ -4910,7 +4957,7 @@ impl AlkaliApp {
     fn open_project_dialog_direct(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Alkali project", &["json"])
-            .add_filter("ACID project", &["acd"])
+            .add_filter("ACID project (.acd, .acd.bak)", &["acd", "bak"])
             .pick_file()
         else {
             return;
@@ -4921,7 +4968,7 @@ impl AlkaliApp {
         self.request_action(PendingAction::OpenPath(path));
     }
     fn open_project_path_direct(&mut self, path: String) {
-        if path.to_lowercase().ends_with(".acd") {
+        if alkali_project::is_legacy_project_path(&path) {
             self.load_legacy_project(&path, true);
         } else {
             self.load_from(&path);
@@ -5017,6 +5064,7 @@ impl AlkaliApp {
             // Untitled: first Ctrl+S asks where to save instead of
             // silently writing next to the legacy file.
             self.project_path = String::new();
+            self.legacy_source_path = path.to_string();
             self.ext.note_recent(path);
         } else {
             self.push_undo();
@@ -8229,6 +8277,10 @@ impl AlkaliApp {
     }
 
     fn preview_media(&mut self, path: &str) {
+        if alkali_project::is_legacy_project_path(path) {
+            self.status = "Legacy project: double-click to open".into();
+            return;
+        }
         match self.preview_samples(path) {
             Some(samples) => self.play_preview_samples(samples, false, "Previewing"),
             None => self.status = format!("Preview: cannot load {path}"),
@@ -8236,6 +8288,12 @@ impl AlkaliApp {
     }
 
     fn add_media_track(&mut self, path: &str) {
+        if alkali_project::is_legacy_project_path(path) {
+            // Explorer double-click / Enter on a legacy project
+            // opens it (with unsaved-changes confirm), not a track.
+            self.open_project_path(path.to_string());
+            return;
+        }
         let lower = path.to_lowercase();
         if lower.ends_with(".mid") || lower.ends_with(".midi") {
             self.add_media_as(path, "midi");
@@ -8499,6 +8557,10 @@ impl AlkaliApp {
     /// Add media dropped at a timeline position: onto an existing
     /// track row (event at snapped beat) or as a new track below.
     fn add_media_at(&mut self, path: &str, target: Option<(usize, f32)>) {
+        if alkali_project::is_legacy_project_path(path) {
+            self.open_project_path(path.to_string());
+            return;
+        }
         let Some((ti, beat)) = target else {
             self.add_media_track(path);
             return;
@@ -12586,15 +12648,24 @@ impl AlkaliApp {
             };
             let lower = path.to_lowercase();
             let is_midi = lower.ends_with(".mid") || lower.ends_with(".midi");
+            let is_legacy = alkali_project::is_legacy_project_path(path);
             let selected = self.explorer_selected.as_deref() == Some(path.as_str())
                 || self.explorer_multi.contains(path);
             // Small type icon: loop disc / MIDI keyboard.
             file_painter.text(
                 egui::pos2(file_rect.left() + 11.0, y + 8.0),
                 egui::Align2::CENTER_CENTER,
-                if is_midi { ph::PIANO_KEYS } else { ph::RECORD },
+                if is_legacy {
+                    ph::FILE
+                } else if is_midi {
+                    ph::PIANO_KEYS
+                } else {
+                    ph::RECORD
+                },
                 egui::FontId::proportional(12.0),
-                if is_midi {
+                if is_legacy {
+                    egui::Color32::from_rgb(90, 70, 150)
+                } else if is_midi {
                     egui::Color32::from_rgb(60, 100, 170)
                 } else {
                     egui::Color32::from_rgb(150, 60, 60)
@@ -12713,7 +12784,21 @@ impl AlkaliApp {
             .filter(|h| Some(h) != self.explorer_selected.as_ref())
             .or_else(|| self.explorer_selected.clone());
         if let Some(path) = info_path {
-            let info = if is_video_path(&path) {
+            let info = if alkali_project::is_legacy_project_path(&path) {
+                match std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| alkali_project::parse_legacy_project(&b))
+                {
+                    Some(proj) => format!(
+                        "Legacy project: {:.1} BPM, {}/{}, {} tracks (double-click to open)",
+                        proj.tempo_bpm,
+                        proj.time_sig_num,
+                        proj.time_sig_den,
+                        proj.tracks.len()
+                    ),
+                    None => "Legacy project (double-click to open)".to_string(),
+                }
+            } else if is_video_path(&path) {
                 "Video".to_string()
             } else if let Some(wav) = load_source(&path) {
                 describe(&wav)
@@ -14255,7 +14340,9 @@ impl eframe::App for AlkaliApp {
                         .timeline_rect
                         .map(|rect| rect.contains(pos))
                         .unwrap_or(true);
-                    if moved && over_timeline {
+                    if moved && over_timeline && alkali_project::is_legacy_project_path(&path) {
+                        self.open_project_path(path.clone());
+                    } else if moved && over_timeline {
                         self.ctx_menu = None;
                         // Remember drop track/beat for the choice handler.
                         if let Some(Some((ti, beat))) = self.drop_target_at(pos) {
@@ -17877,6 +17964,33 @@ mod tests {
         assert!(app.project_path.is_empty());
         assert!(app.is_dirty());
         assert!(app.status.starts_with("Imported "));
+    }
+
+    #[test]
+    fn legacy_acd_bak_opens_and_save_never_overwrites_backup() {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/hybrid/Hybrid.acd"
+        );
+        let bak = temp_path("Hybrid.ACD.BAK");
+        std::fs::copy(fixture, &bak).unwrap();
+        let before = std::fs::read(&bak).unwrap();
+        let mut app = AlkaliApp::default();
+        app.ext.recent_limit = 0;
+        app.open_project_path_direct(bak.to_string_lossy().into_owned());
+        assert_eq!(app.tracks.len(), 8);
+        assert!((app.bpm - 122.0).abs() < 1.0);
+        assert!(app.project_path.is_empty(), "untitled, Save asks");
+        assert_eq!(app.legacy_source_path, bak.to_string_lossy());
+        assert!(
+            alkali_project::legacy_project_save_as_name(&app.legacy_source_path)
+                .is_some_and(|n| n.ends_with("-Hybrid.ACD.json")),
+            "save-as name strips .bak"
+        );
+        // Even an explicit save_to the backup is refused, untouched.
+        assert!(!app.save_to(&bak.to_string_lossy()));
+        assert_eq!(std::fs::read(&bak).unwrap(), before);
+        let _ = std::fs::remove_file(&bak);
     }
 
     #[test]

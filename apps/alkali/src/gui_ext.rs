@@ -17,8 +17,9 @@ pub(crate) mod gui_full_c;
 pub(crate) fn is_explorer_media(path: &str) -> bool {
     let l = path.to_lowercase();
     is_video_path(path)
+        || alkali_project::is_legacy_project_path(path)
         || [
-            ".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".opus", ".mid", ".midi", ".acd",
+            ".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".opus", ".mid", ".midi",
         ]
         .iter()
         .any(|e| l.ends_with(e))
@@ -477,6 +478,7 @@ impl AlkaliApp {
         if ui.button("Open project...").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Alkali project", &["json"])
+                .add_filter("ACID project (.acd, .acd.bak)", &["acd", "bak"])
                 .pick_file()
             {
                 self.open_project_path(path.to_string_lossy().into_owned());
@@ -1614,11 +1616,22 @@ mod tests {
     #[test]
     fn explorer_media_extensions() {
         for p in [
-            "a.wav", "a.AIFF", "a.flac", "a.mp3", "a.ogg", "a.opus", "a.mid", "a.acd", "a.mp4",
+            "a.wav",
+            "a.AIFF",
+            "a.flac",
+            "a.mp3",
+            "a.ogg",
+            "a.opus",
+            "a.mid",
+            "a.acd",
+            "a.acd.bak",
+            "a.ACD.BAK",
+            "a.mp4",
         ] {
             assert!(is_explorer_media(p), "{p}");
         }
         assert!(!is_explorer_media("a.txt"));
+        assert!(!is_explorer_media("a.bak"));
     }
 
     #[test]

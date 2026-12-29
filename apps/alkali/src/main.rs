@@ -681,7 +681,7 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
     ))
 }
 
-const USAGE: &str = "Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]\n  alkali import-legacy <project-file>\n  alkali render-legacy <project-file> [out.wav]";
+const USAGE: &str = "Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav|project.acd|project.acd.bak>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]\n  alkali import-legacy <project.acd|project.acd.bak>\n  alkali render-legacy <project.acd|project.acd.bak> [out.wav]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -728,34 +728,44 @@ fn main() {
         }
         Some("info") => {
             if args.get(2).is_none() {
-                eprintln!("usage: alkali info <file.wav>");
+                eprintln!("usage: alkali info <file.wav|project.acd|project.acd.bak>");
                 std::process::exit(2);
             }
             let path = args.get(2).map(String::as_str).unwrap_or("");
-            match read_wav_file(path) {
-                Ok(wav) => {
-                    println!(
-                        "{path}: {} Hz, {} ch, {:.2}s",
-                        wav.sample_rate,
-                        wav.channels,
-                        wav.duration_seconds()
-                    );
-                    match &wav.loop_meta {
-                        Some(c) => println!(
-                            "loop metadata: {:?}, root {:?}, {} beats, {}/{}, {:.1} BPM",
-                            c.meta.track_type,
-                            c.meta.root_note,
-                            c.meta.beats,
-                            c.meta.meter_num,
-                            c.meta.meter_den,
-                            c.meta.tempo
-                        ),
-                        None => println!("no loop metadata (try: alkali beatmap {path})"),
+            if alkali_project::is_legacy_project_path(path) {
+                match import_legacy_report(path) {
+                    Ok((report, _)) => print!("{report}"),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
                     }
                 }
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    std::process::exit(1);
+            } else {
+                match read_wav_file(path) {
+                    Ok(wav) => {
+                        println!(
+                            "{path}: {} Hz, {} ch, {:.2}s",
+                            wav.sample_rate,
+                            wav.channels,
+                            wav.duration_seconds()
+                        );
+                        match &wav.loop_meta {
+                            Some(c) => println!(
+                                "loop metadata: {:?}, root {:?}, {} beats, {}/{}, {:.1} BPM",
+                                c.meta.track_type,
+                                c.meta.root_note,
+                                c.meta.beats,
+                                c.meta.meter_num,
+                                c.meta.meter_den,
+                                c.meta.tempo
+                            ),
+                            None => println!("no loop metadata (try: alkali beatmap {path})"),
+                        }
+                    }
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        std::process::exit(1);
+                    }
                 }
             }
         }

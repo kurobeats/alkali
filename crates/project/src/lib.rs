@@ -4,6 +4,34 @@
 //! referenced media paths embedded as strings — and rebuilds tracks
 //! from them. Full structural parsing needs sample files to diff.
 
+/// True for legacy project files: `.acd` and its `.acd.bak`
+/// backup sibling (same container format), case-insensitive.
+/// A bare `.bak` (or `.acd.bak.txt`) is not a legacy project.
+pub fn is_legacy_project_path(path: impl AsRef<std::path::Path>) -> bool {
+    let Some(name) = path.as_ref().file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    (lower.len() > 4 && lower.ends_with(".acd")) || (lower.len() > 8 && lower.ends_with(".acd.bak"))
+}
+
+/// Default Save-As file name for a project opened from a legacy
+/// file: the `.acd` name with any `.bak` stripped, plus `.json`
+/// (Alkali's own format), so saving never overwrites the legacy
+/// project or its backup. `Hybrid.acd.bak` -> `Hybrid.acd.json`.
+pub fn legacy_project_save_as_name(path: impl AsRef<std::path::Path>) -> Option<String> {
+    if !is_legacy_project_path(&path) {
+        return None;
+    }
+    let name = path.as_ref().file_name()?.to_string_lossy().into_owned();
+    let stripped = if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".bak") {
+        &name[..name.len() - 4]
+    } else {
+        &name
+    };
+    Some(format!("{stripped}.json"))
+}
+
 /// Extract printable ASCII and UTF-16LE strings from binary data.
 pub fn extract_strings(bytes: &[u8], min_len: usize) -> Vec<String> {
     let mut out = Vec::new();

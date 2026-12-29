@@ -542,6 +542,33 @@ fn import_legacy_prints_fixture_metadata_and_track_list() {
 }
 
 #[test]
+fn legacy_acd_bak_import_info_and_render() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hybrid/Hybrid.acd");
+    let dir = TempDir::new("legacy-bak");
+    let bak = dir.join("Hybrid.acd.bak");
+    fs::copy(&fixture, &bak).expect("copy fixture as .acd.bak");
+    for cmd in ["import-legacy", "info"] {
+        let out = run_cli(&[cmd, path_str(&bak)]);
+        assert!(out.status.success(), "{cmd} stderr: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("122.00 BPM, 4/4, 8 tracks"),
+            "{cmd}: {}",
+            stdout(&out)
+        );
+    }
+    // render-legacy accepts the backup name too (media missing in
+    // the temp dir, so it renders silence and reports missing).
+    let rendered = dir.join("bak-render.wav");
+    let out = run_cli(&["render-legacy", path_str(&bak), path_str(&rendered)]);
+    assert!(
+        rendered.exists(),
+        "render-legacy .acd.bak: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn import_legacy_garbage_falls_back_to_media_references() {
     let dir = TempDir::new("import-garbage");
     let path = dir.join("garbage.acd");
