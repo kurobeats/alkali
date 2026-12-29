@@ -1445,6 +1445,7 @@ pub struct AlkaliApp {
     key_major: bool,
     end_beat: f32,
     project_path: String,
+    window_title: String,
     event_clipboard: Option<Event>,
     tool: Tool,
     tracks: Vec<Track>,
@@ -1672,6 +1673,7 @@ impl Default for AlkaliApp {
             key_major: true,
             end_beat: TOTAL_BEATS,
             project_path: "alkali-project.json".into(),
+            window_title: "Alkali".into(),
             event_clipboard: None,
             tool: Tool::Draw,
             tracks: vec![
@@ -10730,6 +10732,19 @@ impl eframe::App for AlkaliApp {
             None
         };
         self.apply_theme(ctx);
+        let title = if self.project_path.is_empty() || self.project_path == "alkali-project.json" {
+            "Alkali".to_string()
+        } else {
+            let name = std::path::Path::new(&self.project_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.project_path.clone());
+            format!("{name} - Alkali")
+        };
+        if title != self.window_title {
+            self.window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
         self.poll_wire(ctx);
         self.poll_midi_input();
         self.ext_windows(ctx);
@@ -12978,7 +12993,9 @@ impl eframe::App for AlkaliApp {
 
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1920.0, 1033.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1920.0, 1033.0])
+            .with_maximized(true),
         ..Default::default()
     };
     eframe::run_native(
