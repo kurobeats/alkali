@@ -3535,9 +3535,10 @@ impl AlkaliApp {
         }
     }
 
-    /// Soft Synth Properties window (Alt+8); keyboard auditions through
-    /// the existing live synth / plug-in instrument path.
-    pub(crate) fn soft_synth_window_c(&mut self, ctx: &egui::Context) {
+    /// Soft Synth Properties body, shared by the floating window and
+    /// the bottom dock tab (Alt+8); keyboard auditions through the
+    /// existing live synth / plug-in instrument path.
+    pub(crate) fn soft_synth_body_c(&mut self, ui: &mut egui::Ui) {
         if self.ext.full_c.synth_track != Some(self.current_track) {
             if let Some(track) = self.tracks.get(self.current_track) {
                 self.ext.full_c.synth = SoftSynthState::from_track(track);
@@ -3549,16 +3550,8 @@ impl AlkaliApp {
             .get(self.current_track)
             .map(|t| format!("{} ({})", t.name, t.kind))
             .unwrap_or_else(|| "No track".into());
-        let mut open = true;
-        let mut actions = Vec::new();
-        egui::Window::new("Soft Synth Properties")
-            .open(&mut open)
-            .default_pos([560.0, 120.0])
-            .default_size([600.0, 640.0])
-            .show(ctx, |ui| {
-                ui.label(format!("Track: {track_name}"));
-                actions = soft_synth_ui(ui, &mut self.ext.full_c.synth);
-            });
+        ui.label(format!("Track: {track_name}"));
+        let actions = soft_synth_ui(ui, &mut self.ext.full_c.synth);
         let mut apply = false;
         let mut undo_first = false;
         for action in actions {
@@ -3588,6 +3581,15 @@ impl AlkaliApp {
                 synth.apply_to_track(track);
             }
         }
+    }
+
+    pub(crate) fn soft_synth_window_c(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Soft Synth Properties")
+            .open(&mut open)
+            .default_pos([560.0, 120.0])
+            .default_size([600.0, 640.0])
+            .show(ctx, |ui| self.soft_synth_body_c(ui));
         if !open {
             self.show_synth = false;
             if let Some(note) = self.ext.full_c.synth.pressed_note.take() {
@@ -3596,8 +3598,8 @@ impl AlkaliApp {
         }
     }
 
-    /// Surround Panner window (Alt+7).
-    pub(crate) fn surround_window_c(&mut self, ctx: &egui::Context) {
+    /// Surround Panner body, shared by the floating window and dock tab.
+    pub(crate) fn surround_body_c(&mut self, ui: &mut egui::Ui) {
         if self.ext.full_c.surround_track != Some(self.current_track) {
             if let Some(track) = self.tracks.get(self.current_track) {
                 self.ext.full_c.surround = SurroundState::from_track(track);
@@ -3610,27 +3612,17 @@ impl AlkaliApp {
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "No track".into());
         let cursor = self.cursor_beat;
-        let mut open = true;
-        let mut actions = Vec::new();
-        egui::Window::new("Surround Panner")
-            .open(&mut open)
-            .default_pos([640.0, 180.0])
-            .default_size([520.0, 560.0])
-            .show(ctx, |ui| {
-                if !self.master_bus_surround {
-                    ui.heading("No Surround Project");
-                    ui.label(
-                        "This project is stereo. Enable 5.1 surround to pan tracks in surround.",
-                    );
-                    if ui.button("Enable 5.1 Surround").clicked() {
-                        self.master_bus_surround = true;
-                        self.status = "5.1 surround project enabled".into();
-                    }
-                    return;
-                }
-                ui.label(&track_name);
-                actions = surround_panner_ui(ui, &mut self.ext.full_c.surround, cursor);
-            });
+        if !self.master_bus_surround {
+            ui.heading("No Surround Project");
+            ui.label("This project is stereo. Enable 5.1 surround to pan tracks in surround.");
+            if ui.button("Enable 5.1 Surround").clicked() {
+                self.master_bus_surround = true;
+                self.status = "5.1 surround project enabled".into();
+            }
+            return;
+        }
+        ui.label(&track_name);
+        let actions = surround_panner_ui(ui, &mut self.ext.full_c.surround, cursor);
         if !actions.is_empty() {
             if actions.iter().any(|a| {
                 matches!(
@@ -3647,13 +3639,22 @@ impl AlkaliApp {
                 surround.apply_to_track(track);
             }
         }
+    }
+
+    pub(crate) fn surround_window_c(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Surround Panner")
+            .open(&mut open)
+            .default_pos([640.0, 180.0])
+            .default_size([520.0, 560.0])
+            .show(ctx, |ui| self.surround_body_c(ui));
         if !open {
             self.show_surround = false;
         }
     }
 
-    /// Track Properties window (Alt+6) with waveform preview.
-    pub(crate) fn track_properties_window_c(&mut self, ctx: &egui::Context) {
+    /// Track Properties body, shared by the floating window and dock tab.
+    pub(crate) fn track_properties_body_c(&mut self, ui: &mut egui::Ui) {
         if self.ext.full_c.track_props_track != Some(self.current_track) {
             if let Some(track) = self.tracks.get(self.current_track) {
                 let tab = self.ext.full_c.track_props.tab;
@@ -3675,15 +3676,7 @@ impl AlkaliApp {
             .tracks
             .get(self.current_track)
             .is_some_and(|t| self.ext.full_c.track_props.differs_from(t));
-        let mut open = true;
-        let mut actions = Vec::new();
-        egui::Window::new("Track Properties")
-            .open(&mut open)
-            .default_pos([420.0, 120.0])
-            .default_size([820.0, 600.0])
-            .show(ctx, |ui| {
-                actions = track_properties_ui(ui, &mut self.ext.full_c.track_props, &peaks, dirty);
-            });
+        let actions = track_properties_ui(ui, &mut self.ext.full_c.track_props, &peaks, dirty);
         for action in actions {
             match action {
                 TrackPropsAction::Apply => {
@@ -3720,6 +3713,15 @@ impl AlkaliApp {
                 }
             }
         }
+    }
+
+    pub(crate) fn track_properties_window_c(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Track Properties")
+            .open(&mut open)
+            .default_pos([420.0, 120.0])
+            .default_size([820.0, 600.0])
+            .show(ctx, |ui| self.track_properties_body_c(ui));
         if !open {
             self.show_track_props = false;
         }

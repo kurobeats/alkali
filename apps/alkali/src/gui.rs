@@ -118,6 +118,9 @@ enum LoopDrag {
 enum DockTab {
     Chopper,
     Explorer,
+    TrackProps,
+    Surround,
+    Synth,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1560,6 +1563,7 @@ pub struct AlkaliApp {
     master_meter: gui_parity::MeterState,
     preview_meter: gui_parity::MeterState,
     bus_meters: Vec<gui_parity::MeterState>,
+    track_meters: Vec<gui_parity::MeterState>,
     dialog_state: DialogState,
     show_event_list: bool,
     show_step_record: bool,
@@ -1621,6 +1625,7 @@ pub struct AlkaliApp {
     midi_input_channel: Option<u8>,
     draw_event_contents: bool,
     show_splash_window: bool,
+    splash_opened: Option<std::time::Instant>,
     // --- audit-fix wiring state ---
     selected_events: Vec<(usize, usize)>,
     snap_grid_only: bool,
@@ -1984,6 +1989,7 @@ impl Default for AlkaliApp {
             master_meter: gui_parity::MeterState::default(),
             preview_meter: gui_parity::MeterState::default(),
             bus_meters: vec![],
+            track_meters: vec![],
             dialog_state: DialogState {
                 prefs: loaded_prefs,
                 ..DialogState::default()
@@ -2046,6 +2052,7 @@ impl Default for AlkaliApp {
             midi_input_channel: None,
             draw_event_contents: true,
             show_splash_window: false,
+            splash_opened: None,
             selected_events: Vec::new(),
             snap_grid_only: false,
             show_video_track: true,
@@ -3482,7 +3489,7 @@ impl AlkaliApp {
                 self.key_bindings = bindings;
                 self.status = "New project".into();
             }
-            "file.open" => self.load(),
+            "file.open" => self.open_project_dialog(),
             "file.save" => self.save(),
             "file.properties" => self.show_project_props = true,
             "file.close" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -4314,6 +4321,86 @@ impl AlkaliApp {
             }
             Err(e) => self.status = format!("Load failed: {e}"),
         }
+    }
+
+    fn open_project_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Alkali project", &["json"])
+            .add_filter("ACID project", &["acd"])
+            .pick_file()
+        else {
+            return;
+        };
+        let path = path.to_string_lossy().into_owned();
+        if path.to_lowercase().ends_with(".acd") {
+            self.load_legacy_project(&path, true);
+        } else {
+            self.project_path = path;
+            self.load();
+        }
+    }
+
+    /// Import an ACID `.acd` project; `replace` clears the current
+    /// tracks (File > Open) vs appending (Explorer button).
+    fn load_legacy_project(&mut self, path: &str, replace: bool) {
+        let Some(proj) = std::fs::read(path)
+            .ok()
+            .and_then(|b| alkali_project::parse_legacy_project(&b))
+        else {
+            self.status = "Unrecognised legacy project container".into();
+            return;
+        };
+        if replace {
+            self.push_undo();
+            self.tracks.clear();
+            self.selected = None;
+            self.selected_events.clear();
+            self.bpm = proj.tempo_bpm;
+            self.time_sig_num = (proj.time_sig_num as u32).clamp(1, 99);
+            self.time_sig_den = if [1, 2, 4, 8, 16, 32].contains(&(proj.time_sig_den as u32)) {
+                proj.time_sig_den as u32
+            } else {
+                4
+            };
+            self.project_path = path.to_string();
+            self.ext.note_recent(path);
+        }
+        let dir = std::path::Path::new(path)
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_default();
+        let mut added = 0;
+        for track in &proj.tracks {
+            let Some(media) = &track.media_path else {
+                continue;
+            };
+            let base = std::path::Path::new(media)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| media.clone());
+            let resolved = dir.join(&base);
+            let source = if resolved.exists() {
+                resolved.to_string_lossy().into_owned()
+            } else {
+                media.clone()
+            };
+            let kind = if track.one_shot { "oneshot" } else { "loop" };
+            let mut t = blank_track(&base, kind, [200, 160, 90]);
+            t.source = source;
+            t.events = track
+                .events
+                .iter()
+                .map(|e| Event::new(e.position_beats as f32, e.length_beats as f32))
+                .collect();
+            t.detected_bpm = track.source_tempo_bpm;
+            t.root_note = track.root_note;
+            self.tracks.push(t);
+            added += 1;
+        }
+        self.status = format!(
+            "Imported {added} tracks at {:.1} BPM {}/{}",
+            proj.tempo_bpm, proj.time_sig_num, proj.time_sig_den
+        );
     }
 }
 
@@ -7671,7 +7758,7 @@ impl AlkaliApp {
                             ("Editing", "Draw, Selection, Paint, Erase, Envelope and Time Selection tools are on the toolbar (D cycles). S splits at the cursor, J joins, Ctrl+A selects all events; Ctrl/Shift-click adds to the selection."),
                             ("Envelopes", "Insert > Envelopes adds Volume (Shift+V), Pan (Shift+P), Bus A or FX automation. V/P show and hide volume/pan. Right-click a point for Set to, Cut/Copy/Paste and fade types."),
                             ("Explorer and Chopper", "Alt+1 Explorer, Alt+2 Chopper. Start Preview plays the selected file at project tempo and key; Auto Preview plays on selection. In the Chopper, click slices to audition, Enter inserts, Chop splits the selected event."),
-                            ("Mixer", "Alt+3 shows Preview, bus and Master strips with mute, solo, fader and peak meters. Click a clip indicator to clear it."),
+                            ("Mixer", "Alt+3 shows Preview, track, bus and Master strips with mute, solo, fader and peak meters. Click a clip indicator to clear it."),
                             ("Beat mapping", "Long files can be tempo-mapped with the Beat Map Wizard (Track Properties or Explorer): confirm the first downbeat, the measure length, then inspect each measure."),
                             ("MIDI", "Insert > MIDI Track, then use the piano roll in Track Properties or View > Step Record. Alt+8 opens Soft Synth Properties."),
                             ("Recording", "The Record dialog records audio or MIDI from the start of the project or the cursor position, optionally as a tempo-mapped track."),
@@ -8997,7 +9084,12 @@ impl AlkaliApp {
         // Splash (Preferences > General > Show splash screen).
         if self.show_splash_window {
             let mut open = true;
-            let mut close_splash = false;
+            let mut close_splash = self
+                .splash_opened
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(1200));
+            if !close_splash {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
             egui::Window::new("Alkali")
                 .open(&mut open)
                 .resizable(false)
@@ -9013,6 +9105,7 @@ impl AlkaliApp {
                 });
             if !open || close_splash {
                 self.show_splash_window = false;
+                self.splash_opened = None;
             }
         }
         // Project Properties (24/24b)
@@ -9236,13 +9329,18 @@ impl AlkaliApp {
             .filter(|(_, t)| t.kind == "bus")
             .map(|(i, _)| i)
             .collect();
+        let track_idx: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind != "bus" && t.kind != "video")
+            .map(|(i, _)| i)
+            .collect();
         self.bus_meters
             .resize(bus_idx.len(), gui_parity::MeterState::default());
-        let mixer_w = if self.show_mixer {
-            190.0 + 92.0 * bus_idx.len() as f32
-        } else {
-            0.0
-        };
+        self.track_meters
+            .resize(self.tracks.len(), gui_parity::MeterState::default());
+        let mixer_w = if self.show_mixer { 190.0 } else { 0.0 };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if self.show_explorer {
@@ -9257,12 +9355,18 @@ impl AlkaliApp {
                             |ui| match self.dock_tab {
                                 DockTab::Explorer => self.explorer_ui(ui),
                                 DockTab::Chopper => self.chopper_ui(ui),
+                                DockTab::TrackProps => self.track_properties_body_c(ui),
+                                DockTab::Surround => self.surround_body_c(ui),
+                                DockTab::Synth => self.soft_synth_body_c(ui),
                             },
                         );
                         ui.horizontal(|ui| {
                             for (tab, label) in [
                                 (DockTab::Chopper, "Chopper"),
                                 (DockTab::Explorer, "Explorer"),
+                                (DockTab::TrackProps, "Track Props"),
+                                (DockTab::Surround, "Surround"),
+                                (DockTab::Synth, "Soft Synth"),
                             ] {
                                 let sel = self.dock_tab == tab;
                                 let btn = egui::Button::selectable(
@@ -9292,80 +9396,123 @@ impl AlkaliApp {
                     egui::vec2(mixer_w, avail.y),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        let strip_count = 2 + bus_idx.len();
+                        let strip_count = 2 + track_idx.len() + bus_idx.len();
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(format!("Mixer: {strip_count}")).strong());
                             if tool_btn(ui, ph::X, "Hide Mixer (Alt+3)", false, true, 18.0) {
                                 self.show_mixer = false;
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            ui.set_min_height((avail.y - 26.0).max(120.0));
-                            let light = self.light_theme;
-                            let mut ctx_at: Option<(usize, egui::Pos2)> = None;
-                            if Self::mixer_strip_ui(
-                                ui,
-                                "Preview",
-                                &mut self.preview_volume,
-                                &mut self.preview_muted,
-                                &mut self.preview_solo,
-                                light,
-                                self.preview_peak,
-                                &mut self.preview_meter,
-                            ) {
-                                ctx_at = Some((
-                                    usize::MAX - 1,
-                                    ui.input(|i| i.pointer.latest_pos().unwrap_or_default()),
-                                ));
-                            }
-                            for (bi, &ti) in bus_idx.iter().enumerate() {
-                                let (name, level) = {
-                                    let tr = &self.tracks[ti];
-                                    (
-                                        tr.name.clone(),
-                                        (
-                                            self.master_peak.0 * tr.volume,
-                                            self.master_peak.1 * tr.volume,
-                                        ),
-                                    )
-                                };
-                                let tr = &mut self.tracks[ti];
-                                if Self::mixer_strip_ui(
-                                    ui,
-                                    &name,
-                                    &mut tr.volume,
-                                    &mut tr.muted,
-                                    &mut tr.solo,
-                                    light,
-                                    level,
-                                    &mut self.bus_meters[bi],
-                                ) {
-                                    ctx_at = Some((
-                                        ti,
-                                        ui.input(|i| i.pointer.latest_pos().unwrap_or_default()),
-                                    ));
-                                }
-                            }
-                            if Self::mixer_strip_ui(
-                                ui,
-                                "Master",
-                                &mut self.master_volume,
-                                &mut self.master_muted,
-                                &mut self.master_solo,
-                                light,
-                                self.master_peak,
-                                &mut self.master_meter,
-                            ) {
-                                ctx_at = Some((
-                                    usize::MAX,
-                                    ui.input(|i| i.pointer.latest_pos().unwrap_or_default()),
-                                ));
-                            }
-                            if let Some((ti, pos)) = ctx_at {
-                                self.ctx_menu = Some((CtxKind::Mixer, pos, ti, 0));
-                            }
-                        });
+                        let body_h = (avail.y - 26.0).max(120.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("mixer-strips")
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.set_min_height(body_h);
+                                    let light = self.light_theme;
+                                    let mut ctx_at: Option<(usize, egui::Pos2)> = None;
+                                    if Self::mixer_strip_ui(
+                                        ui,
+                                        "Preview",
+                                        &mut self.preview_volume,
+                                        &mut self.preview_muted,
+                                        &mut self.preview_solo,
+                                        light,
+                                        self.preview_peak,
+                                        &mut self.preview_meter,
+                                    ) {
+                                        ctx_at = Some((
+                                            usize::MAX - 1,
+                                            ui.input(|i| {
+                                                i.pointer.latest_pos().unwrap_or_default()
+                                            }),
+                                        ));
+                                    }
+                                    for &ti in &track_idx {
+                                        let (name, level) = {
+                                            let tr = &self.tracks[ti];
+                                            let gain = if tr.muted { 0.0 } else { tr.volume };
+                                            (
+                                                tr.name.clone(),
+                                                (
+                                                    (self.master_peak.0 * gain).clamp(0.0, 1.5),
+                                                    (self.master_peak.1 * gain).clamp(0.0, 1.5),
+                                                ),
+                                            )
+                                        };
+                                        let tr = &mut self.tracks[ti];
+                                        if Self::mixer_strip_ui(
+                                            ui,
+                                            &name,
+                                            &mut tr.volume,
+                                            &mut tr.muted,
+                                            &mut tr.solo,
+                                            light,
+                                            level,
+                                            &mut self.track_meters[ti],
+                                        ) {
+                                            ctx_at = Some((
+                                                ti,
+                                                ui.input(|i| {
+                                                    i.pointer.latest_pos().unwrap_or_default()
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                    for (bi, &ti) in bus_idx.iter().enumerate() {
+                                        let (name, level) = {
+                                            let tr = &self.tracks[ti];
+                                            let gain = if tr.muted { 0.0 } else { tr.volume };
+                                            (
+                                                tr.name.clone(),
+                                                (
+                                                    (self.master_peak.0 * gain).clamp(0.0, 1.5),
+                                                    (self.master_peak.1 * gain).clamp(0.0, 1.5),
+                                                ),
+                                            )
+                                        };
+                                        let tr = &mut self.tracks[ti];
+                                        if Self::mixer_strip_ui(
+                                            ui,
+                                            &name,
+                                            &mut tr.volume,
+                                            &mut tr.muted,
+                                            &mut tr.solo,
+                                            light,
+                                            level,
+                                            &mut self.bus_meters[bi],
+                                        ) {
+                                            ctx_at = Some((
+                                                ti,
+                                                ui.input(|i| {
+                                                    i.pointer.latest_pos().unwrap_or_default()
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                    if Self::mixer_strip_ui(
+                                        ui,
+                                        "Master",
+                                        &mut self.master_volume,
+                                        &mut self.master_muted,
+                                        &mut self.master_solo,
+                                        light,
+                                        self.master_peak,
+                                        &mut self.master_meter,
+                                    ) {
+                                        ctx_at = Some((
+                                            usize::MAX,
+                                            ui.input(|i| {
+                                                i.pointer.latest_pos().unwrap_or_default()
+                                            }),
+                                        ));
+                                    }
+                                    if let Some((ti, pos)) = ctx_at {
+                                        self.ctx_menu = Some((CtxKind::Mixer, pos, ti, 0));
+                                    }
+                                });
+                            });
                     },
                 );
             }
@@ -9690,45 +9837,10 @@ impl AlkaliApp {
                             }
                         }
                     if path.to_lowercase().ends_with(".acd")
-                        && ui.button("Import legacy project").clicked() {
-                            match std::fs::read(&path).ok()
-                                .and_then(|b| alkali_project::parse_legacy_project(&b)) {
-                                Some(proj) => {
-                                    self.bpm = proj.tempo_bpm;
-                                    let dir = std::path::Path::new(&path).parent()
-                                        .map(|d| d.to_path_buf()).unwrap_or_default();
-                                    let mut added = 0;
-                                    for track in &proj.tracks {
-                                        let Some(media) = &track.media_path else { continue };
-                                        let base = std::path::Path::new(media).file_name()
-                                            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| media.clone());
-                                        let resolved = dir.join(&base);
-                                        let source = if resolved.exists() {
-                                            resolved.to_string_lossy().into_owned()
-                                        } else { media.clone() };
-                                        self.tracks.push(Track {
-                                            name: base.clone(), color: [200, 160, 90],
-                                            muted: false, solo: false,
-                                            events: track.events.iter()
-                                                .map(|e| Event::new(e.position_beats as f32, e.length_beats as f32)).collect(),
-                                            source, volume: 0.5, vol_env: vec![], pan_env: vec![],
-                                            detected_bpm: track.source_tempo_bpm, beat_map: vec![],
-                                            fx_cutoff: 18_000.0, fx_delay_mix: 0.0, fx_reverb_mix: 0.0,
-                                            bus_send: 0.0,
-                                            kind: if track.one_shot { "oneshot".into() } else { "loop".into() },
-                                            root_note: track.root_note,
-                                            plugin_path: String::new(), plugin_id: String::new(),
-                                            surround_x: 0.0, surround_y: -1.0,
-                                            auto_env: vec![], auto_param: 0, fx_chorus: 0.0, fx_flange: 0.0, fx_drive: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_high: 0.0, step_notes: vec![], reversed: false, fx_phaser: 0.0, fx_ring: 0.0, fx_autopan: 0.0, invert: false, param_values: vec![], fx_conv: 0.0, clip_gain: 1.0, pitch_shift: 0.0, quick_fade: true, vca_group: 0, playlists: vec![], active_playlist: 0, surround_env: vec![], sidechain_from: -1, soundfont: String::new(), bus_target: -1, loop_beats: 8.0, midi_channel: -1, armed: false, surround_y_env: vec![], lfe_env: vec![], lfe_gain: 0.8, cc_events: vec![], bend_events: vec![], plugin_state_b64: String::new(), audio_armed: false, monitor: false, takes: vec![], plugin_chain_json: String::new(), synth_bank_msb: 0, synth_bank_lsb: 0, synth_program: 0, surround_center: 0.7, surround_smoothness: 1.0,
-                                        });
-                                        added += 1;
-                                    }
-                                    self.status = format!("Imported {added} tracks at {:.1} BPM {}/{}",
-                                        proj.tempo_bpm, proj.time_sig_num, proj.time_sig_den);
-                                }
-                                None => self.status = "Unrecognised legacy project container".into(),
-                            }
-                        }
+                        && ui.button("Import legacy project").clicked()
+                    {
+                        self.load_legacy_project(&path, false);
+                    }
                     let preview_clicked = ui.button("Preview in tempo/key").clicked();
                     if preview_clicked && self.explorer_multi.len() > 1 {
                         let paths = self.explorer_multi.clone();
@@ -12741,6 +12853,7 @@ pub fn run() -> eframe::Result<()> {
                 }
                 if prefs.show_splash {
                     app.show_splash_window = true;
+                    app.splash_opened = Some(std::time::Instant::now());
                 }
             }
             // Screenshot/demo hooks.
@@ -14138,5 +14251,19 @@ mod tests {
         assert!(app.ripple);
         assert!(!app.light_theme);
         assert!(app.ext.prefs.ripple_edits);
+    }
+
+    #[test]
+    fn legacy_open_replaces_tracks_and_sets_tempo() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/hybrid/Hybrid.acd"
+        );
+        let mut app = AlkaliApp::default();
+        app.load_legacy_project(path, true);
+        assert!(!app.tracks.is_empty());
+        assert!(app.bpm > 100.0);
+        assert_eq!(app.project_path, path);
+        assert!(app.status.starts_with("Imported "));
     }
 }
