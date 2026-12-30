@@ -322,7 +322,11 @@ fn cli_respects_prefs_decoded_audio_limit() {
         .args(["info", path_str(&path)])
         .output()
         .expect("spawn alkali");
-    assert!(ok.status.success(), "default cap should allow: {}", stderr(&ok));
+    assert!(
+        ok.status.success(),
+        "default cap should allow: {}",
+        stderr(&ok)
+    );
 
     let limited = Command::new(BIN)
         .env("HOME", &limited_home)

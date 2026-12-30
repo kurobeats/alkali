@@ -305,7 +305,9 @@ fn read_settings() -> SettingsFile {
         .unwrap_or_default()
 }
 
-fn resolve_prefs(embedded: Option<super::gui_dialogs::PrefsState>) -> super::gui_dialogs::PrefsState {
+fn resolve_prefs(
+    embedded: Option<super::gui_dialogs::PrefsState>,
+) -> super::gui_dialogs::PrefsState {
     let mut prefs = embedded.unwrap_or_else(|| {
         super::gui_dialogs::PrefsState::load_from_path(
             &super::gui_dialogs::PrefsState::default_prefs_path(),
