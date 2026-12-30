@@ -118,6 +118,22 @@ impl LayoutPrefs {
     /// Clamp every field into its allowed range (window-independent
     /// bounds; per-frame code applies the window-relative caps).
     pub fn normalized(mut self) -> Self {
+        // NaN survives f32::clamp; a hand-edited settings file
+        // must not stick the layout at NaN forever.
+        let d = Self::default();
+        for (v, fallback) in [
+            (&mut self.dock_height, d.dock_height),
+            (&mut self.mixer_width, d.mixer_width),
+            (&mut self.explorer_tree_width, d.explorer_tree_width),
+            (&mut self.track_header_width, d.track_header_width),
+            (&mut self.piano_height, d.piano_height),
+            (&mut self.piano_keys_width, d.piano_keys_width),
+            (&mut self.piano_velocity_height, d.piano_velocity_height),
+        ] {
+            if !v.is_finite() {
+                *v = fallback;
+            }
+        }
         self.dock_height = super::gui_layout::clamp_dock_height(self.dock_height, f32::MAX);
         self.mixer_width = super::gui_layout::clamp_mixer_width(self.mixer_width, f32::MAX);
         self.explorer_tree_width =
@@ -148,6 +164,21 @@ struct SettingsFile {
     pub key_bindings: Option<super::KeyBindings>,
     #[serde(default)]
     pub layout: LayoutPrefs,
+}
+
+/// An armed-track recording in flight (started by "Record now",
+/// finished by [`AlkaliApp::poll_armed_record`] at its deadline).
+/// Previously `record_armed` slept on the UI thread for the whole
+/// take — a punch loop of 100k beats froze the app for hours and
+/// `Duration::from_secs_f32` panicked on non-finite lengths.
+pub struct PendingArmedRecord {
+    recorder: alkali_engine::Recorder,
+    deadline: std::time::Instant,
+    beats: f32,
+    start_beat: f32,
+    armed: Vec<usize>,
+    overdub: bool,
+    latency_ms: f32,
 }
 
 pub struct ExtState {
@@ -188,24 +219,15 @@ pub struct ExtState {
     /// State for the gui_full_c windows (chooser/synth/surround/track
     /// properties/ruler format/envelope clipboard). Not persisted.
     pub full_c: gui_full_c::FullCState,
+    pub pending_record: Option<PendingArmedRecord>,
 }
 
 impl ExtState {
     pub fn load() -> Self {
-        let file: SettingsFile = std::fs::read_to_string(settings_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let file = read_settings();
         // Preferences: embedded copy wins; otherwise the standalone
         // preferences file (older installs / hand edits); else defaults.
-        let mut prefs = match file.prefs {
-            Some(prefs) => prefs,
-            None => super::gui_dialogs::PrefsState::load_from_path(
-                &super::gui_dialogs::PrefsState::default_prefs_path(),
-            )
-            .unwrap_or_default(),
-        };
-        prefs.normalize();
+        let prefs = resolve_prefs(file.prefs);
         let recent_limit = prefs.effects().recent_limit.unwrap_or(0);
         Self {
             recent: file.recent,
@@ -236,6 +258,7 @@ impl ExtState {
             monitor_player: None,
             preview_player: None,
             full_c: gui_full_c::FullCState::default(),
+            pending_record: None,
         }
     }
     pub(crate) fn persist(&self) {
@@ -273,6 +296,30 @@ fn settings_path() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join(".config/alkali/settings.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("alkali-settings.json"))
+}
+
+fn read_settings() -> SettingsFile {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn resolve_prefs(embedded: Option<super::gui_dialogs::PrefsState>) -> super::gui_dialogs::PrefsState {
+    let mut prefs = embedded.unwrap_or_else(|| {
+        super::gui_dialogs::PrefsState::load_from_path(
+            &super::gui_dialogs::PrefsState::default_prefs_path(),
+        )
+        .unwrap_or_default()
+    });
+    prefs.normalize();
+    prefs
+}
+
+/// Preferences as persisted, for non-GUI paths (CLI/MCP) that need
+/// a setting without constructing the full GUI state.
+pub(crate) fn load_prefs() -> super::gui_dialogs::PrefsState {
+    resolve_prefs(read_settings().prefs)
 }
 
 fn templates_dir() -> std::path::PathBuf {
@@ -321,8 +368,17 @@ pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
+    if s.len() > 24 * 1024 * 1024 {
+        return None; // plug-in state blob cap (~18 MB decoded)
+    }
     let bytes: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
     if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    // Padding only as the final 1-2 chars ("====" / "A=AA" are
+    // not valid encodings and previously decoded to junk bytes).
+    let pad_total = bytes.iter().filter(|&&c| c == b'=').count();
+    if pad_total > 2 || bytes[..bytes.len().saturating_sub(pad_total)].contains(&b'=') {
         return None;
     }
     let mut out = Vec::new();
@@ -356,6 +412,14 @@ pub(crate) fn unpack_project_zip(
     let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    // Zip-bomb guards: entry count, per-entry and total size.
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+    if archive.len() > MAX_ENTRIES {
+        return Err(format!("zip has too many entries ({})", archive.len()));
+    }
+    let mut total_bytes: u64 = 0;
     let mut project_json = None;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -370,8 +434,22 @@ pub(crate) fn unpack_project_zip(
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!("zip entry {} is too large", entry.name()));
+        }
+        total_bytes = total_bytes.saturating_add(entry.size());
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err("zip expands to more than 1 GiB".into());
+        }
+        // Stream with a hard cap: the declared size can lie.
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|e| e.to_string())?;
+        use std::io::Read as _;
+        std::io::Read::take(&mut entry, MAX_ENTRY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_ENTRY_BYTES {
+            return Err("zip entry expands beyond the size cap".into());
+        }
         std::fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
         if name.file_name().is_some_and(|n| n == "project.json") {
             project_json = Some(String::from_utf8_lossy(&bytes).into_owned());
@@ -457,9 +535,15 @@ impl SyncChase {
         our_beat: f32,
         bpm: f64,
     ) -> Vec<SyncAction> {
-        if self.drift_threshold <= 0.0 {
+        if !(self.drift_threshold > 0.0 && self.drift_threshold.is_finite()) {
             self.drift_threshold = 0.5;
         }
+        let our_beat = if our_beat.is_finite() { our_beat } else { 0.0 };
+        let bpm = if bpm.is_finite() && bpm > 0.0 {
+            bpm.clamp(20.0, 400.0)
+        } else {
+            120.0
+        };
         let mut actions = Vec::new();
         for &b in bytes {
             if self.spp_pending == Some(0xFF) && b < 0x80 {
@@ -502,7 +586,7 @@ impl SyncChase {
                 }
                 0xF8 => {
                     if self.running || playing {
-                        self.clock_ticks += 1;
+                        self.clock_ticks = self.clock_ticks.saturating_add(1);
                         if playing {
                             let theirs = self.clock_beat();
                             if (theirs - our_beat).abs() > self.drift_threshold {
@@ -770,6 +854,7 @@ impl AlkaliApp {
     }
 
     pub(crate) fn ext_windows(&mut self, ctx: &egui::Context) {
+        self.poll_armed_record(ctx);
         // Autosave recovery check once at startup.
         if !self.ext.recovery_checked {
             self.ext.recovery_checked = true;
@@ -1060,13 +1145,23 @@ impl AlkaliApp {
                 }
             });
         }
+        let recording = self.ext.pending_record.is_some();
         if ui.button("Record now").clicked() {
+            // record_armed no-ops with a status while a take is
+            // already recording (rapid-click safe).
             self.record_armed();
+        }
+        if recording {
+            ui.label("Recording... (UI stays live; take lands at the deadline)");
         }
         ui.label("Takes are kept as files on the armed track; latest take is placed at the cursor/punch-in.");
     }
 
     fn record_armed(&mut self) {
+        if self.ext.pending_record.is_some() {
+            self.status = "Record: a take is already recording".into();
+            return;
+        }
         let beats = if self.ext.punch_record {
             (self.loop_region.1 - self.loop_region.0).max(1.0)
         } else {
@@ -1077,13 +1172,20 @@ impl AlkaliApp {
         } else {
             self.cursor_beat
         };
+        if !beats.is_finite() || beats <= 0.0 || !start_beat.is_finite() {
+            self.status = "Record: invalid record length/position".into();
+            return;
+        }
         let seconds = beats_duration_seconds(beats as f64, self.bpm);
+        if !seconds.is_finite() || seconds <= 0.0 || seconds > 3600.0 {
+            self.status =
+                format!("Record: {beats:.0} beats is {seconds:.0}s; capped at 3600s per take");
+            return;
+        }
         let mut recorder = alkali_engine::Recorder::new(self.ext.device.to_engine());
         recorder.set_armed(true);
         let monitor = self.tracks.iter().any(|t| t.monitor);
         recorder.set_monitor(monitor);
-        // Monitor pass-through: drain the recorder ring into an output
-        // stream for the duration of the take.
         if monitor {
             if let Some(consumer) = recorder.monitor_consumer() {
                 let settings = self.ext.device.to_engine();
@@ -1100,75 +1202,123 @@ impl AlkaliApp {
                 }
             }
         }
-        let captured = recorder.start().map(|()| {
-            std::thread::sleep(std::time::Duration::from_secs_f32(seconds));
-            recorder.stop();
-            (recorder.captured(), recorder.sample_rate)
-        });
-        self.ext.monitor_player = None;
-        match captured {
-            Ok((mut samples, sr)) => {
-                // Latency compensation: drop/ pad leading frames.
-                let offset_frames =
-                    (self.ext.device.latency_ms as f64 * sr as f64 / 1000.0) as isize;
-                if offset_frames > 0 {
-                    let drop = (offset_frames as usize * 2).min(samples.len());
-                    samples.drain(..drop);
-                } else if offset_frames < 0 {
-                    let pad = (-offset_frames) as usize * 2;
-                    let mut padded = vec![0.0f32; pad];
-                    padded.extend(samples);
-                    samples = padded;
-                }
-                let take_no = self.tracks.iter().map(|t| t.takes.len()).max().unwrap_or(0) + 1;
-                let path = format!("alkali-take-{take_no}.wav");
-                let wav = Wav {
-                    sample_rate: sr,
-                    channels: 2,
-                    samples,
-                    loop_meta: None,
-                };
-                if let Err(e) = std::fs::write(&path, write_wav(&wav)) {
-                    self.status = format!("Record write failed: {e}");
-                    return;
-                }
-                self.push_undo();
-                let armed: Vec<usize> = self
-                    .tracks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.audio_armed)
-                    .map(|(i, _)| i)
-                    .collect();
-                if armed.is_empty() {
-                    let mut track = blank_track("Recorded", "oneshot", [220, 90, 90]);
-                    track.source = path.clone();
-                    track.events = vec![Event::new(start_beat, beats)];
-                    track.takes.push(path.clone());
-                    self.tracks.push(track);
-                    self.current_track = self.tracks.len() - 1;
-                } else {
-                    for ti in armed {
-                        let track = &mut self.tracks[ti];
-                        track.takes.push(path.clone());
-                        track.source = path.clone();
-                        if self.ext.overdub {
-                            track.events.push(Event::new(start_beat, beats));
-                        } else {
-                            track.events.retain(|e| {
-                                e.start + e.length <= start_beat || e.start >= start_beat + beats
-                            });
-                            track.events.push(Event::new(start_beat, beats));
-                        }
-                    }
-                }
-                self.status = format!(
-                    "Recorded {path} ({beats:.0} beats at {sr} Hz, latency {:+.0} ms)",
-                    self.ext.device.latency_ms
-                );
-            }
-            Err(e) => self.status = format!("Record: {e}"),
+        // No device / busy device: report and stay usable, with no
+        // stuck monitor stream or pending state.
+        if let Err(e) = recorder.start() {
+            self.ext.monitor_player = None;
+            self.status = format!("Record: {e}");
+            return;
         }
+        let armed: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.audio_armed)
+            .map(|(i, _)| i)
+            .collect();
+        self.ext.pending_record = Some(PendingArmedRecord {
+            recorder,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::try_from_secs_f32(seconds)
+                    .unwrap_or(std::time::Duration::from_secs(1)),
+            beats,
+            start_beat: start_beat.max(0.0),
+            armed,
+            overdub: self.ext.overdub,
+            latency_ms: if self.ext.device.latency_ms.is_finite() {
+                self.ext.device.latency_ms.clamp(-1000.0, 1000.0)
+            } else {
+                0.0
+            },
+        });
+        self.status = format!("Recording {beats:.0} beats...");
+    }
+
+    /// Finish an armed take whose deadline passed (called every
+    /// frame from `ext_windows`, so closing the Recording window
+    /// does not strand the recorder).
+    pub(crate) fn poll_armed_record(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.ext.pending_record else {
+            return;
+        };
+        if std::time::Instant::now() < pending.deadline {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        let Some(mut pending) = self.ext.pending_record.take() else {
+            return;
+        };
+        self.ext.monitor_player = None;
+        pending.recorder.stop();
+        let sr = pending.recorder.sample_rate.max(1);
+        let mut samples = pending.recorder.captured();
+        let beats = pending.beats;
+        let start_beat = pending.start_beat;
+        // Latency compensation: drop/pad leading frames.
+        let offset_frames = (pending.latency_ms as f64 * sr as f64 / 1000.0) as isize;
+        if offset_frames > 0 {
+            let drop = (offset_frames as usize * 2).min(samples.len());
+            samples.drain(..drop);
+        } else if offset_frames < 0 {
+            let pad = (-offset_frames) as usize * 2;
+            let mut padded = vec![0.0f32; pad];
+            padded.extend(samples);
+            samples = padded;
+        }
+        // Never overwrite an earlier take file that the current
+        // project does not know about (fresh project, same folder).
+        let mut take_no = self.tracks.iter().map(|t| t.takes.len()).max().unwrap_or(0) + 1;
+        let path = loop {
+            let candidate = format!("alkali-take-{take_no}.wav");
+            if !std::path::Path::new(&candidate).exists() || take_no > 9999 {
+                break candidate;
+            }
+            take_no += 1;
+        };
+        let wav = Wav {
+            sample_rate: sr,
+            channels: 2,
+            samples,
+            loop_meta: None,
+        };
+        if let Err(e) = std::fs::write(&path, write_wav(&wav)) {
+            self.status = format!("Record write failed: {e}");
+            return;
+        }
+        self.push_undo();
+        // Armed indices were snapshotted at start; tracks may have
+        // been deleted during the take.
+        let armed: Vec<usize> = pending
+            .armed
+            .into_iter()
+            .filter(|&ti| ti < self.tracks.len())
+            .collect();
+        if armed.is_empty() {
+            let mut track = blank_track("Recorded", "oneshot", [220, 90, 90]);
+            track.source = path.clone();
+            track.events = vec![Event::new(start_beat, beats)];
+            track.takes.push(path.clone());
+            self.tracks.push(track);
+            self.current_track = self.tracks.len() - 1;
+        } else {
+            for ti in armed {
+                let track = &mut self.tracks[ti];
+                track.takes.push(path.clone());
+                track.source = path.clone();
+                if pending.overdub {
+                    track.events.push(Event::new(start_beat, beats));
+                } else {
+                    track.events.retain(|e| {
+                        e.start + e.length <= start_beat || e.start >= start_beat + beats
+                    });
+                    track.events.push(Event::new(start_beat, beats));
+                }
+            }
+        }
+        self.status = format!(
+            "Recorded {path} ({beats:.0} beats at {sr} Hz, latency {:+.0} ms)",
+            pending.latency_ms
+        );
     }
 
     // ----- Live audition (stopped) -----
@@ -1360,11 +1510,17 @@ impl AlkaliApp {
 }
 
 fn set_env_point(env: &mut Vec<super::EnvPoint>, beat: f32, value: f32) {
+    if !beat.is_finite() || !value.is_finite() {
+        return;
+    }
+    let beat = beat.max(0.0);
     if let Some(p) = env.iter_mut().find(|p| (p.0 - beat).abs() < 0.01) {
         p.1 = value;
     } else {
         env.push(super::EnvPoint::new(beat, value));
-        env.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        // partial_cmp().unwrap() panicked if a legacy point had a
+        // NaN beat; keep NaN points last instead.
+        env.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     }
 }
 
@@ -1387,8 +1543,14 @@ impl DeviceSettings {
         alkali_engine::AudioSettings {
             output_device: (!self.output_device.is_empty()).then(|| self.output_device.clone()),
             input_device: (!self.input_device.is_empty()).then(|| self.input_device.clone()),
-            sample_rate: Some(self.sample_rate),
-            buffer_frames: Some(self.buffer_frames),
+            // Hand-edited settings: 0 / absurd rates must not
+            // reach the audio engine.
+            sample_rate: Some(if self.sample_rate == 0 {
+                SR
+            } else {
+                self.sample_rate.clamp(8_000, 192_000)
+            }),
+            buffer_frames: Some(self.buffer_frames.clamp(16, 16_384)),
         }
     }
 }
@@ -1925,5 +2087,56 @@ mod tests {
         assert!(!app.preview_playing());
         assert!(!app.stop_preview());
         assert!(app.player.is_none());
+    }
+
+    #[test]
+    fn adversarial_ext_inputs() {
+        // Strict base64 padding.
+        assert_eq!(b64_decode("===="), None);
+        assert_eq!(b64_decode("A=AA"), None);
+        assert!(b64_decode("QQ==").is_some());
+        // NaN layout does not stick.
+        let layout = LayoutPrefs {
+            dock_height: f32::NAN,
+            mixer_width: f32::INFINITY,
+            ..Default::default()
+        }
+        .normalized();
+        assert!(layout.dock_height.is_finite() && layout.mixer_width.is_finite());
+        // Absurd device settings are normalised for the engine.
+        let settings = DeviceSettings {
+            sample_rate: 0,
+            buffer_frames: u32::MAX,
+            ..Default::default()
+        }
+        .to_engine();
+        assert_eq!(settings.sample_rate, Some(SR));
+        assert_eq!(settings.buffer_frames, Some(16_384));
+        // Sync chase: NaN bpm / drift, clock storm, no panic.
+        let mut chase = SyncChase::new();
+        chase.drift_threshold = f32::NAN;
+        let _ = chase.feed(&[0xFA], false, f32::NAN, f64::NAN);
+        for _ in 0..100 {
+            let _ = chase.feed(&[0xF8; 256], true, 0.0, 120.0);
+        }
+        // Envelope point insertion over a NaN legacy point.
+        let mut env = vec![super::EnvPoint::new(f32::NAN, 0.5)];
+        set_env_point(&mut env, 4.0, 0.7);
+        set_env_point(&mut env, f32::NAN, 0.7);
+        assert_eq!(env.len(), 2);
+        // Record with an absurd punch length refuses immediately
+        // instead of freezing the UI thread (no device needed:
+        // validation happens before the recorder starts).
+        let mut app = AlkaliApp::default();
+        app.ext.punch_record = true;
+        app.loop_region = (0.0, 100_000.0);
+        app.bpm = 20.0;
+        app.record_armed();
+        assert!(app.ext.pending_record.is_none());
+        assert!(app.status.contains("capped"), "{}", app.status);
+        app.ext.punch_record = false;
+        app.ext.record_beats = f32::NAN;
+        app.record_armed();
+        assert!(app.ext.pending_record.is_none());
     }
 }

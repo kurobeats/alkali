@@ -12,6 +12,34 @@
 /// Default grain size in frames (~46 ms at 44.1 kHz).
 pub const DEFAULT_WINDOW: usize = 2048;
 
+/// Hard cap on output size (interleaved samples) for any single
+/// stretch/resample call: an extreme ratio truncates at this many
+/// samples instead of attempting an unbounded allocation.
+pub const MAX_OUTPUT_SAMPLES: usize = 1 << 27;
+
+fn clean(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample
+    } else {
+        0.0
+    }
+}
+
+/// Output frame count for `in_frames * ratio`, or `None` when the ratio
+/// is not a positive finite number. Saturates at the output cap.
+fn capped_out_frames(in_frames: usize, channels: usize, ratio: f64) -> Option<usize> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let cap = (MAX_OUTPUT_SAMPLES / channels.max(1)).max(1);
+    let wanted = in_frames as f64 * ratio;
+    if wanted >= cap as f64 {
+        Some(cap)
+    } else {
+        Some((wanted as usize).max(1))
+    }
+}
+
 /// Time-stretch interleaved audio by `ratio` (>1 = longer/slower,
 /// <1 = shorter/faster) without changing pitch.
 pub fn time_stretch(input: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
@@ -21,16 +49,23 @@ pub fn time_stretch(input: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
 pub fn time_stretch_window(input: &[f32], channels: usize, ratio: f64, window: usize) -> Vec<f32> {
     let ch = channels.max(1);
     let in_frames = input.len() / ch;
-    if in_frames == 0 || ratio <= 0.0 {
+    if in_frames == 0 {
         return Vec::new();
     }
+    let Some(out_frames) = capped_out_frames(in_frames, ch, ratio) else {
+        return Vec::new();
+    };
     if (ratio - 1.0).abs() < 1e-9 {
-        return input.to_vec();
+        return input.iter().map(|&s| clean(s)).collect();
     }
-    let win = window.min(in_frames).max(64);
-    let hop_out = win / 4;
+    if in_frames < 64 {
+        // Too short for WSOLA grains (the overlap search would read
+        // past the input); plain resample is the honest fallback.
+        return resample(input, channels, ratio);
+    }
+    let win = window.clamp(64, 65_536).min(in_frames);
+    let hop_out = (win / 4).max(1);
     let search = win / 2;
-    let out_frames = ((in_frames as f64 * ratio) as usize).max(1);
     let mut out = vec![0.0f32; out_frames * ch];
     let mut norm = vec![0.0f32; out_frames];
     let hann: Vec<f32> = (0..win)
@@ -61,8 +96,8 @@ pub fn time_stretch_window(input: &[f32], channels: usize, ratio: f64, window: u
                     let mut i = 0;
                     while i < overlap {
                         for c in 0..ch {
-                            score +=
-                                out[(out_pos + i) * ch + c] * input[(cand as usize + i) * ch + c];
+                            score += out[(out_pos + i) * ch + c]
+                                * clean(input[(cand as usize + i) * ch + c]);
                         }
                         i += stride;
                     }
@@ -99,7 +134,7 @@ pub fn time_stretch_window(input: &[f32], channels: usize, ratio: f64, window: u
             let s = src + i as isize;
             for c in 0..ch {
                 let v = if s >= 0 && (s as usize) < in_frames {
-                    input[s as usize * ch + c]
+                    clean(input[s as usize * ch + c])
                 } else {
                     0.0
                 };
@@ -123,10 +158,12 @@ pub fn time_stretch_window(input: &[f32], channels: usize, ratio: f64, window: u
 pub fn resample(input: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
     let ch = channels.max(1);
     let in_frames = input.len() / ch;
-    if in_frames == 0 || ratio <= 0.0 {
+    if in_frames == 0 {
         return Vec::new();
     }
-    let out_frames = ((in_frames as f64 * ratio) as usize).max(1);
+    let Some(out_frames) = capped_out_frames(in_frames, ch, ratio) else {
+        return Vec::new();
+    };
     let mut out = vec![0.0f32; out_frames * ch];
     for f in 0..out_frames {
         let pos = f as f64 / ratio;
@@ -134,7 +171,8 @@ pub fn resample(input: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
         let frac = (pos - pos.floor()) as f32;
         let i1 = (i0 + 1).min(in_frames - 1);
         for c in 0..ch {
-            out[f * ch + c] = input[i0 * ch + c] * (1.0 - frac) + input[i1 * ch + c] * frac;
+            out[f * ch + c] =
+                clean(input[i0 * ch + c]) * (1.0 - frac) + clean(input[i1 * ch + c]) * frac;
         }
     }
     out
@@ -142,9 +180,11 @@ pub fn resample(input: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
 
 /// Pitch-shift by `semitones` without changing duration.
 pub fn pitch_shift(input: &[f32], channels: usize, semitones: f64) -> Vec<f32> {
-    if semitones.abs() < 1e-9 {
-        return input.to_vec();
+    if !semitones.is_finite() || semitones.abs() < 1e-9 {
+        return input.iter().map(|&s| clean(s)).collect();
     }
+    // Beyond +/-4 octaves the intermediate resample is unbounded.
+    let semitones = semitones.clamp(-48.0, 48.0);
     let ratio = 2f64.powf(-semitones / 12.0);
     let resampled = resample(input, channels, ratio);
     let mut out = time_stretch(&resampled, channels, 1.0 / ratio);
@@ -159,15 +199,15 @@ pub fn loop_crossfade(input: &[f32], channels: usize, fade_frames: usize) -> Vec
     let ch = channels.max(1);
     let frames = input.len() / ch;
     if fade_frames == 0 || fade_frames >= frames {
-        return input.to_vec();
+        return input.iter().map(|&s| clean(s)).collect();
     }
     let keep = frames - fade_frames;
-    let mut out = input[..keep * ch].to_vec();
+    let mut out: Vec<f32> = input[..keep * ch].iter().map(|&s| clean(s)).collect();
     for i in 0..fade_frames {
         let t = i as f32 / fade_frames as f32;
         for c in 0..ch {
-            let head = input[i * ch + c];
-            let tail = input[(keep + i) * ch + c];
+            let head = clean(input[i * ch + c]);
+            let tail = clean(input[(keep + i) * ch + c]);
             out[i * ch + c] = head * t.sqrt() + tail * (1.0 - t).sqrt();
         }
     }
@@ -267,6 +307,28 @@ pub fn conform_hq(
     target_bpm: f64,
     semitones: f64,
 ) -> Option<Vec<f32>> {
+    if channels == 0
+        || channels > 8
+        || !(1_000..=768_000).contains(&sample_rate)
+        || !source_bpm.is_finite()
+        || !target_bpm.is_finite()
+        || source_bpm <= 0.0
+        || target_bpm <= 0.0
+        || !semitones.is_finite()
+        || samples.len() > MAX_OUTPUT_SAMPLES
+    {
+        return None;
+    }
+    // Output length scales with source/target tempo; refuse work that
+    // would exceed the same output cap as the WSOLA path.
+    let expected = samples.len() as f64 * source_bpm / target_bpm;
+    if !expected.is_finite() || expected > MAX_OUTPUT_SAMPLES as f64 {
+        return None;
+    }
+    if samples.is_empty() {
+        return Some(Vec::new());
+    }
+    let semitones = semitones.clamp(-48.0, 48.0);
     let tempo = timestretch::TempoRate::from_bpm(source_bpm, target_bpm).ok()?;
     let pitch = timestretch::PitchRatio::from_semitones(semitones).ok()?;
     let config = timestretch::SessionConfig {
@@ -280,7 +342,16 @@ pub fn conform_hq(
         },
         ..Default::default()
     };
-    timestretch::render(samples, config).ok().map(|r| r.samples)
+    let sanitized: Vec<f32>;
+    let samples = if samples.iter().all(|s| s.is_finite()) {
+        samples
+    } else {
+        sanitized = samples.iter().map(|&s| clean(s)).collect();
+        &sanitized
+    };
+    timestretch::render(samples, config)
+        .ok()
+        .map(|r| r.samples.into_iter().map(clean).collect())
 }
 
 #[cfg(test)]

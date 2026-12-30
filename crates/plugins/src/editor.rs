@@ -60,6 +60,15 @@ const SERVICE_INTERVAL: Duration = Duration::from_millis(10);
 /// adjust too-short periods).
 const MIN_TIMER_PERIOD: Duration = Duration::from_millis(10);
 
+/// Clamp a plug-in-reported GUI size to something a parent window can
+/// actually be (0 or u32::MAX dimensions break native window calls).
+fn sanitize_gui_size(size: GuiSize) -> GuiSize {
+    GuiSize {
+        width: size.width.clamp(1, 16_384),
+        height: size.height.clamp(1, 16_384),
+    }
+}
+
 /// One registered CLAP timer.
 #[derive(Clone, Debug)]
 struct TimerEntry {
@@ -115,9 +124,15 @@ impl EditorShared {
     /// Register a timer ticking every `period_ms` (clamped to
     /// [`MIN_TIMER_PERIOD`]), first tick one period after `now`.
     pub(crate) fn register_timer(&mut self, period_ms: u32, now: Instant) -> TimerId {
-        let period = Duration::from_millis(u64::from(period_ms)).max(MIN_TIMER_PERIOD);
+        // Cap at an hour: `now + period` for a u32::MAX-ms period can
+        // overflow Instant on some platforms.
+        let period = Duration::from_millis(u64::from(period_ms))
+            .clamp(MIN_TIMER_PERIOD, Duration::from_secs(3_600));
         let id = TimerId(self.next_timer_id);
         self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+        if self.timers.len() >= 1_024 {
+            self.timers.remove(0);
+        }
         self.timers.push(TimerEntry {
             id,
             period,
@@ -155,6 +170,9 @@ impl EditorShared {
         if let Some(entry) = self.fds.iter_mut().find(|(known, _)| *known == fd) {
             entry.1 = flags;
         } else {
+            if self.fds.len() >= 1_024 {
+                self.fds.remove(0);
+            }
             self.fds.push((fd, flags));
         }
     }
@@ -815,7 +833,8 @@ impl EditorSession {
                     if self.can_resize {
                         if let Some(gui) = self.gui() {
                             let handle = self.instance.plugin_handle();
-                            let adjusted = gui.adjust_size(&handle, size).unwrap_or(size);
+                            let adjusted =
+                                sanitize_gui_size(gui.adjust_size(&handle, size).unwrap_or(size));
                             if adjusted != size {
                                 if let Some(parent) = &mut self.parent {
                                     parent.resize(adjusted);
@@ -848,7 +867,7 @@ impl EditorSession {
         if closed.is_some() {
             return false;
         }
-        if let Some(size) = resize_request {
+        if let Some(size) = resize_request.map(sanitize_gui_size) {
             // The plug-in asked for this size, so it already knows; the
             // host only has to resize the parent around it (no set_size
             // call back). Floating windows are the plug-in's own.
@@ -1068,7 +1087,7 @@ fn create_clap_session(path: &Path, plugin_id: &str) -> Result<EditorSession, St
                 .map_err(|e| format!("failed to show plug-in GUI: {e}"))?;
             return Ok((None, false, DEFAULT_SIZE));
         }
-        let size = gui.get_size(&handle).unwrap_or(DEFAULT_SIZE);
+        let size = sanitize_gui_size(gui.get_size(&handle).unwrap_or(DEFAULT_SIZE));
         let mut parent = ParentWindow::new(&title, size)?;
         // SAFETY: parent stays alive in the session until after
         // gui.destroy in teardown.

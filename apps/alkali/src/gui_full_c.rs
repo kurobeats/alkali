@@ -337,25 +337,32 @@ pub(crate) struct PluginGroup {
 /// Group entries by category/vendor/format. Groups sort by label;
 /// entries inside a group sort by name (case-insensitive).
 pub(crate) fn group_plugins(entries: &[PluginEntry], by: PluginGroupBy) -> Vec<PluginGroup> {
+    // Hash-indexed grouping: the linear scan was O(entries x groups)
+    // and ran every frame in the chooser (10k plug-ins x 1k vendors).
     let mut groups: Vec<PluginGroup> = Vec::new();
+    let mut by_label: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
         let label = match by {
             PluginGroupBy::Category => entry.category_label().to_string(),
             PluginGroupBy::Vendor => entry.vendor_label().to_string(),
             PluginGroupBy::Format => entry.format.label().to_string(),
         };
-        match groups.iter_mut().find(|g| g.label == label) {
-            Some(g) => g.indices.push(i),
-            None => groups.push(PluginGroup {
-                label,
-                indices: vec![i],
-            }),
+        match by_label.get(&label) {
+            Some(&g) => groups[g].indices.push(i),
+            None => {
+                by_label.insert(label.clone(), groups.len());
+                groups.push(PluginGroup {
+                    label,
+                    indices: vec![i],
+                });
+            }
         }
     }
     for g in &mut groups {
-        g.indices.sort_by_key(|&i| entries[i].name.to_lowercase());
+        g.indices
+            .sort_by_cached_key(|&i| entries[i].name.to_lowercase());
     }
-    groups.sort_by_key(|g| g.label.to_lowercase());
+    groups.sort_by_cached_key(|g| g.label.to_lowercase());
     groups
 }
 
@@ -585,6 +592,13 @@ impl PluginChain {
     /// Append a plug-in; returns its slot index. Duplicates are allowed
     /// (two delays in a row is a legitimate chain).
     pub(crate) fn add(&mut self, entry: PluginEntry) -> usize {
+        // Rapid Add/double-click storms must not grow the chain
+        // without bound (strip painting + apply are O(slots)/frame).
+        const MAX_SLOTS: usize = 256;
+        if self.slots.len() >= MAX_SLOTS {
+            self.selected = Some(self.slots.len() - 1);
+            return self.slots.len() - 1;
+        }
         let mut slot = ChainSlot::new(entry);
         if slot.entry.format == PluginFormat::Builtin {
             if let Some((_, default, _, _)) = builtin_param_spec(&slot.entry.name) {
@@ -666,15 +680,18 @@ impl PluginChain {
 
     /// Amount stored on a built-in slot (param id 0), or its default.
     pub(crate) fn builtin_amount(slot: &ChainSlot) -> f64 {
-        let default = builtin_param_spec(&slot.entry.name)
-            .map(|(_, d, _, _)| d)
-            .unwrap_or(0.0);
+        let (default, lo, hi) = builtin_param_spec(&slot.entry.name)
+            .map(|(_, d, lo, hi)| (d, lo, hi))
+            .unwrap_or((0.0, 0.0, 1.0));
+        // Clamp to the slider spec: a crafted preset amount of 1e9
+        // otherwise writes straight into track FX gains.
         slot.param_values
             .iter()
             .find(|(id, _)| *id == 0)
             .map(|(_, v)| *v)
             .filter(|v| v.is_finite())
             .unwrap_or(default)
+            .clamp(lo, hi)
     }
 
     /// Store preset state on a slot (name + parameter values + state blob).
@@ -703,6 +720,14 @@ impl PluginChain {
 
     pub(crate) fn from_preset_json(json: &str) -> Result<Self, String> {
         let mut chain: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        chain.slots.truncate(256);
+        for slot in &mut chain.slots {
+            slot.param_values.retain(|(_, v)| v.is_finite());
+            slot.param_values.truncate(4096);
+            if slot.state_b64.len() > 16 * 1024 * 1024 {
+                slot.state_b64.clear();
+            }
+        }
         chain.selected = if chain.slots.is_empty() {
             None
         } else {
@@ -875,6 +900,11 @@ pub(crate) struct PluginChooserState {
     search_focused: bool,
     /// Empty-chain OK was clicked once; second click confirms clearing.
     confirm_clear_insert: bool,
+    /// Cached category tree + visible indices, keyed by an entries
+    /// fingerprint (and filter/search/disabled for visible). The
+    /// chooser previously regrouped + resorted every frame.
+    cached_nodes: Option<(u64, Vec<CategoryNode>)>,
+    cached_visible: Option<(u64, Vec<usize>)>,
 }
 
 impl Default for PluginChooserState {
@@ -895,6 +925,8 @@ impl Default for PluginChooserState {
             scan_rx: None,
             search_focused: false,
             confirm_clear_insert: false,
+            cached_nodes: None,
+            cached_visible: None,
         }
     }
 }
@@ -977,13 +1009,60 @@ impl PluginChooserState {
             })
             .map(|(i, _)| i)
             .collect();
-        indices.sort_by(|&a, &b| {
-            self.entries[a]
-                .name
-                .to_lowercase()
-                .cmp(&self.entries[b].name.to_lowercase())
-        });
+        indices.sort_by_cached_key(|&i| self.entries[i].name.to_lowercase());
         indices
+    }
+
+    fn entries_fingerprint(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ self.entries.len() as u64;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for e in &self.entries {
+            mix(e.name.as_bytes());
+            mix(e.vendor.as_bytes());
+            mix(e.category.as_bytes());
+            mix(&[e.format as u8, e.is_instrument as u8, e.automatable as u8]);
+        }
+        hash
+    }
+
+    pub(crate) fn category_nodes(&mut self) -> Vec<CategoryNode> {
+        let key = self.entries_fingerprint();
+        if let Some((k, nodes)) = &self.cached_nodes {
+            if *k == key {
+                return nodes.clone();
+            }
+        }
+        let nodes = category_tree(&self.entries);
+        self.cached_nodes = Some((key, nodes.clone()));
+        nodes
+    }
+
+    pub(crate) fn visible_indices_cached(&mut self) -> Vec<usize> {
+        let mut key = self.entries_fingerprint();
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                key ^= b as u64;
+                key = key.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(self.filter.label().as_bytes());
+        mix(self.search.as_bytes());
+        for d in &self.disabled_instruments {
+            mix(d.as_bytes());
+        }
+        if let Some((k, visible)) = &self.cached_visible {
+            if *k == key {
+                return visible.clone();
+            }
+        }
+        let visible = self.visible_indices();
+        self.cached_visible = Some((key, visible.clone()));
+        visible
     }
 
     /// Add the currently selected entry to the chain.
@@ -1195,7 +1274,7 @@ pub(crate) fn plugin_chooser_ui(
             // (reference: folder combo left, small icons right).
             ui.horizontal(|ui| {
                 let mut filter_label = state.filter.label();
-                let nodes = category_tree(&state.entries);
+                let nodes = state.category_nodes();
                 ui.style_mut().visuals.widgets.inactive.bg_fill = palette().field_bg;
                 ui.style_mut().visuals.widgets.hovered.bg_fill = palette().field_bg;
                 egui::ComboBox::from_id_salt("chooser-category-path")
@@ -1284,7 +1363,7 @@ pub(crate) fn plugin_chooser_ui(
                                     .auto_shrink([false, false])
                                     .max_height(list_h)
                                     .show(ui, |ui| {
-                                        let nodes = category_tree(&state.entries);
+                                        let nodes = state.category_nodes();
                                         // Reference tree (19): Audio FX with
                                         // All/Automatable/Packaged Chains/
                                         // Built-in/Third Party/Track Optimized.
@@ -1365,7 +1444,7 @@ pub(crate) fn plugin_chooser_ui(
                                     .auto_shrink([false, false])
                                     .max_height(list_h)
                                     .show(ui, |ui| {
-                                        let visible = state.visible_indices();
+                                        let visible = state.visible_indices_cached();
                                         if visible.is_empty() {
                                             ui.weak(if state.scanned {
                                                 "No plug-ins match."
@@ -3867,7 +3946,16 @@ fn group_thousands(n: u64) -> String {
 /// `nominal_fps`, dropping two frame numbers per minute (except every
 /// tenth) when `drop` is set.
 pub(crate) fn format_timecode(secs: f64, nominal_fps: u32, real_fps: f64, drop: bool) -> String {
-    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    let secs = if secs.is_finite() {
+        secs.clamp(0.0, 1e9)
+    } else {
+        0.0
+    };
+    let real_fps = if real_fps.is_finite() && real_fps > 0.0 {
+        real_fps
+    } else {
+        nominal_fps.max(1) as f64
+    };
     let frames = (secs * real_fps).round() as u64;
     if drop {
         // 10-minute block: 9 minutes of 1798 frames + 1 of 1800.
@@ -3912,12 +4000,12 @@ pub(crate) fn format_readout(format: TimeRulerFormat, beat: f32, ctx: &RulerCont
                 0.0
             };
             let per_bar = ctx.beats_per_bar();
-            let bar = (beat / per_bar).floor() as u64 + 1;
+            let bar = ((beat / per_bar).floor() as u64).saturating_add(1);
             let in_bar = beat % per_bar;
             format!(
                 "{}.{}.{:03}",
                 bar,
-                in_bar.floor() as u64 + 1,
+                (in_bar.floor() as u64).saturating_add(1),
                 (in_bar.fract() * 1000.0).round() as u64 % 1000
             )
         }
@@ -3947,6 +4035,12 @@ pub(crate) fn format_readout(format: TimeRulerFormat, beat: f32, ctx: &RulerCont
 
 /// Film feet+frames at 24 fps; `frames_per_foot` is 40 (16mm) or 16 (35mm).
 fn feet_and_frames(secs: f64, frames_per_foot: u64) -> String {
+    let frames_per_foot = frames_per_foot.max(1);
+    let secs = if secs.is_finite() {
+        secs.clamp(0.0, 1e9)
+    } else {
+        0.0
+    };
     let frames = (secs * 24.0).round() as u64;
     format!(
         "{}+{:02}",
@@ -4032,7 +4126,10 @@ pub(crate) fn ruler_labels(
         .copied()
         .find(|s| s * px >= 72.0)
         .unwrap_or_else(|| *candidates.last().unwrap_or(&4.0));
-    let first_index = (start_beat as f64 / step).ceil() as i64;
+    // Clamp to >= 0 first: from a huge negative start the loop
+    // below incremented index-by-index toward 0 without pushing
+    // (labels.len() cap never fired) — an effective hang.
+    let first_index = ((start_beat.max(0.0) as f64 / step).ceil() as i64).max(0);
     let mut labels = Vec::new();
     let mut index = first_index;
     loop {
@@ -4047,7 +4144,7 @@ pub(crate) fn ruler_labels(
                 major: index.rem_euclid(4) == 0,
             });
         }
-        index += 1;
+        index = index.saturating_add(1);
     }
     labels
 }
@@ -4163,12 +4260,38 @@ impl EnvelopeClipboard {
                 super::super::EnvPoint((at_beat + point.0).max(0.0), value, point.2.clone())
             })
             .collect();
-        env.retain(|p| !pasted.iter().any(|q| (p.0 - q.0).abs() < 0.01));
+        // Sorted-merge instead of retain-any + position-per-point
+        // (both O(env x pasted): pasting a select-all clipboard
+        // into a large envelope hung quadratically, worse on
+        // every repeat paste).
+        let mut pasted_sorted = pasted.clone();
+        pasted_sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        env.retain(|p| {
+            let i = pasted_sorted.partition_point(|q| q.0 < p.0 - 0.01);
+            !pasted_sorted
+                .get(i)
+                .is_some_and(|q| (p.0 - q.0).abs() < 0.01)
+        });
         env.extend(pasted.iter().cloned());
         env.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         pasted
             .iter()
-            .filter_map(|q| env.iter().position(|p| (p.0 - q.0).abs() < 0.01))
+            .filter_map(|q| {
+                // Closest point within tolerance (checking only
+                // the partition candidate missed exact matches
+                // when neighbours sit one tolerance away).
+                let i = env.partition_point(|p| p.0 < q.0);
+                [i.checked_sub(1), Some(i)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&j| env.get(j).is_some_and(|p| (p.0 - q.0).abs() < 0.01))
+                    .min_by(|&a, &b| {
+                        (env[a].0 - q.0)
+                            .abs()
+                            .partial_cmp(&(env[b].0 - q.0).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            })
             .collect()
     }
 }
@@ -4186,15 +4309,23 @@ pub(crate) fn env_copy(env: &[super::super::EnvPoint], indices: &[usize]) -> Env
     let Some(&first) = indices.first() else {
         return EnvelopeClipboard::default();
     };
-    let origin = env[first].0;
-    EnvelopeClipboard {
-        points: indices
-            .iter()
-            .map(|&i| {
-                super::super::EnvPoint((env[i].0 - origin).max(0.0), env[i].1, env[i].2.clone())
-            })
-            .collect(),
-    }
+    // Earliest beat is the origin, not the first index: an
+    // unsorted envelope (or reversed selection) previously
+    // collapsed every earlier point onto beat 0.
+    let _ = first;
+    let origin = indices
+        .iter()
+        .map(|&i| env[i].0)
+        .filter(|b| b.is_finite())
+        .fold(f32::INFINITY, f32::min);
+    let origin = if origin.is_finite() { origin } else { 0.0 };
+    let mut points: Vec<_> = indices
+        .iter()
+        .filter(|&&i| env[i].0.is_finite() && env[i].1.is_finite())
+        .map(|&i| super::super::EnvPoint((env[i].0 - origin).max(0.0), env[i].1, env[i].2.clone()))
+        .collect();
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    EnvelopeClipboard { points }
 }
 
 /// Copy every point inside a beat range (inclusive).
@@ -4229,12 +4360,20 @@ pub(crate) fn env_cut(
 
 /// Delete the given points; returns how many were removed.
 pub(crate) fn env_delete(env: &mut Vec<super::super::EnvPoint>, indices: &[usize]) -> usize {
-    let mut indices = valid_indices(env, indices);
+    // Single retain pass; remove-per-index was O(n^2) on
+    // select-all delete of a large envelope.
+    let indices = valid_indices(env, indices);
     let count = indices.len();
-    indices.sort_unstable_by(|a, b| b.cmp(a));
-    for i in indices {
-        env.remove(i);
+    if count == 0 {
+        return 0;
     }
+    let drop: std::collections::HashSet<usize> = indices.into_iter().collect();
+    let mut i = 0;
+    env.retain(|_| {
+        let keep = !drop.contains(&i);
+        i += 1;
+        keep
+    });
     count
 }
 
@@ -5190,7 +5329,7 @@ mod tests {
         assert_eq!(state.visible_indices().len(), 2);
         state.filter = PluginFilter::All;
         state.search = "synth".into();
-        let visible = state.visible_indices();
+        let visible = state.visible_indices_cached();
         assert_eq!(visible.len(), 1);
         assert_eq!(state.entries[visible[0]].name, "Mega Synth");
         state.selected_entry = Some(visible[0]);
@@ -5788,5 +5927,72 @@ mod tests {
             let (l, r) = synthetic_peak(i as f32 * 0.25);
             assert!((0.0..=1.0).contains(&l) && (0.0..=1.0).contains(&r));
         }
+    }
+
+    #[test]
+    fn adversarial_chooser_envelope_ruler() {
+        // Empty chooser + stale selection + synthetic frames.
+        let mut state = PluginChooserState {
+            entries: Vec::new(),
+            selected_entry: Some(usize::MAX),
+            ..Default::default()
+        };
+        assert!(state.visible_indices_cached().is_empty());
+        assert_eq!(state.add_selected(), None);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let _ = plugin_chooser_ui(ui, &mut state);
+                });
+            });
+        }
+        // Chain cap under Add storms; crafted amount clamped.
+        let mut chain = PluginChain::default();
+        for _ in 0..300 {
+            chain.add(PluginEntry::builtin("Reverb", "Reverb"));
+        }
+        assert_eq!(chain.slots.len(), 256);
+        chain.slots[0].param_values = vec![(0, 1e9)];
+        assert!(PluginChain::builtin_amount(&chain.slots[0]) <= 0.8);
+        // Reversed/unsorted envelope copy keeps relative spacing.
+        let env = vec![
+            super::super::EnvPoint::new(8.0, 0.8),
+            super::super::EnvPoint::new(2.0, 0.2),
+            super::super::EnvPoint::new(5.0, 0.5),
+        ];
+        let clip = env_copy(&env, &[0, 1, 2]);
+        let beats: Vec<f32> = clip.points.iter().map(|p| p.0).collect();
+        assert_eq!(beats, vec![0.0, 3.0, 6.0]);
+        // Large paste/delete complete (linear-ish) and stay sorted.
+        let mut big: Vec<_> = (0..20_000)
+            .map(|i| super::super::EnvPoint::new(i as f32 * 0.1, 0.5))
+            .collect();
+        let all: Vec<usize> = (0..big.len()).collect();
+        let clip = env_copy(&big, &all);
+        let pasted = clip.paste(&mut big, 5000.0, Some((0.0, 1.5)));
+        assert_eq!(pasted.len(), 20_000);
+        assert!(big.windows(2).all(|w| w[0].0 <= w[1].0));
+        let all: Vec<usize> = (0..big.len()).collect();
+        assert_eq!(env_delete(&mut big, &all), 40_000);
+        assert!(big.is_empty());
+        // Ruler from a huge negative start returns promptly.
+        let labels = ruler_labels(
+            TimeRulerFormat::Measures,
+            -1e30,
+            64.0,
+            10.0,
+            &RulerContext::default(),
+        );
+        assert!(!labels.is_empty() && labels.len() <= 1000);
+        let _ = format_timecode(1e300, 30, f64::NAN, true);
+        let _ = format_readout(TimeRulerFormat::Measures, 1e30, &RulerContext::default());
     }
 }

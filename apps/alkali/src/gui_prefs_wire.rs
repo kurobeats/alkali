@@ -34,6 +34,9 @@ pub(crate) struct WireState {
     pub fx_gesture_pushed: bool,
     pub was_focused: Option<bool>,
     pub marker_prompt: Option<MarkerPrompt>,
+    /// The marker prompt's name field has been focused for this
+    /// prompt (focus is requested once, not every frame).
+    pub marker_prompt_focused: bool,
     /// `(beat, name)` for markers / regions (CD markers).
     pub marker_names: Vec<(f32, String)>,
     pub region_names: Vec<(f32, String)>,
@@ -116,7 +119,11 @@ pub(crate) fn detect_editors_in_path(
         if found.iter().any(|(name, _)| name == display) {
             continue;
         }
-        for dir in std::env::split_paths(path_var).filter(|d| !d.as_os_str().is_empty()) {
+        // Relative PATH entries (".", "bin") would resolve
+        // editors from the current directory: skip them so a
+        // stray ./audacity in a project folder is never offered
+        // as the system editor.
+        for dir in std::env::split_paths(path_var).filter(|d| d.is_absolute()) {
             let candidate = dir.join(program);
             if exists(&candidate) {
                 found.push((
@@ -134,34 +141,46 @@ pub(crate) fn detect_editors_in_path(
 /// plug-in parameter values and chain JSON, bus send). A change
 /// during a frame is an FX parameter edit.
 pub(crate) fn fx_fingerprint(tracks: &[Track]) -> String {
-    let mut out = String::new();
+    // Hash, not a formatted dump: plug-in chain JSON can be
+    // megabytes and this runs twice per frame while the
+    // undo-for-FX preference is on.
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for t in tracks {
-        out.push_str(&format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?};",
-            t.fx_cutoff.to_bits(),
-            t.fx_delay_mix.to_bits(),
-            t.fx_reverb_mix.to_bits(),
-            t.fx_chorus.to_bits(),
-            t.fx_flange.to_bits(),
-            t.fx_drive.to_bits(),
-            t.fx_phaser.to_bits(),
-            t.fx_ring.to_bits(),
-            t.fx_autopan.to_bits(),
-            t.fx_conv.to_bits(),
-            t.eq_low.to_bits(),
-            t.eq_mid.to_bits(),
-            t.eq_high.to_bits(),
-            t.bus_send.to_bits(),
-            t.param_values,
-            t.plugin_chain_json,
-        ));
+        for value in [
+            t.fx_cutoff,
+            t.fx_delay_mix,
+            t.fx_reverb_mix,
+            t.fx_chorus,
+            t.fx_flange,
+            t.fx_drive,
+            t.fx_phaser,
+            t.fx_ring,
+            t.fx_autopan,
+            t.fx_conv,
+            t.eq_low,
+            t.eq_mid,
+            t.eq_high,
+            t.bus_send,
+        ] {
+            value.to_bits().hash(&mut hasher);
+        }
+        t.param_values.len().hash(&mut hasher);
+        for (id, value) in &t.param_values {
+            id.hash(&mut hasher);
+            value.to_bits().hash(&mut hasher);
+        }
+        t.plugin_chain_json.hash(&mut hasher);
     }
-    out
+    format!("{:016x}", hasher.finish())
 }
 
 /// Infer a context-sensitive undo action name by diffing the undo
 /// snapshot against the current project JSON.
 pub(crate) fn undo_label_from_diff(before_json: &str, after_json: &str) -> String {
+    if before_json.len() > 8_000_000 || after_json.len() > 8_000_000 {
+        return "Edit".into();
+    }
     let (Ok(before), Ok(after)) = (
         serde_json::from_str::<serde_json::Value>(before_json),
         serde_json::from_str::<serde_json::Value>(after_json),
@@ -280,7 +299,12 @@ pub(crate) fn mix_preview_samples(buffers: &[Vec<f32>]) -> Vec<f32> {
     let mut out = vec![0.0f32; frames];
     for buffer in buffers {
         for (o, s) in out.iter_mut().zip(buffer.iter()) {
-            *o += s;
+            // One NaN sample must not poison the whole mix.
+            *o += if s.is_finite() {
+                s.clamp(-8.0, 8.0)
+            } else {
+                0.0
+            };
         }
     }
     if buffers.len() > 1 {
@@ -301,12 +325,30 @@ pub(crate) fn surround_channel_pair(
     start_frame: usize,
 ) -> Vec<f32> {
     let frames = samples6.len() / 6;
-    let mut out = Vec::with_capacity(frames.saturating_sub(start_frame) * 2);
+    let mut out = Vec::with_capacity(frames.saturating_sub(start_frame).saturating_mul(2));
     for f in start_frame..frames {
         out.push(samples6[f * 6 + ch_a.min(5)]);
         out.push(samples6[f * 6 + ch_b.min(5)]);
     }
     out
+}
+
+/// Split a configured editor entry into program + arguments.
+/// A program that is an existing file path is used whole, so
+/// paths containing spaces ("C:\\Program Files\\...") are not
+/// chopped at the first space; otherwise the first whitespace-
+/// separated token is the program and the rest are arguments.
+pub(crate) fn parse_editor_program(program: &str) -> Option<(String, Vec<String>)> {
+    let program = program.trim();
+    if program.is_empty() {
+        return None;
+    }
+    if std::path::Path::new(program).is_file() {
+        return Some((program.to_string(), Vec::new()));
+    }
+    let mut parts = program.split_whitespace();
+    let exe = parts.next()?.to_string();
+    Some((exe, parts.take(32).map(str::to_string).collect()))
 }
 
 impl AlkaliApp {
@@ -325,7 +367,7 @@ impl AlkaliApp {
     pub(super) fn quick_fade_frames(&self, track: &Track) -> usize {
         let prefs = &self.dialog_state.prefs;
         if track.quick_fade && prefs.quick_fade_edges {
-            (prefs.quick_fade_ms as usize * SR as usize) / 1000
+            ((prefs.quick_fade_ms.min(1000) as u64 * SR as u64) / 1000) as usize
         } else {
             0
         }
@@ -455,6 +497,11 @@ impl AlkaliApp {
     /// `beat`, prompting for a name first when the preference is on.
     /// Toggling an existing marker off never prompts.
     pub(crate) fn request_marker(&mut self, region: bool, beat: f32) {
+        if !beat.is_finite() {
+            self.status = "Marker position is not finite".into();
+            return;
+        }
+        let beat = beat.clamp(0.0, 10_000_000.0);
         let exists = if region {
             self.cd_markers.contains(&beat)
         } else {
@@ -471,12 +518,19 @@ impl AlkaliApp {
                 beat,
                 name: format!("{} {n}", if region { "Region" } else { "Marker" }),
             });
+            self.wire.marker_prompt_focused = false;
             return;
         }
         self.add_marker_named(region, beat, "");
     }
 
     pub(crate) fn add_marker_named(&mut self, region: bool, beat: f32, name: &str) {
+        if !beat.is_finite() {
+            return;
+        }
+        let beat = beat.clamp(0.0, 10_000_000.0);
+        let name: String = name.chars().take(256).collect();
+        let name = name.as_str();
         self.push_undo_labeled(if region {
             "Insert Region"
         } else {
@@ -535,11 +589,17 @@ impl AlkaliApp {
                             egui::TextEdit::singleline(&mut prompt.name)
                                 .desired_width(220.0)
                                 .min_size(egui::vec2(220.0, 21.0))
+                                .char_limit(256)
                                 .background_color(super::gui_theme::palette().field_bg),
                         );
-                        resp.request_focus();
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            confirm = true;
+                        // Focus once per prompt. Requesting focus
+                        // every frame stole it back from the
+                        // buttons and made Enter (which surrenders
+                        // focus) never register as lost_focus, so
+                        // neither Enter nor Esc worked here.
+                        if !self.wire.marker_prompt_focused {
+                            resp.request_focus();
+                            self.wire.marker_prompt_focused = true;
                         }
                     });
                     ui.weak(format!("At beat {:.1}", prompt.beat));
@@ -555,12 +615,21 @@ impl AlkaliApp {
                     }
                 });
             });
+        if !confirm && !cancel && open {
+            if gui_dialogs::esc_pressed_unconditional(ctx) {
+                cancel = true;
+            } else if gui_dialogs::enter_pressed_unconditional(ctx) {
+                confirm = true;
+            }
+        }
         if confirm {
             if let Some(prompt) = self.wire.marker_prompt.take() {
                 self.add_marker_named(prompt.region, prompt.beat, &prompt.name);
             }
+            self.wire.marker_prompt_focused = false;
         } else if cancel || !open {
             self.wire.marker_prompt = None;
+            self.wire.marker_prompt_focused = false;
             self.status = "Marker insertion cancelled".into();
         }
     }
@@ -634,7 +703,11 @@ impl AlkaliApp {
         self.wire.clock_last_tick = alkali_midi::clock_ticks_due(start_beat as f64);
         let fps = fx.sync.generate_frame_rate as f64;
         let seconds = beat_to_seconds(&self.play_markers, self.bpm, start_beat);
-        self.wire.mtc_last_piece = (seconds * fps * 4.0).floor() as i64;
+        self.wire.mtc_last_piece = if seconds.is_finite() && fps.is_finite() {
+            (seconds * fps * 4.0).floor() as i64
+        } else {
+            0
+        };
     }
 
     pub(crate) fn on_playback_stopped(&mut self) {
@@ -661,7 +734,7 @@ impl AlkaliApp {
         let ports = self.clock_ports();
         if !ports.is_empty() {
             let due = alkali_midi::clock_ticks_due(beat);
-            let send = (due - self.wire.clock_last_tick).clamp(0, 96);
+            let send = due.saturating_sub(self.wire.clock_last_tick).clamp(0, 96);
             for _ in 0..send {
                 for port in &ports {
                     self.send_midi(port.as_deref(), &[alkali_midi::MIDI_CLOCK]);
@@ -674,10 +747,16 @@ impl AlkaliApp {
         if let Some(device) = &fx.sync.generate_timecode_device {
             let fps = fx.sync.generate_frame_rate as f64;
             let seconds = beat_to_seconds(&self.play_markers, self.bpm, beat as f32);
-            let piece_due = (seconds * fps * 4.0).floor() as i64;
-            let send = (piece_due - self.wire.mtc_last_piece).clamp(0, 32);
+            let piece_due = if seconds.is_finite() && fps.is_finite() {
+                (seconds * fps * 4.0).floor() as i64
+            } else {
+                self.wire.mtc_last_piece
+            };
+            let send = piece_due
+                .saturating_sub(self.wire.mtc_last_piece)
+                .clamp(0, 32);
             for i in 0..send {
-                let piece = (self.wire.mtc_last_piece + 1 + i).rem_euclid(8) as u8;
+                let piece = self.wire.mtc_last_piece.saturating_add(1 + i).rem_euclid(8) as u8;
                 let msg = alkali_midi::mtc_quarter_frame(seconds, fps, piece);
                 self.send_midi(Some(device), &msg);
             }
@@ -753,14 +832,11 @@ impl AlkaliApp {
     }
 
     pub(crate) fn launch_editor(&mut self, app_name: &str, program: &str, path: &str) {
-        // Program may be a bare name (PATH lookup) or a full path;
-        // a configured entry may also carry arguments.
-        let mut parts = program.split_whitespace();
-        let Some(exe) = parts.next() else {
+        let Some((exe, args)) = parse_editor_program(program) else {
             self.status = format!("Editing app {app_name}: empty program");
             return;
         };
-        let args: Vec<&str> = parts.collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match std::process::Command::new(exe)
             .args(&args)
             .arg(path)
@@ -1046,5 +1122,53 @@ mod tests {
         app.dialog_state.prefs.buffer_seconds = 0.5;
         app.dialog_state.prefs.sample_rate = 48_000;
         assert_eq!(app.ring_frames(), 24_000);
+    }
+    #[test]
+    fn adversarial_wire_helpers() {
+        // Relative PATH entries are never searched.
+        let path_var = std::env::join_paths([".", "relative/bin", "/usr/bin"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let found = detect_editors_in_path(&path_var, |_| true);
+        assert!(
+            found
+                .iter()
+                .all(|(_, program)| program.starts_with("/usr/bin/")),
+            "{found:?}"
+        );
+        // Editor program parsing keeps spaced paths whole.
+        assert_eq!(parse_editor_program(""), None);
+        assert_eq!(parse_editor_program("   "), None);
+        assert_eq!(
+            parse_editor_program("audacity --flag"),
+            Some(("audacity".to_string(), vec!["--flag".to_string()]))
+        );
+        let dir = std::env::temp_dir().join(format!("alkali-editor-space-{}", std::process::id()));
+        let spaced = dir.join("my editor");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let exe = spaced.join("edit");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            parse_editor_program(&exe.to_string_lossy()),
+            Some((exe.to_string_lossy().into_owned(), Vec::new()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // NaN samples do not poison a preview mix.
+        let mixed = mix_preview_samples(&[vec![f32::NAN, 1.0], vec![1.0, f32::INFINITY]]);
+        assert!(mixed.iter().all(|s| s.is_finite()), "{mixed:?}");
+        // Surround pair with absurd start frame is empty, not a panic.
+        assert!(surround_channel_pair(&[0.0; 12], 4, 5, usize::MAX).is_empty());
+        assert_eq!(surround_channel_pair(&[0.0; 12], 99, 99, 0).len(), 4);
+        // Marker beats are sanitised.
+        let mut app = AlkaliApp::default();
+        app.dialog_state.prefs.prompt_region_marker_names = false;
+        app.request_marker(false, f32::NAN);
+        assert!(app.markers.iter().all(|b| b.is_finite()));
+        app.request_marker(false, f32::INFINITY);
+        assert!(app.markers.iter().all(|b| b.is_finite()));
+        // Undo label on absurd JSON does not parse it.
+        let huge = " ".repeat(8_000_001);
+        assert_eq!(undo_label_from_diff(&huge, "{}"), "Edit");
     }
 }

@@ -21,8 +21,17 @@ fn wave_points() -> Vec<(f32, f32)> {
 /// Draw the logo inside `rect` (assumed roughly square). `dark` picks
 /// the dark-tile variant used on dark surfaces / the window icon.
 pub fn draw_logo(painter: &egui::Painter, rect: Rect, dark: bool) {
-    let u = rect.width() / 512.0;
-    let p = |x: f32, y: f32| Pos2::new(rect.left() + x * u, rect.top() + y * u);
+    if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    // Fit inside the rect (centred) instead of scaling by width
+    // alone, which overflowed vertically in wide-short rects.
+    let u = rect.width().min(rect.height()) / 512.0;
+    let origin = Pos2::new(
+        rect.left() + (rect.width() - 512.0 * u) / 2.0,
+        rect.top() + (rect.height() - 512.0 * u) / 2.0,
+    );
+    let p = |x: f32, y: f32| Pos2::new(origin.x + x * u, origin.y + y * u);
     let (tile, border, mark) = if dark {
         (
             c(0x23, 0x2A, 0x35),
@@ -73,7 +82,14 @@ pub fn draw_logo(painter: &egui::Painter, rect: Rect, dark: bool) {
 
 /// Rasterise the dark-tile logo to RGBA bytes for the window icon,
 /// supersampled 4x. Mirrors `assets/branding/alkali-dark.svg`.
+///
+/// Sizes outside `1..=1024` return an empty buffer instead of
+/// overflowing `size * size * 4` or attempting a multi-gigabyte
+/// allocation (the window icon only ever asks for 64).
 pub fn icon_rgba(size: u32) -> Vec<u8> {
+    if size == 0 || size > 1024 {
+        return Vec::new();
+    }
     fn inside_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
         let mut inside = false;
         let mut j = poly.len() - 1;
@@ -121,7 +137,7 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
         col
     }
     let ss = 4u32;
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    let mut out = Vec::with_capacity(size as usize * size as usize * 4);
     for py in 0..size {
         for px in 0..size {
             let mut acc = [0u32; 4];
@@ -161,5 +177,33 @@ mod tests {
         let centre = (8 * 16 + 8) * 4;
         assert_eq!(rgba[centre + 3], 255);
         assert!(rgba.chunks(4).any(|p| p[2] > 160 && p[0] > 100));
+    }
+    #[test]
+    fn icon_rgba_rejects_absurd_sizes() {
+        assert!(icon_rgba(0).is_empty());
+        assert!(icon_rgba(1025).is_empty());
+        assert!(icon_rgba(u32::MAX).is_empty());
+        assert_eq!(icon_rgba(1).len(), 4);
+    }
+
+    #[test]
+    fn draw_logo_degenerate_rects_do_not_panic() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            for rect in [
+                Rect::from_min_size(Pos2::ZERO, egui::vec2(0.0, 0.0)),
+                Rect::from_min_size(Pos2::ZERO, egui::vec2(-10.0, 50.0)),
+                Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(50.0, 50.0)),
+                Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 20.0)),
+                Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
+            ] {
+                draw_logo(ui.painter(), rect, true);
+                draw_logo(ui.painter(), rect, false);
+            }
+        });
     }
 }

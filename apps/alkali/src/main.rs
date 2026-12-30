@@ -239,14 +239,24 @@ pub(crate) fn paint_event_into_qf(
     bpm: f64,
     quick_fade_frames: usize,
 ) {
-    let frames_per_beat = SR as f64 * 60.0 / bpm;
-    let start = (from_beat * frames_per_beat) as usize;
-    let end = (to_beat * frames_per_beat) as usize;
-    let track_frames = track.samples.len() / 2;
-    if track_frames == 0 {
+    if !bpm.is_finite() || bpm <= 0.0 || !from_beat.is_finite() || !to_beat.is_finite() {
         return;
     }
-    let offset = (source_start_beat * frames_per_beat) as usize;
+    let frames_per_beat = SR as f64 * 60.0 / bpm;
+    if to_beat <= from_beat || to_beat <= 0.0 {
+        return;
+    }
+    // Events can start before beat 0 (legacy projects do): clip
+    // the head and advance the source offset by the clipped part
+    // instead of saturating to 0 and painting the wrong audio.
+    let clip_beats = (-from_beat).max(0.0);
+    let start = ((from_beat + clip_beats) * frames_per_beat) as usize;
+    let end = (to_beat * frames_per_beat) as usize;
+    let track_frames = track.samples.len() / 2;
+    if track_frames == 0 || end <= start {
+        return;
+    }
+    let offset = ((source_start_beat.max(0.0) + clip_beats) * frames_per_beat) as usize;
     let fade_in = if fade_in_beats > 0.0 {
         (fade_in_beats * frames_per_beat) as usize
     } else {
@@ -287,7 +297,7 @@ pub(crate) fn conform(track: &Wav, bpm: f64, semitones: f64) -> Wav {
             track
                 .samples
                 .chunks(ch)
-                .flat_map(|f| [f[0], f[1]])
+                .flat_map(|f| [f[0], *f.get(1).unwrap_or(&f[0])])
                 .collect()
         };
         return Wav {
@@ -297,11 +307,26 @@ pub(crate) fn conform(track: &Wav, bpm: f64, semitones: f64) -> Wav {
             loop_meta: track.loop_meta,
         };
     }
-    let orig_tempo = track
-        .loop_meta
-        .as_ref()
-        .map(|a| a.meta.tempo)
-        .unwrap_or(BPM);
+    // Sanitise tempo/key: a corrupt loop chunk (0, NaN, 1e30 BPM)
+    // previously fed the stretcher a ratio that panicked or
+    // allocated gigabytes. Unknown tempo = play at project tempo.
+    let bpm = if bpm.is_finite() && bpm > 0.0 {
+        bpm.clamp(1.0, 1000.0)
+    } else {
+        BPM
+    };
+    let semitones = if semitones.is_finite() {
+        semitones.clamp(-48.0, 48.0)
+    } else {
+        0.0
+    };
+    let orig_tempo = match track.loop_meta.as_ref().map(|a| a.meta.tempo) {
+        Some(t) if t.is_finite() && (20.0..=1000.0).contains(&t) => t,
+        // Tagged but corrupt tempo: play unstretched.
+        Some(_) => bpm,
+        // Untagged: historical default (generated loops are 120).
+        None => BPM,
+    };
     let ch = track.channels.max(1) as usize;
     let shift = if track
         .loop_meta
@@ -336,7 +361,10 @@ pub(crate) fn conform(track: &Wav, bpm: f64, semitones: f64) -> Wav {
     } else if ch == 1 {
         shifted.iter().flat_map(|&s| [s, s]).collect()
     } else {
-        shifted.chunks(ch).flat_map(|f| [f[0], f[1]]).collect()
+        shifted
+            .chunks(ch)
+            .flat_map(|f| [f[0], *f.get(1).unwrap_or(&f[0])])
+            .collect()
     };
     Wav {
         sample_rate: track.sample_rate,
@@ -346,8 +374,96 @@ pub(crate) fn conform(track: &Wav, bpm: f64, semitones: f64) -> Wav {
     }
 }
 
+/// Write via a temp file in the same directory + rename, so a
+/// failed/interrupted write never truncates an existing file
+/// (the old fs::write destroyed the previous render first).
+/// Symlinks are written through (rename would replace the link),
+/// and if the directory is read-only but the existing file is
+/// writable, fall back to a direct write rather than failing.
+pub(crate) fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let target = std::path::Path::new(path);
+    if std::fs::symlink_metadata(target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return std::fs::write(target, bytes).map_err(|e| format!("could not write {path}: {e}"));
+    }
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "alkali-out".to_string());
+    // create_new with an attempt suffix: a predictable temp name
+    // let a pre-planted symlink redirect the write (the GUI's
+    // atomic_write already did this; the CLI path did not).
+    use std::io::Write as _;
+    let mut tmp = dir.join(format!(".{name}.alkali-tmp-{}", std::process::id()));
+    let mut result: Result<(), std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "temp file exists",
+    ));
+    for attempt in 0..100 {
+        tmp = dir.join(format!(
+            ".{name}.alkali-tmp-{}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                result = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| std::fs::rename(&tmp, target));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                result = Err(e);
+                continue;
+            }
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            // Read-only-dir fallback only on permission failure:
+            // a disk-full temp write must not truncate the
+            // existing file via a direct write.
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && target.exists()
+                && std::fs::write(target, bytes).is_ok()
+            {
+                Ok(())
+            } else {
+                Err(format!("could not write {path}: {e}"))
+            }
+        }
+    }
+}
+
+/// True when two paths name the same existing file (canonical
+/// comparison, so `a.wav`, `./a.wav` and symlinks all match).
+pub(crate) fn same_file(a: &str, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => std::path::Path::new(a) == b,
+    }
+}
+
 pub(crate) fn demo(out: &str, bpm: f64, semitones: f64) -> Result<String, String> {
-    if !bpm.is_finite() || !(1.0..=1000.0).contains(&bpm) {
+    // Floor 20: bpm=1 meant a 32-minute render and a ~700 MB mix
+    // from one CLI argument. Ceiling 1000 matches tempo clamp.
+    if !bpm.is_finite() || !(20.0..=1000.0).contains(&bpm) {
         return Err(format!("invalid bpm: {bpm}"));
     }
     if !semitones.is_finite() || semitones.abs() > 48.0 {
@@ -374,7 +490,7 @@ pub(crate) fn demo(out: &str, bpm: f64, semitones: f64) -> Result<String, String
         samples: mix,
         loop_meta: None,
     };
-    std::fs::write(out, write_wav(&wav)).map_err(|e| format!("could not write {out}: {e}"))?;
+    write_atomic(out, &write_wav(&wav))?;
     Ok(format!(
         "wrote {out}: {:.1}s, {} BPM, painted from 3 generated loop-tagged loops ({} beats each)",
         wav.duration_seconds(),
@@ -383,18 +499,96 @@ pub(crate) fn demo(out: &str, bpm: f64, semitones: f64) -> Result<String, String
     ))
 }
 
+fn refresh_decoded_audio_cap() {
+    alkali_audiofile::set_decoded_audio_limit_gb(gui::saved_decoded_audio_limit_gb());
+}
+
+/// Read an encoded audio file, refusing absurd encoded sizes
+/// before slurping them whole (decoded size is capped separately
+/// in the audiofile crate). The error string is the detail after
+/// `could not read WAV: {path}: `.
+fn read_encoded_audio(path: &str) -> Result<Vec<u8>, String> {
+    refresh_decoded_audio_cap();
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() && meta.len() > alkali_audiofile::max_encoded_bytes() {
+            return Err(alkali_audiofile::decoded_size_limit_message());
+        }
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
 pub(crate) fn read_wav_file(path: &str) -> Result<Wav, String> {
-    let bytes = std::fs::read(path).map_err(|_| format!("could not read WAV: {path}"))?;
-    alkali_audiofile::read_wav(&bytes).map_err(|_| format!("could not read WAV: {path}"))
+    // Message shape is a tested CLI/MCP contract; keep it exact
+    // for ordinary failures. The decoded-size cap is the one
+    // exception: its message must reach the user so they know
+    // to trim/split instead of retrying a "corrupt" file.
+    let bytes = read_encoded_audio(path).map_err(|detail| {
+        if detail.contains("decoded audio too large") {
+            format!("could not read WAV: {path}: {detail}")
+        } else {
+            format!("could not read WAV: {path}")
+        }
+    })?;
+    read_audio_bytes(path, &bytes).map_err(|e| {
+        if e.contains("decoded audio too large") {
+            e
+        } else {
+            format!("could not read WAV: {path}")
+        }
+    })
+}
+
+/// Native WAV first (preserves loop metadata and empty files),
+/// then the general decoder, so FLAC/MP3/Ogg/AIFF/8-bit/32-bit/
+/// RF64 files — renamed or not — work everywhere WAVs do instead
+/// of failing with a bare "could not read WAV".
+pub(crate) fn read_audio_bytes(path: &str, bytes: &[u8]) -> Result<Wav, String> {
+    refresh_decoded_audio_cap();
+    match alkali_audiofile::read_wav(bytes) {
+        Ok(wav) => Ok(wav),
+        Err(wav_err) => {
+            // A RIFF/WAVE file that is truncated or missing chunks
+            // must fail, not be silently salvaged at half length by
+            // the general decoder. Unsupported sample formats
+            // (8/32-bit, float64) still fall through.
+            if matches!(
+                wav_err,
+                alkali_audiofile::WavError::Truncated
+                    | alkali_audiofile::WavError::MissingFmt
+                    | alkali_audiofile::WavError::MissingData
+                    // Over the decoded-size cap: report the cap,
+                    // do not re-decode through the general path.
+                    | alkali_audiofile::WavError::TooLarge
+            ) {
+                return Err(format!("could not read WAV: {path}: {wav_err}"));
+            }
+            let ext = std::path::Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str());
+            alkali_audiofile::try_decode_audio(bytes, ext).map_err(|e| match e {
+                alkali_audiofile::DecodeError::TooLarge => {
+                    format!("could not read WAV: {path}: {e}")
+                }
+                alkali_audiofile::DecodeError::Unsupported => {
+                    format!("could not read WAV: {path}: {wav_err}")
+                }
+            })
+        }
+    }
 }
 
 pub(crate) fn convert_wav(input: &str, output: &str, bitrate_kbps: u32) -> Result<String, String> {
     if !(8..=320).contains(&bitrate_kbps) {
         return Err(format!("invalid bitrate: {bitrate_kbps}"));
     }
-    let bytes = std::fs::read(input).map_err(|e| format!("could not read WAV: {input}: {e}"))?;
-    let wav = alkali_audiofile::read_wav(&bytes)
-        .map_err(|e| format!("could not read WAV: {input}: {e}"))?;
+    if same_file(input, std::path::Path::new(output)) {
+        return Err(format!(
+            "refusing to convert {input} onto itself (would destroy the source)"
+        ));
+    }
+    let bytes =
+        read_encoded_audio(input).map_err(|e| format!("could not read WAV: {input}: {e}"))?;
+    let wav = read_audio_bytes(input, &bytes)?;
     let ch = wav.channels.max(1) as usize;
     let stereo: Vec<f32> = if wav.channels == 2 {
         wav.samples.clone()
@@ -422,7 +616,13 @@ pub(crate) fn convert_wav(input: &str, output: &str, bitrate_kbps: u32) -> Resul
     } else {
         return Err(format!("unsupported output format: {output} (use .wav, .flac, .mp3, .opus, .aiff, .bwf, .rf64)"));
     };
-    std::fs::write(output, &out_bytes).map_err(|e| format!("could not write {output}: {e}"))?;
+    if out_bytes.is_empty() {
+        return Err(format!(
+            "encoder produced no output for {output} (sample rate {} Hz, {} ch)",
+            wav.sample_rate, wav.channels
+        ));
+    }
+    write_atomic(output, &out_bytes)?;
     Ok(format!("wrote {output} ({} KB)", out_bytes.len() / 1024))
 }
 
@@ -447,9 +647,13 @@ pub(crate) fn convert_format_name(output: &str) -> &'static str {
 
 pub(crate) fn import_legacy_report(path: &str) -> Result<(String, Vec<String>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
-    let refs = alkali_project::referenced_media(&bytes);
+    Ok(import_legacy_report_bytes(path, &bytes))
+}
+
+pub(crate) fn import_legacy_report_bytes(path: &str, bytes: &[u8]) -> (String, Vec<String>) {
+    let refs = alkali_project::referenced_media(bytes);
     let mut out = String::new();
-    if let Some(proj) = alkali_project::parse_legacy_project(&bytes) {
+    if let Some(proj) = alkali_project::parse_legacy_project(bytes) {
         out += &format!(
             "{path}: {:.2} BPM, {}/{}, {} tracks\n",
             proj.tempo_bpm,
@@ -485,7 +689,7 @@ pub(crate) fn import_legacy_report(path: &str) -> Result<(String, Vec<String>), 
             out += "(no embedded paths found — send a sample file for structural parsing)\n";
         }
     }
-    Ok((out, refs))
+    (out, refs)
 }
 
 pub(crate) struct PluginScan {
@@ -554,7 +758,25 @@ pub(crate) fn scan_single_plugin(path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Basename of a media path embedded in a legacy project. These
+/// are Windows paths (`C:\Loops\drums.wav`); Path::file_name on
+/// Unix does not split on backslashes, so every referenced file
+/// was reported missing on Linux/macOS.
+pub(crate) fn legacy_media_name(media: &str) -> String {
+    media
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(media)
+        .trim()
+        .to_string()
+}
+
 pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
+    if same_file(path, std::path::Path::new(out)) {
+        return Err(format!(
+            "refusing to render over the project file itself: {path}"
+        ));
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
     let proj = alkali_project::parse_legacy_project(&bytes)
         .ok_or_else(|| format!("could not parse legacy project: {path}"))?;
@@ -569,24 +791,44 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
     if !proj.tempo_bpm.is_finite() || proj.tempo_bpm <= 0.0 {
         return Err(format!("invalid project tempo: {}", proj.tempo_bpm));
     }
-    let frames = (total_beats * 60.0 / proj.tempo_bpm * SR as f64) as usize;
-    let mut mix = vec![0.0f32; frames * 2];
+    // A crafted/corrupt project can place an event years out;
+    // that used to abort the process on a >100 GB allocation.
+    const MAX_RENDER_SECONDS: f64 = 2.0 * 3600.0;
+    let seconds = total_beats.max(0.0) * 60.0 / proj.tempo_bpm;
+    if !seconds.is_finite() || seconds > MAX_RENDER_SECONDS {
+        return Err(format!(
+            "project is {seconds:.0}s long; refusing to render more than {MAX_RENDER_SECONDS:.0}s"
+        ));
+    }
+    let frames = (seconds * SR as f64) as usize;
+    let mut mix: Vec<f32> = Vec::new();
+    mix.try_reserve_exact(frames * 2)
+        .map_err(|_| format!("could not allocate render buffer for {seconds:.0}s"))?;
+    mix.resize(frames * 2, 0.0);
     let mut missing: Vec<String> = Vec::new();
     for track in &proj.tracks {
         let Some(media) = &track.media_path else {
             continue;
         };
-        let name = std::path::Path::new(media)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = legacy_media_name(media);
+        if name.is_empty() {
+            missing.push(media.clone());
+            continue;
+        }
         let file = dir.join(&name);
+        if same_file(out, &file) {
+            return Err(format!(
+                "refusing to render over referenced media file: {}",
+                file.display()
+            ));
+        }
         let Ok(wav_bytes) = std::fs::read(&file) else {
             missing.push(name.clone());
             continue;
         };
-        if name.to_lowercase().ends_with(".mid") {
+        if name.to_lowercase().ends_with(".mid") || name.to_lowercase().ends_with(".midi") {
             let Some(midi) = alkali_midi::parse_smf(&wav_bytes) else {
+                missing.push(format!("{name} (unreadable MIDI)"));
                 continue;
             };
             let mut all_notes: Vec<alkali_midi::Note> = Vec::new();
@@ -642,7 +884,11 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
             }
             continue;
         }
-        let Ok(wav) = alkali_audiofile::read_wav(&wav_bytes) else {
+        // General decoder: MP3/FLAC/AIFF media referenced by a
+        // project used to be dropped silently (not even reported
+        // missing) because only native WAV was tried.
+        let Ok(wav) = read_audio_bytes(&name, &wav_bytes) else {
+            missing.push(format!("{name} (unreadable audio)"));
             continue;
         };
         let conformed = conform(&wav, proj.tempo_bpm, 0.0);
@@ -666,7 +912,7 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
         samples: mix,
         loop_meta: None,
     };
-    std::fs::write(out, write_wav(&wav)).map_err(|e| format!("could not write {out}: {e}"))?;
+    write_atomic(out, &write_wav(&wav))?;
     if !missing.is_empty() {
         return Err(format!(
             "Rendered {out} WITHOUT {} missing media file(s): {}",
@@ -683,17 +929,59 @@ pub(crate) fn render_legacy(path: &str, out: &str) -> Result<String, String> {
 
 const USAGE: &str = "Alkali. Usage:\n  alkali [gui]\n  alkali demo [out.wav] [bpm] [key-shift]\n  alkali info <file.wav|project.acd|project.acd.bak>\n  alkali beatmap <file.wav>\n  alkali scan-plugins\n  alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]\n  alkali import-legacy <project.acd|project.acd.bak>\n  alkali render-legacy <project.acd|project.acd.bak> [out.wav]";
 
+fn usage_exit(usage: &str) -> ! {
+    eprintln!("usage: {usage}");
+    std::process::exit(2);
+}
+
+/// Arity check: extra arguments used to be silently ignored
+/// (`info a.wav b.wav` reported only a.wav, `demo out 120 0 x`
+/// rendered anyway), which hides typos and wrong-file mistakes.
+fn check_arity(args: &[String], min: usize, max: usize, usage: &str) {
+    if args.len() < min || args.len() > max {
+        usage_exit(usage);
+    }
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    // args_os + lossy: env::args() panics on a non-UTF-8 argument
+    // (e.g. a file with invalid-UTF-8 bytes in its name).
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    // `--help`/`-h` anywhere after a known subcommand prints usage
+    // instead of being treated as a filename (`demo --help` used
+    // to render a file literally named --help). Use ./--help for
+    // such a file.
+    const COMMANDS: &[&str] = &[
+        "demo",
+        "mcp",
+        "gui",
+        "info",
+        "beatmap",
+        "scan-one",
+        "scan-plugins",
+        "import-legacy",
+        "convert",
+        "render-legacy",
+    ];
+    if args.get(1).is_some_and(|c| COMMANDS.contains(&c.as_str()))
+        && args[2..].iter().any(|a| a == "--help" || a == "-h")
+    {
+        println!("{USAGE}");
+        return;
+    }
     match args.get(1).map(String::as_str) {
         Some("--help") | Some("-h") | Some("help") => {
+            check_arity(&args, 2, 2, "alkali --help");
             println!("{USAGE}");
         }
         Some("demo") => {
+            check_arity(&args, 2, 5, "alkali demo [out.wav] [bpm] [key-shift]");
             let out = args.get(2).map(String::as_str).unwrap_or("alkali-demo.wav");
             let bpm = match args.get(3) {
                 Some(s) => match s.parse::<f64>() {
-                    Ok(v) if v.is_finite() && (1.0..=1000.0).contains(&v) => v,
+                    Ok(v) if v.is_finite() && (20.0..=1000.0).contains(&v) => v,
                     _ => {
                         eprintln!("invalid bpm: {s}");
                         std::process::exit(1);
@@ -719,19 +1007,32 @@ fn main() {
                 }
             }
         }
-        Some("mcp") => mcp::serve(),
+        Some("mcp") => {
+            check_arity(&args, 2, 2, "alkali mcp");
+            mcp::serve()
+        }
         Some("gui") | None => {
+            check_arity(&args, 1, 2, "alkali [gui]");
             if let Err(e) = gui::run() {
                 eprintln!("GUI failed: {e}");
                 std::process::exit(1);
             }
         }
         Some("info") => {
-            if args.get(2).is_none() {
-                eprintln!("usage: alkali info <file.wav|project.acd|project.acd.bak>");
-                std::process::exit(2);
-            }
+            check_arity(
+                &args,
+                3,
+                3,
+                "alkali info <file.wav|project.acd|project.acd.bak>",
+            );
             let path = args.get(2).map(String::as_str).unwrap_or("");
+            if path.to_ascii_lowercase().ends_with(".json") {
+                eprintln!(
+                    "{path}: JSON project files open in the GUI; \
+                     CLI info supports audio files and legacy .acd/.acd.bak projects"
+                );
+                std::process::exit(1);
+            }
             if alkali_project::is_legacy_project_path(path) {
                 match import_legacy_report(path) {
                     Ok((report, _)) => print!("{report}"),
@@ -770,10 +1071,7 @@ fn main() {
             }
         }
         Some("beatmap") => {
-            if args.get(2).is_none() {
-                eprintln!("usage: alkali beatmap <file.wav>");
-                std::process::exit(2);
-            }
+            check_arity(&args, 3, 3, "alkali beatmap <file.wav>");
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match read_wav_file(path) {
                 Ok(wav) => {
@@ -807,11 +1105,8 @@ fn main() {
             }
         }
         Some("scan-one") => {
-            // Crash-isolated helper: describe one bundle, print JSON lines.
-            let Some(path) = args.get(2) else {
-                eprintln!("scan-one needs a bundle path");
-                std::process::exit(1);
-            };
+            check_arity(&args, 3, 3, "alkali scan-one <bundle>");
+            let path = args.get(2).map(String::as_str).unwrap_or("");
             match alkali_plugins::describe_bundle(&std::path::PathBuf::from(path)) {
                 Ok(infos) => {
                     for i in infos {
@@ -825,6 +1120,7 @@ fn main() {
             }
         }
         Some("scan-plugins") => {
+            check_arity(&args, 2, 2, "alkali scan-plugins");
             let scan = scan_plugins_isolated();
             if scan.discovered == 0 {
                 println!("no CLAP plug-ins found in {}", scan.searched.join(", "));
@@ -837,10 +1133,7 @@ fn main() {
             }
         }
         Some("import-legacy") => {
-            if args.get(2).is_none() {
-                eprintln!("usage: alkali import-legacy <project-file>");
-                std::process::exit(2);
-            }
+            check_arity(&args, 3, 3, "alkali import-legacy <project-file>");
             let path = args.get(2).map(String::as_str).unwrap_or("");
             match import_legacy_report(path) {
                 Ok((report, _)) => print!("{report}"),
@@ -851,16 +1144,25 @@ fn main() {
             }
         }
         Some("convert") => {
-            if args.get(3).is_none() {
-                eprintln!("usage: alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]");
-                std::process::exit(2);
-            }
+            check_arity(
+                &args,
+                4,
+                5,
+                "alkali convert <in.wav> <out.flac|out.mp3|out.opus|out.aiff|out.bwf|out.rf64|out.wav> [bitrate]",
+            );
             let inp = args.get(2).map(String::as_str).unwrap_or("");
             let outp = args.get(3).map(String::as_str).unwrap_or("");
-            let bitrate = args
-                .get(4)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(320);
+            // An unparsable bitrate used to silently become 320.
+            let bitrate = match args.get(4) {
+                Some(s) => match s.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("invalid bitrate: {s}");
+                        std::process::exit(1);
+                    }
+                },
+                None => 320,
+            };
             match convert_wav(inp, outp, bitrate) {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => {
@@ -870,10 +1172,7 @@ fn main() {
             }
         }
         Some("render-legacy") => {
-            if args.get(2).is_none() {
-                eprintln!("usage: alkali render-legacy <project-file> [out.wav]");
-                std::process::exit(2);
-            }
+            check_arity(&args, 3, 4, "alkali render-legacy <project-file> [out.wav]");
             let path = args.get(2).map(String::as_str).unwrap_or("");
             let out = args
                 .get(3)
@@ -1126,5 +1425,123 @@ mod tests {
         );
         let expected_fast = (SR as f64 * 60.0 / 120.0) as usize - 1;
         assert!(fast_nonzero.abs_diff(expected_fast) <= 2);
+    }
+    #[test]
+    fn legacy_media_name_splits_windows_paths() {
+        assert_eq!(legacy_media_name("C:\\Loops\\drums.wav"), "drums.wav");
+        assert_eq!(legacy_media_name("/home/x/bass.mid"), "bass.mid");
+        assert_eq!(legacy_media_name("plain.wav"), "plain.wav");
+        assert_eq!(legacy_media_name("C:\\Loops\\"), "");
+    }
+
+    #[test]
+    fn paint_clips_negative_start_and_rejects_bad_bpm() {
+        let track = constant_track(44_100, 1.0);
+        let mut mix = vec![0.0f32; 44_100 * 2];
+        // Event -1..1 beats at 60 BPM: second half paints, first
+        // half clipped (previously saturated and painted from 0
+        // with the wrong source offset / wrong length).
+        paint_into(&mut mix, &track, -1.0, 1.0, 1.0, 60.0);
+        assert!(mix[22_050 * 2] > 0.9, "clipped event should paint");
+        let mut mix2 = vec![0.0f32; 100];
+        paint_into(&mut mix2, &track, 0.0, 1.0, 1.0, 0.0);
+        paint_into(&mut mix2, &track, 0.0, 1.0, 1.0, f64::NAN);
+        paint_into(&mut mix2, &track, f64::NAN, 1.0, 1.0, 120.0);
+        assert!(mix2.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn conform_survives_corrupt_loop_tempo_and_partial_frames() {
+        for tempo in [0.0, f64::NAN, 1e30, -5.0] {
+            let track = Wav {
+                sample_rate: SR,
+                channels: 2,
+                samples: vec![0.25; 4410],
+                loop_meta: Some(LoopChunk::new(LoopMeta {
+                    track_type: TrackType::Loop,
+                    root_note: Some(45),
+                    beats: 8.0,
+                    meter_num: 4,
+                    meter_den: 4,
+                    tempo,
+                })),
+            };
+            let out = conform(&track, 120.0, 0.0);
+            assert_eq!(out.channels, 2);
+            assert_finite(&out.samples, "corrupt tempo conform");
+        }
+        // 3 channels, sample count not a multiple of 3: f[1] panic.
+        let track = Wav {
+            sample_rate: SR,
+            channels: 3,
+            samples: vec![0.1, 0.2, 0.3, 0.4],
+            loop_meta: None,
+        };
+        let out = conform(&track, 120.0, 0.0);
+        assert_eq!(out.samples.len() % 2, 0);
+    }
+
+    #[test]
+    fn convert_refuses_to_destroy_its_source() {
+        let dir = std::env::temp_dir().join(format!("alkali-adv-a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song.wav");
+        std::fs::write(&file, write_wav(&drums())).unwrap();
+        let path = file.to_str().unwrap();
+        let err = convert_wav(path, path, 320).unwrap_err();
+        assert!(err.contains("itself"), "{err}");
+        // ./-prefixed spelling of the same file is also refused.
+        let dotted = format!("{}/./song.wav", dir.display());
+        assert!(convert_wav(path, &dotted, 320).is_err());
+        // Atomic write replaces content and leaves no temp behind.
+        write_atomic(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read-only directory, writable existing file: the temp
+    /// file cannot be created there, so write_atomic must fall
+    /// back to overwriting in place. As root the permission bits
+    /// are bypassed and this passes via the temp path instead;
+    /// the fallback itself is proven by running this test as a
+    /// non-root user (see patch notes).
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_readonly_dir_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("alkali-ro-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song.wav");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_atomic(file.to_str().unwrap(), b"new-content");
+        // Restore before asserting so cleanup always works.
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        result.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new-content");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temp file left behind"
+        );
+        // A pre-planted symlink at the first temp name must not
+        // redirect the write onto its target.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let tmp_link = dir.join(format!(".song.wav.alkali-tmp-{}-0", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp_link).unwrap();
+        write_atomic(file.to_str().unwrap(), b"again").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&file).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demo_rejects_absurd_bpm() {
+        assert!(demo("/nonexistent-dir/x.wav", 1.0, 0.0).is_err());
+        assert!(demo("/nonexistent-dir/x.wav", 1000.0, 0.0).is_err());
     }
 }

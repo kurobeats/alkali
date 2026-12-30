@@ -79,7 +79,10 @@ fn mono_mix(samples: &[f32], channels: usize) -> Vec<f32> {
 }
 
 fn deinterleave(samples: &[f32], channels: usize) -> Vec<Vec<f32>> {
-    let ch = channels.max(1);
+    // Cap at the sample count: a corrupt/absurd channel count
+    // otherwise allocates that many planes (hang/OOM) for a
+    // handful of samples. Extra channels would be empty anyway.
+    let ch = channels.max(1).min(samples.len().max(1));
     (0..ch)
         .map(|c| {
             samples
@@ -106,6 +109,9 @@ fn interleave(planes: &[Vec<f32>]) -> Vec<f32> {
 /// STFT magnitude spectrogram of the mono mix, in dBFS per bin.
 /// Returns one Vec per frame, each `fft_size/2 + 1` bins.
 pub fn spectrogram(samples: &[f32], channels: usize, fft_size: usize, hop: usize) -> Vec<Vec<f32>> {
+    if fft_size < 2 || !fft_size.is_power_of_two() {
+        return Vec::new();
+    }
     let mono = mono_mix(samples, channels);
     let win = hann(fft_size);
     let hop = hop.max(1);
@@ -169,6 +175,10 @@ fn stft_process<F: FnMut(&mut [f32], &mut [f32])>(
     fft_size: usize,
     mut edit: F,
 ) -> Vec<f32> {
+    if fft_size < 4 || !fft_size.is_power_of_two() {
+        // hop would be 0 (infinite loop) or fft() would panic.
+        return input.to_vec();
+    }
     let hop = fft_size / 4;
     let win = hann(fft_size);
     let padded_len = input.len() + fft_size;
@@ -259,9 +269,12 @@ fn smooth_band(f: f32, lo: f32, hi: f32, edge: f32) -> f32 {
 /// Average magnitude spectrum (linear, per bin, fft_size/2+1 bins)
 /// of a noise-only region; feed to [`reduce_noise`].
 pub fn noise_profile(samples: &[f32], channels: usize, fft_size: usize) -> Vec<f32> {
+    if fft_size < 2 || !fft_size.is_power_of_two() {
+        return Vec::new();
+    }
     let mono = mono_mix(samples, channels);
     let win = hann(fft_size);
-    let hop = fft_size / 2;
+    let hop = (fft_size / 2).max(1);
     let bins = fft_size / 2 + 1;
     let mut acc = vec![0.0f32; bins];
     let mut count = 0usize;
@@ -382,6 +395,9 @@ pub fn find_silence(
     threshold_db: f32,
     min_seconds: f64,
 ) -> Vec<(f64, f64)> {
+    if sample_rate == 0 {
+        return Vec::new();
+    }
     let ch = channels.max(1);
     let thresh = 10f32.powf(threshold_db / 20.0);
     let min_frames = (min_seconds * sample_rate as f64) as usize;
@@ -441,6 +457,17 @@ pub fn find_sound_regions(
 
 // ---------- Generators (mono) ----------
 
+/// Sample count for a generator: non-finite/negative durations
+/// give 0, absurd ones are clamped instead of aborting on a
+/// multi-gigabyte allocation (seconds = 1e9 previously did).
+fn generator_len(seconds: f64, sample_rate: u32) -> usize {
+    const MAX_SAMPLES: f64 = 64_000_000.0;
+    if !seconds.is_finite() || seconds <= 0.0 || sample_rate == 0 {
+        return 0;
+    }
+    (seconds * sample_rate as f64).min(MAX_SAMPLES) as usize
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneShape {
     Sine,
@@ -451,7 +478,7 @@ pub enum ToneShape {
 
 /// Mono tone, amplitude 0.5.
 pub fn generate_tone(freq: f32, seconds: f64, sample_rate: u32, shape: ToneShape) -> Vec<f32> {
-    let n = (seconds * sample_rate as f64) as usize;
+    let n = generator_len(seconds, sample_rate);
     (0..n)
         .map(|i| {
             let phase = (i as f64 * freq as f64 / sample_rate as f64).fract() as f32;
@@ -486,7 +513,7 @@ pub enum NoiseKind {
 /// Mono noise, deterministic seed. Pink uses the classic
 /// Paul Kellet economical filter approximation.
 pub fn generate_noise(seconds: f64, sample_rate: u32, kind: NoiseKind) -> Vec<f32> {
-    let n = (seconds * sample_rate as f64) as usize;
+    let n = generator_len(seconds, sample_rate);
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut white = move || {
         seed ^= seed << 13;
@@ -512,7 +539,7 @@ pub fn generate_noise(seconds: f64, sample_rate: u32, kind: NoiseKind) -> Vec<f3
 }
 
 pub fn generate_silence(seconds: f64, sample_rate: u32) -> Vec<f32> {
-    vec![0.0; (seconds * sample_rate as f64) as usize]
+    vec![0.0; generator_len(seconds, sample_rate)]
 }
 
 // ---------- Onset detection ----------
@@ -525,6 +552,9 @@ pub fn detect_onsets(
     sample_rate: u32,
     sensitivity: f32,
 ) -> Vec<f64> {
+    if sample_rate == 0 {
+        return Vec::new();
+    }
     let mono = mono_mix(samples, channels);
     let hop = 256usize;
     let win = 512usize;
@@ -687,10 +717,17 @@ pub fn lufs_gated(samples: &[f32], channels: usize, sample_rate: u32) -> f32 {
         .copied()
         .filter(|l| *l > relative)
         .collect();
-    if rel_gated.is_empty() {
-        return gated_mean(&abs_gated) as f32;
+    let result = if rel_gated.is_empty() {
+        gated_mean(&abs_gated)
+    } else {
+        gated_mean(&rel_gated)
+    };
+    // NaN/inf samples poison the filters; report the floor.
+    if result.is_finite() {
+        result as f32
+    } else {
+        -70.0
     }
-    gated_mean(&rel_gated) as f32
 }
 
 /// True-peak estimate in dBTP via 4x windowed-sinc interpolation

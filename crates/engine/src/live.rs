@@ -78,7 +78,7 @@ impl Default for LiveSynth {
 impl LiveSynth {
     pub fn new(sample_rate: u32) -> Self {
         Self {
-            sample_rate: sample_rate.max(1),
+            sample_rate: crate::sanitize_sample_rate(sample_rate),
             voices: Vec::new(),
             bend_semitones: 0.0,
             mod_wheel: 0.0,
@@ -95,7 +95,7 @@ impl LiveSynth {
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        self.sample_rate = sample_rate.max(1);
+        self.sample_rate = crate::sanitize_sample_rate(sample_rate);
     }
 
     /// Voices currently sounding (including release tails).
@@ -204,7 +204,7 @@ impl LiveInstrument for LiveSynth {
         let decay_coeff = (-1.0 / (0.12 * sr)).exp();
         let release_coeff = (-1.0 / (0.12 * sr)).exp();
         let sustain = 0.6f32;
-        let gain = self.master_gain * self.volume;
+        let gain = crate::clamp_finite(self.master_gain, 0.0, -4.0, 4.0) * self.volume;
 
         for frame in out.chunks_mut(2) {
             if frame.len() < 2 {
@@ -244,12 +244,12 @@ impl LiveInstrument for LiveSynth {
                 // One-pole lowpass, brighter with velocity.
                 let cutoff = 800.0 + voice.velocity * 4_000.0;
                 let a = 1.0 - (-std::f32::consts::TAU * cutoff / sr).exp();
-                voice.lp += a * (raw - voice.lp);
+                voice.lp = crate::clean_sample(voice.lp + a * (raw - voice.lp));
                 mix += voice.lp * voice.level * voice.velocity;
             }
-            let sample = mix * gain;
-            frame[0] += sample;
-            frame[1] += sample;
+            let sample = crate::clean_sample(mix * gain);
+            frame[0] = crate::clean_sample(frame[0]) + sample;
+            frame[1] = crate::clean_sample(frame[1]) + sample;
         }
         self.voices
             .retain(|v| !(v.stage == Stage::Release && v.level < 0.001));

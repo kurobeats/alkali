@@ -30,10 +30,16 @@ impl ThemeMode {
         }
     }
     pub fn from_str(s: &str) -> Self {
-        match s {
-            "dark" => ThemeMode::Dark,
-            "auto" => ThemeMode::Auto,
-            _ => ThemeMode::Light,
+        // Settings files are hand-editable: tolerate case and
+        // surrounding whitespace instead of silently flipping a
+        // stored " Dark " back to Light.
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("dark") {
+            ThemeMode::Dark
+        } else if s.eq_ignore_ascii_case("auto") {
+            ThemeMode::Auto
+        } else {
+            ThemeMode::Light
         }
     }
     /// Resolve to dark? Auto follows the OS theme reported by egui.
@@ -43,6 +49,15 @@ impl ThemeMode {
             ThemeMode::Dark => true,
             ThemeMode::Auto => system_dark.unwrap_or(false),
         }
+    }
+    /// The legacy `light_theme` / Preferences `theme_light`
+    /// mirror for this mode. Auto mirrors its *resolved* value
+    /// (the last OS theme seen), not a blanket "light": on a
+    /// dark system Auto must read as dark there, or the
+    /// Preferences checkbox and old settings files disagree
+    /// with what is on screen.
+    pub fn mirror_light(self, system_dark: Option<bool>) -> bool {
+        !self.resolve_dark(system_dark)
     }
 }
 
@@ -171,7 +186,14 @@ pub fn palette() -> Palette {
 /// Non-grey (saturated) colours pass through unchanged, so track/event/
 /// envelope/meter colours stay identical in both themes.
 pub fn remap(c: Color32) -> Color32 {
-    if !is_dark() {
+    remap_in(c, is_dark())
+}
+
+/// [`remap`] against an explicit theme, so tests do not have to
+/// flip the process-global dark flag (which races other tests
+/// rendering frames in parallel).
+pub fn remap_in(c: Color32, dark: bool) -> Color32 {
+    if !dark {
         return c;
     }
     let [r, g, b, a] = c.to_array();
@@ -224,6 +246,11 @@ pub fn is_indented(resp: &egui::Response, enabled: bool, toggle_active: bool) ->
 /// bottom/right) while pressed/active. Drawn inside the rect so
 /// layout never shifts.
 pub fn paint_bevel(painter: &egui::Painter, rect: egui::Rect, indented: bool) {
+    // Degenerate rects from extreme resizes / corrupt layout state
+    // must not paint inverted or NaN geometry.
+    if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
     let pal = palette();
     let (tl, br) = if indented {
         (pal.border_dark, pal.border_light)
@@ -288,7 +315,10 @@ pub fn button_face(enabled: bool, hovered: bool, indented: bool) -> Color32 {
 /// visually while held: sunken fill, dark stroke, and a -1px
 /// expansion so the face pulls in instead of growing.
 pub fn apply_pressed_visuals(v: &mut egui::Visuals) {
-    let pal = palette();
+    apply_pressed_visuals_with(v, palette());
+}
+
+fn apply_pressed_visuals_with(v: &mut egui::Visuals, pal: Palette) {
     v.widgets.active.bg_fill = pal.pressed;
     v.widgets.active.weak_bg_fill = pal.pressed;
     v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, pal.border_dark);
@@ -314,6 +344,13 @@ mod tests {
         assert!(ThemeMode::Dark.resolve_dark(Some(false)));
         assert!(ThemeMode::Auto.resolve_dark(Some(true)));
         assert!(!ThemeMode::Auto.resolve_dark(None));
+        // Mirror: Auto follows the resolved theme, never a
+        // blanket light.
+        assert!(ThemeMode::Light.mirror_light(Some(true)));
+        assert!(!ThemeMode::Dark.mirror_light(Some(false)));
+        assert!(!ThemeMode::Auto.mirror_light(Some(true)));
+        assert!(ThemeMode::Auto.mirror_light(Some(false)));
+        assert!(ThemeMode::Auto.mirror_light(None));
     }
 
     #[test]
@@ -327,21 +364,35 @@ mod tests {
 
     #[test]
     fn pressed_visuals_are_sunken() {
+        // Explicit palette: reading the global here races tests
+        // that switch the theme while frames render in parallel.
+        let pal = palette();
         let mut v = egui::Visuals::light();
-        apply_pressed_visuals(&mut v);
-        assert_eq!(v.widgets.active.bg_fill, palette().pressed);
+        apply_pressed_visuals_with(&mut v, pal);
+        assert_eq!(v.widgets.active.bg_fill, pal.pressed);
         assert_eq!(v.widgets.active.expansion, -1.0);
         assert_eq!(v.widgets.open.expansion, -1.0);
     }
 
     #[test]
     fn remap_only_greys_in_dark() {
-        set_dark(true);
-        assert_eq!(remap(Color32::WHITE), Color32::from_gray(30));
-        assert_eq!(remap(Color32::BLACK), Color32::from_gray(232));
+        assert_eq!(remap_in(Color32::WHITE, true), Color32::from_gray(30));
+        assert_eq!(remap_in(Color32::BLACK, true), Color32::from_gray(232));
         let blue = Color32::from_rgb(0, 120, 215);
-        assert_eq!(remap(blue), blue);
-        set_dark(false);
-        assert_eq!(remap(Color32::WHITE), Color32::WHITE);
+        assert_eq!(remap_in(blue, true), blue);
+        assert_eq!(remap_in(Color32::WHITE, false), Color32::WHITE);
+        // Alpha survives the remap; near-grey tints still remap,
+        // saturated colours never do.
+        let translucent = Color32::from_rgba_unmultiplied(240, 240, 240, 128);
+        assert_eq!(remap_in(translucent, true).a(), 128);
+    }
+
+    #[test]
+    fn mode_from_str_tolerates_hand_edited_settings() {
+        assert_eq!(ThemeMode::from_str(" Dark "), ThemeMode::Dark);
+        assert_eq!(ThemeMode::from_str("AUTO"), ThemeMode::Auto);
+        assert_eq!(ThemeMode::from_str(""), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_str("sepia"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_str("\u{0}dark"), ThemeMode::Light);
     }
 }

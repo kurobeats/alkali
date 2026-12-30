@@ -10,7 +10,113 @@
 
 pub mod analysis;
 pub mod decode;
-pub use decode::{decode_audio, decode_audio_file, supported_import_extensions};
+pub use decode::{
+    decode_audio, decode_audio_file, supported_import_extensions, try_decode_audio,
+    try_decode_audio_file, DecodeError, MAX_ENCODED_BYTES,
+};
+
+/// Default decoded-audio size cap, enforced by every decode path
+/// (native WAV, FLAC, the general decoder, Ogg Opus) before the
+/// sample buffer can grow past it. A small compressed file can
+/// otherwise expand to many gigabytes of f32 and OOM the process
+/// instead of failing cleanly.
+///
+/// Two bounds, whichever trips first:
+/// - [`MAX_DECODED_SAMPLES`] interleaved samples = 2 GiB of f32.
+///   That is ~93 minutes of stereo 48 kHz, ~3.1 hours of mono
+///   48 kHz, or ~46 minutes of stereo 96 kHz.
+/// - [`MAX_DECODED_SECONDS`] of audio (4 hours, twice the 2-hour
+///   render cap, so a longer source can still be imported and
+///   trimmed down to a renderable project). This bounds low-rate
+///   mono files whose sample count alone would stay under the
+///   byte cap for most of a day.
+///
+/// Both are adjustable through [`set_decoded_audio_limit_gb`] (the
+/// app wires its Preferences setting here); 0 means unlimited.
+/// Anything larger is rejected with a [`WavError::TooLarge`] /
+/// [`DecodeError::TooLarge`] naming the limits, never truncated
+/// silently and never allocated first.
+pub const MAX_DECODED_SAMPLES: usize = 1 << 29;
+/// See [`MAX_DECODED_SAMPLES`].
+pub const MAX_DECODED_SECONDS: u64 = 4 * 3600;
+
+const UNLIMITED: u64 = u64::MAX;
+static DECODED_SAMPLE_LIMIT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(MAX_DECODED_SAMPLES as u64);
+static DECODED_SECONDS_LIMIT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(MAX_DECODED_SECONDS);
+
+/// Set the decoded-audio cap in GiB of f32 samples (0 = unlimited).
+/// Duration bound scales with the memory bound: 2 GiB is the
+/// default 4 hours, 1 GiB is 2 hours, etc.
+pub fn set_decoded_audio_limit_gb(gb: u32) {
+    use std::sync::atomic::Ordering;
+    let (samples, seconds) = if gb == 0 {
+        (UNLIMITED, UNLIMITED)
+    } else {
+        let samples = (gb as u64).saturating_mul(1 << 30) / 4;
+        let seconds = MAX_DECODED_SECONDS.saturating_mul(gb as u64) / 2;
+        (samples, seconds)
+    };
+    DECODED_SAMPLE_LIMIT.store(samples, Ordering::Relaxed);
+    DECODED_SECONDS_LIMIT.store(seconds, Ordering::Relaxed);
+}
+
+/// Current decoded sample bound (interleaved f32 samples);
+/// `u64::MAX` means unlimited.
+pub fn decoded_audio_sample_limit() -> u64 {
+    DECODED_SAMPLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Largest encoded file read into memory. Floor is
+/// [`decode::MAX_ENCODED_BYTES`]; a raised decoded cap scales it
+/// (2x decoded bytes) so a larger WAV is not refused before the
+/// header can be checked. Unlimited stays at the floor.
+pub fn max_encoded_bytes() -> u64 {
+    let samples = decoded_audio_sample_limit();
+    if samples == UNLIMITED {
+        return decode::MAX_ENCODED_BYTES;
+    }
+    decode::MAX_ENCODED_BYTES.max(samples.saturating_mul(8))
+}
+
+fn decoded_audio_seconds_limit() -> u64 {
+    DECODED_SECONDS_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when `samples` interleaved samples at `channels` /
+/// `sample_rate` fit the decoded-size cap. Zero channels or rate
+/// never fit (callers reject those as corrupt before this).
+pub fn decoded_size_ok(samples: u64, channels: u32, sample_rate: u32) -> bool {
+    if channels == 0 || sample_rate == 0 {
+        return false;
+    }
+    if samples > decoded_audio_sample_limit() {
+        return false;
+    }
+    let seconds = decoded_audio_seconds_limit();
+    if seconds == UNLIMITED {
+        return true;
+    }
+    let frames = samples / channels as u64;
+    frames <= (sample_rate as u64).saturating_mul(seconds)
+}
+
+/// Human-readable form of the cap, for error messages.
+pub fn decoded_size_limit_message() -> String {
+    let samples = decoded_audio_sample_limit();
+    let seconds = decoded_audio_seconds_limit();
+    if samples == UNLIMITED || seconds == UNLIMITED {
+        return "decoded audio too large; trim or split the file before importing".to_string();
+    }
+    format!(
+        "decoded audio too large: limit is {} samples ({} GiB of f32) or {} hours; \
+         trim or split the file before importing",
+        samples,
+        samples * 4 / (1024 * 1024 * 1024),
+        seconds / 3600
+    )
+}
 
 use alkali_core::{LoopMeta, TrackType};
 
@@ -99,7 +205,13 @@ impl LoopChunk {
                 beats: beats as f64,
                 meter_num: meter_num.min(255) as u8,
                 meter_den: meter_den.min(255) as u8,
-                tempo: tempo as f64,
+                // A corrupt chunk can carry NaN/inf/negative tempo;
+                // downstream conform divides by it. 0 = unknown.
+                tempo: if tempo.is_finite() && tempo > 0.0 {
+                    tempo as f64
+                } else {
+                    0.0
+                },
             },
             type_flags,
             reserved,
@@ -125,8 +237,14 @@ pub enum WavError {
     NotRiffWave,
     MissingFmt,
     MissingData,
-    UnsupportedFormat { format: u16, bits: u16 },
+    UnsupportedFormat {
+        format: u16,
+        bits: u16,
+    },
     Truncated,
+    /// Decoded size would exceed [`MAX_DECODED_SAMPLES`] /
+    /// [`MAX_DECODED_SECONDS`]; rejected before allocating it.
+    TooLarge,
 }
 
 impl std::fmt::Display for WavError {
@@ -139,6 +257,7 @@ impl std::fmt::Display for WavError {
                 write!(f, "unsupported WAV format {format} at {bits} bits")
             }
             Self::Truncated => write!(f, "file is truncated"),
+            Self::TooLarge => write!(f, "{}", decoded_size_limit_message()),
         }
     }
 }
@@ -152,7 +271,13 @@ fn u32le(b: &[u8]) -> u32 {
 }
 
 pub fn read_wav(bytes: &[u8]) -> Result<Wav, WavError> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+    // RIFF and RF64 (the ds64 chunk is skipped like any other; the
+    // 0xFFFFFFFF placeholder sizes RF64/streaming writers emit are
+    // clamped to what is actually present below).
+    if bytes.len() < 12
+        || (&bytes[0..4] != b"RIFF" && &bytes[0..4] != b"RF64")
+        || &bytes[8..12] != b"WAVE"
+    {
         return Err(WavError::NotRiffWave);
     }
     let mut fmt: Option<(u16, u16, u32, u16)> = None;
@@ -165,6 +290,16 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav, WavError> {
         let start = pos + 8;
         let end = start.saturating_add(size);
         if end > bytes.len() {
+            if id == b"data" && size == 0xFFFF_FFFF {
+                // RF64/streaming placeholder: data runs to EOF.
+                data = Some(&bytes[start..]);
+                break;
+            }
+            if data.is_some() {
+                // A truncated trailing chunk must not discard a
+                // file whose audio already decoded.
+                break;
+            }
             return Err(WavError::Truncated);
         }
         let chunk = &bytes[start..end];
@@ -192,8 +327,27 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav, WavError> {
     }
     let (format, channels, sample_rate, bits) = fmt.ok_or(WavError::MissingFmt)?;
     let data = data.ok_or(WavError::MissingData)?;
-    if channels == 0 {
+    // Zero channels / zero sample rate are corrupt headers, not
+    // audio: accepting them poisoned every downstream encoder
+    // (division by the rate, resample explosions, panics).
+    if channels == 0 || sample_rate == 0 {
         return Err(WavError::UnsupportedFormat { format, bits });
+    }
+    // Decoded-size cap, checked from the data chunk length before
+    // expanding it to f32 (PCM16 doubles in size; a low sample
+    // rate in the header can also claim days of audio).
+    let bytes_per_sample = match (format, bits) {
+        (1, 16) => 2u64,
+        (1, 24) => 3,
+        (3, 32) => 4,
+        _ => return Err(WavError::UnsupportedFormat { format, bits }),
+    };
+    if !decoded_size_ok(
+        data.len() as u64 / bytes_per_sample,
+        channels as u32,
+        sample_rate,
+    ) {
+        return Err(WavError::TooLarge);
     }
     let samples: Vec<f32> = match (format, bits) {
         (1, 16) => data
@@ -226,6 +380,9 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav, WavError> {
 
 /// Encode as PCM16 WAV, loop-metadata chunk (if any) before `data`.
 pub fn write_wav(wav: &Wav) -> Vec<u8> {
+    if wav.channels == 0 {
+        return Vec::new();
+    }
     let data_len = wav.samples.len() * 2;
     let meta_len = if wav.loop_meta.is_some() { 8 + 24 } else { 0 };
     let riff_len = 4 + (8 + 16) + meta_len + (8 + data_len + (data_len & 1));
@@ -237,8 +394,13 @@ pub fn write_wav(wav: &Wav) -> Vec<u8> {
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&wav.channels.to_le_bytes());
     out.extend_from_slice(&wav.sample_rate.to_le_bytes());
-    out.extend_from_slice(&(wav.sample_rate * wav.channels as u32 * 2).to_le_bytes());
-    out.extend_from_slice(&(wav.channels * 2).to_le_bytes());
+    out.extend_from_slice(
+        &wav.sample_rate
+            .saturating_mul(wav.channels as u32)
+            .saturating_mul(2)
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(&wav.channels.saturating_mul(2).to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     if let Some(chunk) = &wav.loop_meta {
         out.extend_from_slice(b"acid");
@@ -273,8 +435,13 @@ pub fn write_wav24(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> 
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * channels as u32 * 3).to_le_bytes());
-    out.extend_from_slice(&(channels * 3).to_le_bytes());
+    out.extend_from_slice(
+        &sample_rate
+            .saturating_mul(channels as u32)
+            .saturating_mul(3)
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(&channels.saturating_mul(3).to_le_bytes());
     out.extend_from_slice(&24u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&(data_len as u32).to_le_bytes());
@@ -292,6 +459,12 @@ pub fn write_wav24(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> 
 pub fn write_flac(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {
     use flacenc::component::BitRepr;
     use flacenc::error::Verify;
+    // STREAMINFO stores the rate in 20 bits; 0 or >655350 Hz wrote
+    // a file no decoder (including ours) could read back, silently.
+    if sample_rate == 0 || sample_rate > 655_350 {
+        return Err(format!("unsupported FLAC sample rate: {sample_rate}"));
+    }
+    let samples = &samples[..samples.len() / 2 * 2];
     let pcm: Vec<i32> = samples
         .iter()
         .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i32)
@@ -309,6 +482,7 @@ pub fn write_flac(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> 
 
 /// Encode interleaved stereo f32 as MP3 (pure Rust, rusty_mp3).
 pub fn write_mp3(samples: &[f32], sample_rate: u32, bitrate_kbps: u32) -> Result<Vec<u8>, String> {
+    let samples = &samples[..samples.len() / 2 * 2];
     let mut encoder = rusty_mp3::Mp3Encoder::new(rusty_mp3::Mp3EncoderConfig {
         bitrate_kbps,
         vbr_quality: None,
@@ -327,6 +501,11 @@ pub fn write_mp3(samples: &[f32], sample_rate: u32, bitrate_kbps: u32) -> Result
 /// Write interleaved multi-channel f32 as 16-bit WAV (e.g. 5.1 = 6ch,
 /// channel order L R C LFE Ls Rs).
 pub fn write_wav_multichannel(samples: &[f32], channels: u16, sample_rate: u32) -> Vec<u8> {
+    if channels == 0 {
+        return Vec::new();
+    }
+    // Drop a trailing partial frame, like write_wav24/write_aiff.
+    let samples = &samples[..samples.len() / channels as usize * channels as usize];
     let data_len = (samples.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
@@ -336,8 +515,13 @@ pub fn write_wav_multichannel(samples: &[f32], channels: u16, sample_rate: u32) 
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
-    out.extend_from_slice(&(channels * 2).to_le_bytes());
+    out.extend_from_slice(
+        &sample_rate
+            .saturating_mul(channels as u32)
+            .saturating_mul(2)
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(&channels.saturating_mul(2).to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
@@ -397,6 +581,12 @@ fn ogg_page(serial: u32, seq: u32, granule: u64, header_type: u8, packets: &[&[u
 /// Encode interleaved stereo f32 as Ogg Opus (pure Rust, rusty-opus).
 /// Input is resampled to 48 kHz by linear interpolation if needed.
 pub fn write_opus(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {
+    // The resampler divides by the rate and scales the buffer by
+    // 48000/rate: 0 panicked, tiny rates exploded the allocation.
+    if !(6_000..=384_000).contains(&sample_rate) {
+        return Err(format!("unsupported Opus sample rate: {sample_rate}"));
+    }
+    let samples = &samples[..samples.len() / 2 * 2];
     let pcm48: Vec<f32> = if sample_rate == 48_000 {
         samples.to_vec()
     } else {
@@ -463,11 +653,15 @@ pub fn write_opus(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> 
 
 /// Write AIFF (16-bit big-endian PCM, FORM/COMM/SSND).
 pub fn write_aiff(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
-    if channels == 0 {
+    // Rate 0 made log2(0) = -inf and the exponent arithmetic panic.
+    if channels == 0 || sample_rate == 0 {
         return Vec::new();
     }
+    // Complete frames only: the header counts frames, so a trailing
+    // partial frame previously made the chunk sizes lie.
+    let samples = &samples[..samples.len() / channels as usize * channels as usize];
     let frames = (samples.len() / channels as usize) as u32;
-    let data_len = frames * channels as u32 * 2;
+    let data_len = frames.saturating_mul(channels as u32).saturating_mul(2);
     let mut out = Vec::new();
     out.extend_from_slice(b"FORM");
     out.extend((4 + 8 + 18 + 8 + 8 + data_len).to_be_bytes());
@@ -503,9 +697,17 @@ pub fn loudness_lufs_approx(samples: &[f32]) -> f32 {
         return -70.0;
     }
     let mean_sq = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+    if !mean_sq.is_finite() {
+        return -70.0;
+    }
     -0.691 + 10.0 * mean_sq.max(1e-12).log10()
 }
 pub fn dither_tpdf(samples: &mut [f32], seed: &mut u64) {
+    if *seed == 0 {
+        // xorshift is stuck at 0 forever, which turned the dither
+        // into a constant DC offset on every sample.
+        *seed = 0x9e37_79b9_7f4a_7c15;
+    }
     for s in samples.iter_mut() {
         let mut next = || {
             *seed ^= *seed << 13;
@@ -563,7 +765,7 @@ pub fn write_rf64(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     out.extend(1u16.to_le_bytes());
     out.extend(2u16.to_le_bytes());
     out.extend(sample_rate.to_le_bytes());
-    out.extend((sample_rate * 4).to_le_bytes());
+    out.extend(sample_rate.saturating_mul(4).to_le_bytes());
     out.extend(4u16.to_le_bytes());
     out.extend(16u16.to_le_bytes());
     out.extend_from_slice(b"data");

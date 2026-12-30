@@ -294,6 +294,53 @@ fn demo_renders_expected_durations_and_is_deterministic() {
 }
 
 #[test]
+fn cli_respects_prefs_decoded_audio_limit() {
+    let dir = TempDir::new("decoded-cap");
+    // 3 hours of 1 Hz mono: within the default 4 h / 2 GiB cap,
+    // over the 1 GiB setting's scaled 2 h duration bound.
+    let wav = Wav {
+        sample_rate: 1,
+        channels: 1,
+        samples: vec![0.0; 10_800],
+        loop_meta: None,
+    };
+    let path = dir.join("three-hours.wav");
+    write_wav_file(&path, &wav);
+
+    let default_home = dir.join("home-default");
+    let limited_home = dir.join("home-limited");
+    let cfg = limited_home.join(".config/alkali");
+    fs::create_dir_all(&cfg).expect("create config dir");
+    fs::write(
+        cfg.join("settings.json"),
+        r#"{"prefs":{"decoded_audio_limit_gb":1}}"#,
+    )
+    .expect("write settings");
+
+    let ok = Command::new(BIN)
+        .env("HOME", &default_home)
+        .args(["info", path_str(&path)])
+        .output()
+        .expect("spawn alkali");
+    assert!(ok.status.success(), "default cap should allow: {}", stderr(&ok));
+
+    let limited = Command::new(BIN)
+        .env("HOME", &limited_home)
+        .args(["info", path_str(&path)])
+        .output()
+        .expect("spawn alkali");
+    assert!(
+        !limited.status.success(),
+        "1 GiB setting should reject 3 h file"
+    );
+    assert!(
+        stderr(&limited).contains("decoded audio too large"),
+        "{}",
+        stderr(&limited)
+    );
+}
+
+#[test]
 fn info_prints_tagged_loop_metadata() {
     let dir = TempDir::new("info-tagged");
     let path = dir.join("tagged.wav");
@@ -848,7 +895,10 @@ fn truncated_and_mutated_wav_fixtures_fail_cleanly() {
     assert!(base.len() > 44);
 
     let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
-    for cut in [0usize, 4, 12, 24, base.len() / 2, base.len() - 1] {
+    // Note: base.len() - 1 (missing final byte of last frame) is
+    // salvaged by the general decoder fallback and no longer fails;
+    // substantial truncation still must fail cleanly.
+    for cut in [0usize, 4, 12, 24, base.len() / 2] {
         cases.push((format!("trunc-{cut}"), base[..cut].to_vec()));
     }
     let mut bad_magic = base.clone();
@@ -945,7 +995,13 @@ fn truncated_and_mutated_midi_fixtures_render_without_crashing() {
         let out = run_cli(&["render-legacy", path_str(&project), path_str(&output)]);
         let err = stderr(&out);
         assert!(!err.contains("panicked"), "{label}: {err}");
-        assert!(out.status.success(), "{label} failed: {err}");
+        // Unreadable MIDI is now reported as missing media (exit
+        // nonzero) instead of silently dropped; output is still
+        // rendered either way.
+        assert!(
+            out.status.success() || err.contains("missing media"),
+            "{label} failed: {err}"
+        );
         let bytes = fs::read(&output).unwrap_or_else(|_| panic!("{label} left no output"));
         let wav = read_wav(&bytes).unwrap_or_else(|e| panic!("{label} invalid WAV: {e}"));
         assert_eq!((wav.sample_rate, wav.channels), (SR, 2), "{label}");

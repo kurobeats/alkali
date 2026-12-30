@@ -634,6 +634,16 @@ pub fn explorer_roots() -> Vec<(String, PathBuf)> {
 /// Default height allocated by [`draw_chopper`].
 pub const CHOPPER_HEIGHT: f32 = 120.0;
 
+/// Finite, non-negative, capped magnitude (an infinite duration
+/// made the chopper time-ruler `while t <= duration` loop forever).
+fn finite_nonneg(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1_000_000.0)
+    } else {
+        0.0
+    }
+}
+
 /// Normalise slice-marker positions: clamp to `0.0..=1.0`, drop
 /// non-finite values, sort, and de-duplicate (within 1e-4).
 pub fn normalized_slices(slices: &[f32]) -> Vec<f32> {
@@ -663,7 +673,10 @@ fn segment_boundaries(slices: &[f32]) -> Vec<f32> {
 /// markers (see [`segment_boundaries`]).
 pub fn segment_bounds(slices: &[f32], selected: usize) -> Option<(f32, f32)> {
     let bounds = segment_boundaries(slices);
-    match (bounds.get(selected), bounds.get(selected + 1)) {
+    match (
+        bounds.get(selected),
+        selected.checked_add(1).and_then(|i| bounds.get(i)),
+    ) {
         (Some(&start), Some(&end)) => Some((start, end)),
         _ => None,
     }
@@ -921,8 +934,8 @@ pub fn format_measure_beat(beat: f32, beats_per_bar: u32) -> String {
     let beat = if beat.is_finite() { beat.max(0.0) } else { 0.0 };
     format!(
         "{}.{}.{:03}",
-        (beat / per_bar) as u32 + 1,
-        (beat % per_bar) as u32 + 1,
+        ((beat / per_bar) as u64).saturating_add(1),
+        ((beat % per_bar) as u64).saturating_add(1),
         (beat.fract() * 1000.0) as u32
     )
 }
@@ -1030,8 +1043,8 @@ impl ChopperState {
             scroll: 0.0,
             slices: Vec::new(),
             selected: Some(0),
-            duration_secs: duration_secs.max(0.0),
-            beats: beats.max(0.0),
+            duration_secs: finite_nonneg(duration_secs),
+            beats: finite_nonneg(beats),
             beats_per_bar: 4,
             drag_slice: None,
             slices_by_source: Vec::new(),
@@ -1047,8 +1060,8 @@ impl ChopperState {
 
     /// Point the state at a (new) source file, keeping markers.
     pub fn set_source(&mut self, duration_secs: f32, beats: f32) {
-        self.duration_secs = duration_secs.max(0.0);
-        self.beats = beats.max(0.0);
+        self.duration_secs = finite_nonneg(duration_secs);
+        self.beats = finite_nonneg(beats);
         self.clamp_view();
     }
 
@@ -1086,6 +1099,8 @@ impl ChopperState {
     }
 
     fn clamp_view(&mut self) {
+        self.duration_secs = finite_nonneg(self.duration_secs);
+        self.beats = finite_nonneg(self.beats);
         self.zoom = if self.zoom.is_finite() {
             self.zoom.clamp(1.0, CHOPPER_MAX_ZOOM)
         } else {
@@ -1819,7 +1834,10 @@ pub fn show_chopper(
     if state.beats > 0.0 {
         let px_per_beat = wave.width() / ((view_right - view_left) * state.beats);
         let first_beat = (view_left * state.beats).floor() as i32;
-        let last_beat = (view_right * state.beats).ceil() as i32;
+        // Cap the iteration span: beats is sanitised, but a huge
+        // beat count at zoom 1 would still iterate 1e6 times/frame.
+        let last_beat =
+            ((view_right * state.beats).ceil() as i32).min(first_beat.saturating_add(4096));
         for beat in first_beat..=last_beat {
             if beat < 0 || beat as f32 > state.beats {
                 continue;
@@ -1915,7 +1933,9 @@ pub fn show_chopper(
             .find(|s| visible_secs / s <= 8.0)
             .unwrap_or(60.0);
         let mut t = (view_left * state.duration_secs / step).ceil() * step;
-        while t <= view_right * state.duration_secs {
+        let mut guard = 0;
+        while t <= view_right * state.duration_secs && guard < 64 {
+            guard += 1;
             let x = state.frac_to_x(t / state.duration_secs, wave);
             painter.line_segment(
                 [
@@ -2171,7 +2191,12 @@ pub fn beat_grid_lines(
     duration_secs: f64,
 ) -> Vec<BeatGridLine> {
     let beats_per_measure = beats_per_measure.max(1);
-    if !(measure_secs > 0.0 && measure_secs.is_finite() && duration_secs > 0.0) {
+    if !(measure_secs > 0.0
+        && measure_secs.is_finite()
+        && duration_secs > 0.0
+        && duration_secs.is_finite()
+        && downbeat_secs.is_finite())
+    {
         return Vec::new();
     }
     let beat_secs = measure_secs / beats_per_measure as f64;
@@ -2252,7 +2277,11 @@ impl BeatMapWizard {
         let mut wiz = Self {
             step: BeatMapStep::FileSelect,
             file_name: file_name.into(),
-            duration_secs: duration_secs.max(0.0),
+            duration_secs: if duration_secs.is_finite() {
+                duration_secs.clamp(0.0, 1_000_000.0)
+            } else {
+                0.0
+            },
             use_wizard: true,
             auto_start_long_files: true,
             downbeat_secs: 0.0,
@@ -2299,7 +2328,11 @@ impl BeatMapWizard {
     /// [`BeatMapAction::BrowseFile`]); resets position/measure.
     pub fn set_file(&mut self, file_name: impl Into<String>, duration_secs: f64) {
         self.file_name = file_name.into();
-        self.duration_secs = duration_secs.max(0.0);
+        self.duration_secs = if duration_secs.is_finite() {
+            duration_secs.clamp(0.0, 1_000_000.0)
+        } else {
+            0.0
+        };
         self.downbeat_secs = 0.0;
         self.taps.clear();
         self.verify_measure = 1;
@@ -2386,7 +2419,11 @@ impl BeatMapWizard {
     /// Whole measures from the downbeat to the end of the file
     /// (at least 1 when a duration is known).
     pub fn measure_count(&self) -> usize {
-        if self.measure_secs <= 0.0 || self.duration_secs <= self.downbeat_secs {
+        if !(self.measure_secs > 0.0 && self.measure_secs.is_finite())
+            || !self.duration_secs.is_finite()
+            || !self.downbeat_secs.is_finite()
+            || self.duration_secs <= self.downbeat_secs
+        {
             return 1;
         }
         (((self.duration_secs - self.downbeat_secs) / self.measure_secs).ceil() as usize).max(1)
@@ -2490,8 +2527,13 @@ impl BeatMapWizard {
     pub fn zoom_window(&self, centre_secs: f64) -> (f64, f64) {
         let duration = self.duration_secs.max(0.0);
         match self.zoom_window_secs {
-            Some(window) if window > 0.0 && window < duration => {
-                let start = (centre_secs - window / 2.0).clamp(0.0, duration - window);
+            Some(window) if window > 0.0 && window.is_finite() && window < duration => {
+                let centre = if centre_secs.is_finite() {
+                    centre_secs
+                } else {
+                    duration / 2.0
+                };
+                let start = (centre - window / 2.0).clamp(0.0, duration - window);
                 (start, start + window)
             }
             _ => (0.0, duration),
@@ -4101,5 +4143,61 @@ mod tests {
             declined.key_action(egui::Key::Enter),
             Some(BeatMapAction::Declined)
         );
+    }
+
+    #[test]
+    fn adversarial_chopper_beatmap_extremes() {
+        assert_eq!(segment_bounds(&[0.5], usize::MAX), None);
+        let _ = format_measure_beat(1e30, 4);
+        // Infinite/NaN source: sanitised, synthetic frame returns.
+        let mut state = ChopperState::new(f32::INFINITY, f32::NAN);
+        assert_eq!((state.duration_secs, state.beats), (0.0, 0.0));
+        state.set_source(1e30, 1e30);
+        assert!(state.duration_secs.is_finite() && state.beats.is_finite());
+        state.zoom = f32::NAN;
+        state.scroll = f32::INFINITY;
+        state.slices = vec![f32::NAN, -1.0, 2.0, 0.5, 0.5];
+        state.selected = Some(usize::MAX);
+        let ctx = egui::Context::default();
+        let peaks = vec![0.5f32; 64];
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(900.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let _ = show_chopper(ui, &mut state, "x", &peaks, None, 0.0);
+                });
+            });
+        }
+        assert!(state.zoom.is_finite() && state.scroll.is_finite());
+        assert!(state.selected.is_some_and(|i| i < state.segment_count()));
+        // Delete every marker, then keyboard storms stay in range.
+        while state.remove_slice(0) {}
+        for _ in 0..50 {
+            let _ = state.handle_key(egui::Key::Delete, egui::Modifiers::default());
+            let _ = state.handle_key(egui::Key::ArrowRight, egui::Modifiers::default());
+            let _ = state.handle_key(egui::Key::ArrowUp, egui::Modifiers::default());
+        }
+        assert!(state.zoom <= CHOPPER_MAX_ZOOM);
+        // Beat-mapper: non-finite inputs produce no grid / no hang.
+        assert!(beat_grid_lines(f64::NAN, 2.0, 4, 60.0).is_empty());
+        assert!(beat_grid_lines(0.0, 2.0, 4, f64::INFINITY).is_empty());
+        assert!(beat_grid_lines(-1e9, 1e-9, 4, 60.0).len() <= 1_000_001);
+        let mut wiz = BeatMapWizard::new("x.wav", f64::INFINITY);
+        assert_eq!(wiz.duration_secs, 0.0);
+        assert!(!wiz.can_advance());
+        wiz.set_file("y.wav", 120.0);
+        wiz.zoom_waveform(0.01);
+        let (a, b) = wiz.zoom_window(f64::NAN);
+        assert!(a.is_finite() && b.is_finite() && b > a);
+        for _ in 0..100 {
+            wiz.tap(1000.0); // rapid identical taps
+        }
+        assert!(wiz.taps.len() <= 16 && wiz.tempo_bpm.is_finite());
     }
 }

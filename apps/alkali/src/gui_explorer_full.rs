@@ -199,7 +199,12 @@ impl DropChoiceState {
     /// the click-outside-to-cancel logic does not fire immediately).
     pub fn open_at(&mut self, pos: egui::Pos2, path: PathBuf) {
         self.highlighted = Some(DropType::guess_for_path(&path));
-        self.pos = pos;
+        // A NaN/infinite drop point (drag released outside the
+        // window on some platforms) must not poison the Area rect.
+        self.pos = egui::pos2(
+            if pos.x.is_finite() { pos.x } else { 0.0 },
+            if pos.y.is_finite() { pos.y } else { 0.0 },
+        );
         self.path = path;
         self.open = true;
     }
@@ -365,7 +370,45 @@ impl std::error::Error for ExplorerError {}
 /// Validate a new file name (a single path component, no separators).
 pub fn validate_file_name(name: &str) -> Result<String, ExplorerError> {
     let name = name.trim();
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+    // Single component, no separators/NUL, within the common
+    // 255-byte component limit, and not a Windows reserved device
+    // name / trailing dot-or-space form (renaming to those either
+    // fails obscurely or silently lands on a different name).
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || name.ends_with(['.', ' '])
+        || reserved
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(|c| c.is_control())
+    {
         return Err(ExplorerError::InvalidName(name.to_string()));
     }
     Ok(name.to_string())
@@ -793,5 +836,40 @@ mod tests {
         assert!(state.open);
         assert_eq!(state.new_name, "Hybrid Bass.wav");
         assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn adversarial_names_and_symlinks() {
+        for bad in ["CON", "con.wav", "lpt1.mid", "name.", "a\u{7}b.wav"] {
+            assert!(validate_file_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_file_name(&"x".repeat(256)).is_err());
+        assert!(validate_file_name(&"x".repeat(255)).is_ok());
+        assert!(validate_file_name("caf\u{e9} \u{1f600}.wav").is_ok());
+        // Non-finite drop position is sanitised, not propagated.
+        let mut state = DropChoiceState::default();
+        state.open_at(
+            egui::pos2(f32::NAN, f32::INFINITY),
+            PathBuf::from("/x/loop.wav"),
+        );
+        assert_eq!(state.pos, egui::pos2(0.0, 0.0));
+        #[cfg(unix)]
+        {
+            let dir = temp_dir("symlink");
+            let target = dir.join("target.wav");
+            std::fs::write(&target, b"keep").unwrap();
+            let link = dir.join("link.wav");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            // Rename/delete act on the link itself, never the target.
+            let renamed = rename_file(&link, "renamed.wav").unwrap();
+            assert!(target.exists());
+            delete_file(&renamed).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            // A symlink loop is not a directory and delete unlinks it.
+            let loop_link = dir.join("loop.wav");
+            std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+            delete_file(&loop_link).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

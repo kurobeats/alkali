@@ -199,10 +199,15 @@ fn validate_config(sample_rate: u32, max_block: usize) -> Result<(), String> {
     if sample_rate == 0 {
         return Err("sample rate must be greater than zero".into());
     }
+    if sample_rate > 768_000 {
+        return Err("sample rate is too large".into());
+    }
     if max_block == 0 {
         return Err("max block size must be greater than zero".into());
     }
-    if max_block > u32::MAX as usize {
+    // Scratch buffers are sized by max_block up front; an absurd value
+    // would allocate gigabytes before the plug-in even loads.
+    if max_block > (1 << 20) {
         return Err("max block size is too large".into());
     }
     Ok(())
@@ -714,8 +719,10 @@ impl ClapInner {
                     .map_err(|e| format!("CLAP plug-in failed to process: {e}"))?;
             }
             for i in 0..n {
-                interleaved_stereo[(pos + i) * 2] = out_l[i];
-                interleaved_stereo[(pos + i) * 2 + 1] = out_r[i];
+                interleaved_stereo[(pos + i) * 2] =
+                    if out_l[i].is_finite() { out_l[i] } else { 0.0 };
+                interleaved_stereo[(pos + i) * 2 + 1] =
+                    if out_r[i].is_finite() { out_r[i] } else { 0.0 };
             }
             pos += n;
             first_chunk = false;
@@ -733,7 +740,7 @@ impl ClapInner {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for i in 0..params.count(&handle) {
+        for i in 0..params.count(&handle).min(100_000) {
             let mut buffer = ParamInfoBuffer::new();
             if let Some(info) = params.get_info(&handle, i, &mut buffer) {
                 out.push(ParamInfo {
@@ -772,6 +779,11 @@ impl ClapInner {
             .plugin_handle();
         if handle.get_extension::<PluginParams>().is_none() {
             return Err("CLAP plug-in has no params extension".into());
+        }
+        if self.pending_params.len() >= 100_000
+            && !self.pending_params.iter().any(|(pid, _)| *pid == id)
+        {
+            return Err("too many pending parameter changes".into());
         }
         // Collapse repeated sets before the next block to the last value.
         self.pending_params.retain(|(pid, _)| *pid != id);
@@ -896,21 +908,34 @@ impl Vst3Inner {
                 channel.fill(0.0);
             }
             for i in 0..n {
-                self.buffers.inputs[0][i] = interleaved_stereo[(pos + i) * 2];
-                self.buffers.inputs[1][i] = interleaved_stereo[(pos + i) * 2 + 1];
+                if let Some(slot) = self.buffers.inputs.first_mut().and_then(|c| c.get_mut(i)) {
+                    *slot = interleaved_stereo[(pos + i) * 2];
+                }
+                if let Some(slot) = self.buffers.inputs.get_mut(1).and_then(|c| c.get_mut(i)) {
+                    *slot = interleaved_stereo[(pos + i) * 2 + 1];
+                }
             }
             self.plugin
                 .process_audio(&mut self.buffers)
                 .map_err(|e| format!("VST3 plug-in failed to process: {e}"))?;
             for i in 0..n {
-                interleaved_stereo[(pos + i) * 2] =
-                    self.buffers.outputs.first().map_or(0.0, |c| c[i]);
-                interleaved_stereo[(pos + i) * 2 + 1] = self
+                let l = self
+                    .buffers
+                    .outputs
+                    .first()
+                    .and_then(|c| c.get(i))
+                    .copied()
+                    .unwrap_or(0.0);
+                let r = self
                     .buffers
                     .outputs
                     .get(1)
                     .or_else(|| self.buffers.outputs.first())
-                    .map_or(0.0, |c| c[i]);
+                    .and_then(|c| c.get(i))
+                    .copied()
+                    .unwrap_or(0.0);
+                interleaved_stereo[(pos + i) * 2] = if l.is_finite() { l } else { 0.0 };
+                interleaved_stereo[(pos + i) * 2 + 1] = if r.is_finite() { r } else { 0.0 };
             }
             pos += n;
         }
@@ -1038,14 +1063,21 @@ impl LivePluginInstrument {
         self.note_off_channel(0, pitch, 0);
     }
 
+    fn queue(&mut self, event: MidiEventAt) {
+        // Bound the queue if blocks stop being processed: oldest
+        // events are dropped rather than growing without limit.
+        if self.pending.len() >= 65_536 {
+            self.pending.drain(..32_768);
+        }
+        self.pending.push(event);
+    }
+
     pub fn note_on_channel(&mut self, channel: u8, pitch: u8, velocity: u8) {
-        self.pending
-            .push(MidiEventAt::note_on(0, channel, pitch, velocity));
+        self.queue(MidiEventAt::note_on(0, channel, pitch, velocity));
     }
 
     pub fn note_off_channel(&mut self, channel: u8, pitch: u8, velocity: u8) {
-        self.pending
-            .push(MidiEventAt::note_off(0, channel, pitch, velocity));
+        self.queue(MidiEventAt::note_off(0, channel, pitch, velocity));
     }
 
     pub fn cc(&mut self, controller: u8, value: u8) {
@@ -1053,7 +1085,7 @@ impl LivePluginInstrument {
     }
 
     pub fn cc_channel(&mut self, channel: u8, controller: u8, value: u8) {
-        self.pending.push(MidiEventAt::new(
+        self.queue(MidiEventAt::new(
             0,
             MidiKind::ControlChange {
                 channel,
@@ -1069,12 +1101,11 @@ impl LivePluginInstrument {
     }
 
     pub fn pitch_bend_channel(&mut self, channel: u8, value: i16) {
-        self.pending
-            .push(MidiEventAt::new(0, MidiKind::PitchBend { channel, value }));
+        self.queue(MidiEventAt::new(0, MidiKind::PitchBend { channel, value }));
     }
 
     pub fn program_change(&mut self, program: u8) {
-        self.pending.push(MidiEventAt::new(
+        self.queue(MidiEventAt::new(
             0,
             MidiKind::ProgramChange {
                 channel: 0,

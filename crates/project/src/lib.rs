@@ -33,7 +33,10 @@ pub fn legacy_project_save_as_name(path: impl AsRef<std::path::Path>) -> Option<
 }
 
 /// Extract printable ASCII and UTF-16LE strings from binary data.
+/// `min_len` is clamped to at least 1: a zero minimum would emit an
+/// empty string per separator byte.
 pub fn extract_strings(bytes: &[u8], min_len: usize) -> Vec<String> {
+    let min_len = min_len.max(1);
     let mut out = Vec::new();
     let mut cur = String::new();
     for &b in bytes {
@@ -74,17 +77,24 @@ pub fn extract_strings(bytes: &[u8], min_len: usize) -> Vec<String> {
 }
 
 /// Media file references found in a legacy project file.
+/// Case-insensitive dedup via a hash set: the previous linear scan
+/// (re-lowercasing every kept entry per candidate) was quadratic —
+/// a corrupt or crafted project with ~16k embedded paths took
+/// seconds-to-minutes to import.
 pub fn referenced_media(bytes: &[u8]) -> Vec<String> {
-    let mut seen = Vec::new();
+    const EXTS: [&str; 6] = [".wav", ".mid", ".midi", ".aif", ".aiff", ".mp3"];
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
     for s in extract_strings(bytes, 5) {
-        let lower = s.to_lowercase();
-        for ext in [".wav", ".mid", ".midi", ".aif", ".aiff", ".mp3"] {
-            if lower.ends_with(ext) && !seen.iter().any(|s: &String| s.to_lowercase() == lower) {
-                seen.push(s.clone());
-            }
+        // Extension check on the suffix only, so a giant embedded
+        // string is not lowercased whole unless it actually matches.
+        let tail_start = s.len().saturating_sub(5);
+        let tail = s[tail_start..].to_ascii_lowercase();
+        if EXTS.iter().any(|ext| tail.ends_with(ext)) && seen.insert(s.to_lowercase()) {
+            out.push(s);
         }
     }
-    seen
+    out
 }
 
 // ---------------------------------------------------------------------

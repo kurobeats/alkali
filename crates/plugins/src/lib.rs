@@ -40,7 +40,9 @@ pub fn find_bundles() -> Vec<PathBuf> {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let is_clap = path.extension().is_some_and(|e| e == "clap");
+                let is_clap = path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("clap"));
                 if is_clap {
                     // On Linux a .clap may be a file or a bundle directory
                     // containing Contents/<arch>/lib<name>.so; resolve both.
@@ -73,6 +75,13 @@ pub fn find_bundles() -> Vec<PathBuf> {
         }
     }
     found.sort();
+    // The same bundle reachable via several search paths (e.g.
+    // CLAP_PATH overlapping ~/.clap, or via symlinks) is listed once.
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|path| {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        seen.insert(key)
+    });
     found
 }
 
@@ -82,7 +91,7 @@ pub fn describe_bundle(path: &PathBuf) -> Result<Vec<PluginInfo>, String> {
     let entry = unsafe { PluginEntry::load(path) }.map_err(|e| e.to_string())?;
     let factory = entry.get_plugin_factory().ok_or("no plug-in factory")?;
     let mut infos = Vec::new();
-    for descriptor in factory.plugin_descriptors() {
+    for descriptor in factory.plugin_descriptors().take(1_024) {
         infos.push(PluginInfo {
             path: path.clone(),
             id: descriptor
@@ -322,6 +331,28 @@ pub fn process_stereo_automated(
     sample_rate: u32,
     automation: Option<(u32, &[(usize, f64)])>,
 ) -> Result<Vec<f32>, String> {
+    if sample_rate == 0 || sample_rate > 768_000 {
+        return Err("sample rate out of range".to_string());
+    }
+    if plugin_id.is_empty() {
+        return Err("plug-in id must not be empty".to_string());
+    }
+    // Sort/filter automation once: scanning every point per block is
+    // quadratic on long renders, and non-finite values must not reach
+    // the plug-in.
+    let automation_points: Vec<(usize, f64)> = match automation {
+        Some((_, points)) => {
+            let mut pts: Vec<(usize, f64)> = points
+                .iter()
+                .copied()
+                .filter(|(_, value)| value.is_finite())
+                .collect();
+            pts.sort_by_key(|(frame, _)| *frame);
+            pts
+        }
+        None => Vec::new(),
+    };
+    let mut next_point = 0usize;
     let entry = unsafe { PluginEntry::load(path) }.map_err(|e| e.to_string())?;
     let factory = entry.get_plugin_factory().ok_or("no plug-in factory")?;
     let descriptor = factory
@@ -370,20 +401,26 @@ pub fn process_stereo_automated(
         let mut out_r = vec![0.0f32; n];
         {
             let param_events: Vec<ParamValueEvent> = match automation {
-                Some((param_id, points)) => points
-                    .iter()
-                    .filter(|(frame, _)| *frame >= pos && *frame < pos + n)
-                    .filter_map(|(frame, value)| {
-                        ClapId::from_raw(param_id).map(|id| {
-                            ParamValueEvent::new(
-                                (frame - pos) as u32,
-                                id,
-                                Pckn::match_all(),
-                                *value,
-                            )
-                        })
-                    })
-                    .collect(),
+                Some((param_id, _)) => {
+                    let mut events = Vec::new();
+                    while next_point < automation_points.len()
+                        && automation_points[next_point].0 < pos + n
+                    {
+                        let (frame, value) = automation_points[next_point];
+                        if frame >= pos {
+                            if let Some(id) = ClapId::from_raw(param_id) {
+                                events.push(ParamValueEvent::new(
+                                    (frame - pos) as u32,
+                                    id,
+                                    Pckn::match_all(),
+                                    value,
+                                ));
+                            }
+                        }
+                        next_point += 1;
+                    }
+                    events
+                }
                 None => Vec::new(),
             };
             let input_events = InputEvents::from_buffer(&param_events);
@@ -416,8 +453,8 @@ pub fn process_stereo_automated(
                 .map_err(|e| e.to_string())?;
         }
         for i in 0..n {
-            out[(pos + i) * 2] = out_l[i];
-            out[(pos + i) * 2 + 1] = out_r[i];
+            out[(pos + i) * 2] = if out_l[i].is_finite() { out_l[i] } else { 0.0 };
+            out[(pos + i) * 2 + 1] = if out_r[i].is_finite() { out_r[i] } else { 0.0 };
         }
         pos += n;
     }
@@ -438,6 +475,9 @@ pub struct ParamInfo {
 
 /// Instantiate a plug-in and list its parameters (for automation UI).
 pub fn list_params(path: &PathBuf, plugin_id: &str) -> Result<Vec<ParamInfo>, String> {
+    if plugin_id.is_empty() {
+        return Err("plug-in id must not be empty".to_string());
+    }
     use clack_extensions::params::{ParamInfoBuffer, PluginParams};
     let entry = unsafe { PluginEntry::load(path) }.map_err(|e| e.to_string())?;
     let factory = entry.get_plugin_factory().ok_or("no plug-in factory")?;
@@ -458,17 +498,20 @@ pub fn list_params(path: &PathBuf, plugin_id: &str) -> Result<Vec<ParamInfo>, St
     let Some(params) = handle.get_extension::<PluginParams>() else {
         return Ok(Vec::new());
     };
-    let count = params.count(&handle);
+    // A corrupt/malicious plug-in reporting u32::MAX parameters must
+    // not hang the chooser.
+    let count = params.count(&handle).min(100_000);
     let mut out = Vec::new();
     for i in 0..count {
         let mut buffer = ParamInfoBuffer::new();
         if let Some(info) = params.get_info(&handle, i, &mut buffer) {
+            let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
             out.push(ParamInfo {
                 id: info.id.get(),
                 name: String::from_utf8_lossy(info.name).into_owned(),
-                min: info.min_value,
-                max: info.max_value,
-                default: info.default_value,
+                min: finite(info.min_value),
+                max: finite(info.max_value),
+                default: finite(info.default_value),
             });
         }
     }
@@ -504,6 +547,9 @@ pub fn process_vst3_stereo(
     samples: &[f32],
     sample_rate: u32,
 ) -> Result<Vec<f32>, String> {
+    if sample_rate == 0 || sample_rate > 768_000 {
+        return Err("sample rate out of range".to_string());
+    }
     let mut host = vst3_host::Vst3Host::builder()
         .sample_rate(sample_rate as f64)
         .block_size(512)
@@ -517,15 +563,36 @@ pub fn process_vst3_stereo(
         let n = 512.min(frames - pos);
         let mut buffers = vst3_host::AudioBuffers::new(2, 2, n, sample_rate as f64);
         for i in 0..n {
-            buffers.inputs[0][i] = samples[(pos + i) * 2];
-            buffers.inputs[1][i] = samples[(pos + i) * 2 + 1];
+            if let Some(channel) = buffers.inputs.first_mut() {
+                if let Some(slot) = channel.get_mut(i) {
+                    *slot = samples[(pos + i) * 2];
+                }
+            }
+            if let Some(channel) = buffers.inputs.get_mut(1) {
+                if let Some(slot) = channel.get_mut(i) {
+                    *slot = samples[(pos + i) * 2 + 1];
+                }
+            }
         }
         plugin
             .process_audio(&mut buffers)
             .map_err(|e| e.to_string())?;
         for i in 0..n {
-            out[(pos + i) * 2] = buffers.outputs[0][i];
-            out[(pos + i) * 2 + 1] = buffers.outputs[1][i];
+            let l = buffers
+                .outputs
+                .first()
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            let r = buffers
+                .outputs
+                .get(1)
+                .or_else(|| buffers.outputs.first())
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            out[(pos + i) * 2] = if l.is_finite() { l } else { 0.0 };
+            out[(pos + i) * 2 + 1] = if r.is_finite() { r } else { 0.0 };
         }
         pos += n;
     }
@@ -585,8 +652,8 @@ pub fn schedule_channel_note_events(
         return Vec::new();
     }
     let frames_per_beat = 60.0 / bpm * sample_rate as f64;
-    let mut events = Vec::with_capacity(notes.len() * 2);
-    for &(start, length, pitch, velocity, channel, off_velocity) in notes {
+    let mut events = Vec::with_capacity(notes.len().min(262_144) * 2);
+    for &(start, length, pitch, velocity, channel, off_velocity) in notes.iter().take(262_144) {
         if velocity == 0 || !start.is_finite() || !length.is_finite() || length <= 0.0 {
             continue;
         }
@@ -672,7 +739,14 @@ pub fn render_vst3_instrument_channel(
     {
         return Err("invalid bpm, sample rate or length".into());
     }
-    let total_frames = (total_beats * 60.0 / bpm * sample_rate as f64).round() as usize;
+    if sample_rate > 768_000 || bpm > 1_000.0 {
+        return Err("invalid bpm, sample rate or length".into());
+    }
+    let total_frames_f = (total_beats * 60.0 / bpm * sample_rate as f64).round();
+    if !total_frames_f.is_finite() || total_frames_f > (1 << 26) as f64 {
+        return Err("render length too large".into());
+    }
+    let total_frames = total_frames_f as usize;
     let events = schedule_channel_note_events(notes, bpm, sample_rate, total_frames);
     let mut host = vst3_host::Vst3Host::builder()
         .sample_rate(sample_rate as f64)
@@ -717,12 +791,21 @@ pub fn render_vst3_instrument_channel(
             .process_audio(&mut buffers)
             .map_err(|e| e.to_string())?;
         for i in 0..n {
-            out[(pos + i) * 2] = buffers.outputs.first().map_or(0.0, |c| c[i]);
-            out[(pos + i) * 2 + 1] = buffers
+            let l = buffers
+                .outputs
+                .first()
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            let r = buffers
                 .outputs
                 .get(1)
                 .or_else(|| buffers.outputs.first())
-                .map_or(0.0, |c| c[i]);
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            out[(pos + i) * 2] = if l.is_finite() { l } else { 0.0 };
+            out[(pos + i) * 2 + 1] = if r.is_finite() { r } else { 0.0 };
         }
         pos += n;
     }

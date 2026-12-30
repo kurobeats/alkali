@@ -47,6 +47,36 @@ pub struct MidiFile {
     pub beats: f64,
 }
 
+/// Cap on rendered frames (~25 min at 44.1 kHz): extreme
+/// bpm/total_beats combinations truncate instead of allocating
+/// without bound (or panicking on an inf-sized vec).
+pub const MAX_RENDER_FRAMES: usize = 1 << 26;
+
+fn render_frames(bpm: f64, sample_rate: u32, total_beats: f64) -> Option<usize> {
+    if !bpm.is_finite()
+        || bpm <= 0.0
+        || sample_rate == 0
+        || !total_beats.is_finite()
+        || total_beats < 0.0
+    {
+        return None;
+    }
+    let frames = total_beats * 60.0 / bpm * sample_rate as f64;
+    if !frames.is_finite() || frames >= MAX_RENDER_FRAMES as f64 {
+        Some(MAX_RENDER_FRAMES)
+    } else {
+        Some(frames as usize)
+    }
+}
+
+fn clean(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
 fn read_vlq(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     let mut value = 0u32;
     loop {
@@ -67,6 +97,13 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
         return None;
     }
     let header_len = u32::from_be_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    if header_len < 6 {
+        return None;
+    }
+    let format = u16::from_be_bytes(bytes.get(8..10)?.try_into().ok()?);
+    if format > 1 {
+        return None; // format 2 (independent patterns) is not supported
+    }
     let division = u16::from_be_bytes(bytes.get(12..14)?.try_into().ok()?) as f64;
     if division == 0.0 || division >= 0x8000 as f64 {
         return None;
@@ -100,9 +137,27 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                 0x80..=0x9f => {
                     let pitch = *track.get(p)?;
                     let vel = *track.get(p + 1)?;
+                    if pitch >= 0x80 || vel >= 0x80 {
+                        return None; // data bytes must be 7-bit
+                    }
                     p += 2;
                     let ch = status & 0x0f;
                     if status & 0xf0 == 0x90 && vel > 0 {
+                        // Cap polyphony: an unbounded active list makes
+                        // note-off lookup quadratic on corrupt files.
+                        // The oldest voice is closed at this tick.
+                        if active.len() >= 4_096 {
+                            let (c, n, start, v) = active.remove(0);
+                            out.notes.push(Note {
+                                start_beat: start as f64 / division,
+                                length_beats: ((tick.saturating_sub(start)) as f64 / division)
+                                    .max(0.05),
+                                pitch: n,
+                                velocity: v,
+                                channel: c,
+                                off_velocity: 0,
+                            });
+                        }
                         active.push((ch, pitch, tick, vel));
                     } else if let Some(idx) = active
                         .iter()
@@ -122,6 +177,9 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                 0xa0..=0xaf => {
                     let pitch = *track.get(p)?;
                     let pressure = *track.get(p + 1)?;
+                    if pitch >= 0x80 || pressure >= 0x80 {
+                        return None;
+                    }
                     p += 2;
                     out.events.push(MidiEvent {
                         beat: tick as f64 / division,
@@ -132,6 +190,9 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                 0xb0..=0xbf => {
                     let controller = *track.get(p)?;
                     let value = *track.get(p + 1)?;
+                    if controller >= 0x80 || value >= 0x80 {
+                        return None;
+                    }
                     p += 2;
                     out.events.push(MidiEvent {
                         beat: tick as f64 / division,
@@ -141,6 +202,9 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                 }
                 0xc0..=0xcf => {
                     let program = *track.get(p)?;
+                    if program >= 0x80 {
+                        return None;
+                    }
                     p += 1;
                     out.events.push(MidiEvent {
                         beat: tick as f64 / division,
@@ -150,6 +214,9 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                 }
                 0xd0..=0xdf => {
                     let pressure = *track.get(p)?;
+                    if pressure >= 0x80 {
+                        return None;
+                    }
                     p += 1;
                     out.events.push(MidiEvent {
                         beat: tick as f64 / division,
@@ -160,6 +227,9 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                 0xe0..=0xef => {
                     let lsb = *track.get(p)?;
                     let msb = *track.get(p + 1)?;
+                    if lsb >= 0x80 || msb >= 0x80 {
+                        return None;
+                    }
                     p += 2;
                     out.events.push(MidiEvent {
                         beat: tick as f64 / division,
@@ -170,6 +240,7 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                     });
                 }
                 0xff => {
+                    running = None; // meta events cancel running status
                     let meta = *track.get(p)?;
                     p += 1;
                     let mlen = read_vlq(track, &mut p)? as usize;
@@ -182,7 +253,7 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                             | ((track[p + 1] as u32) << 8)
                             | track[p + 2] as u32;
                         if mpqn > 0 {
-                            let bpm = 60_000_000.0 / mpqn as f64;
+                            let bpm = (60_000_000.0 / mpqn as f64).clamp(1.0, 1_000.0);
                             out.tempo_map.push((tick as f64 / division, bpm));
                             if out.tempo_bpm.is_none() {
                                 out.tempo_bpm = Some(bpm);
@@ -192,6 +263,7 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                     p = end;
                 }
                 0xf0 | 0xf7 => {
+                    running = None; // SysEx cancels running status
                     let slen = read_vlq(track, &mut p)? as usize;
                     let end = p.checked_add(slen)?;
                     if end > track.len() {
@@ -208,6 +280,18 @@ pub fn parse_smf(bytes: &[u8]) -> Option<MidiFile> {
                 }
                 _ => return None,
             }
+        }
+        // Notes still sounding at track end are closed there rather
+        // than dropped (truncated/corrupt files, missing note-offs).
+        for (c, n, start, v) in active.drain(..) {
+            out.notes.push(Note {
+                start_beat: start as f64 / division,
+                length_beats: ((tick.saturating_sub(start)) as f64 / division).max(0.05),
+                pitch: n,
+                velocity: v,
+                channel: c,
+                off_velocity: 0,
+            });
         }
         out.beats = out.beats.max(tick as f64 / division);
     }
@@ -227,7 +311,9 @@ fn note_hz(pitch: u8) -> f64 {
 /// synth (sine + triangle-ish harmonic, exponential decay envelope).
 /// Channel 9 (drums) renders as short noise/sine hits by pitch class.
 pub fn render(notes: &[Note], bpm: f64, sample_rate: u32, total_beats: f64) -> Vec<f32> {
-    let frames = (total_beats * 60.0 / bpm * sample_rate as f64) as usize;
+    let Some(frames) = render_frames(bpm, sample_rate, total_beats) else {
+        return Vec::new();
+    };
     let mut out = vec![0.0f32; frames * 2];
     let frames_per_beat = sample_rate as f64 * 60.0 / bpm;
     let mut noise_state = 0x2545_f491u32;
@@ -237,11 +323,27 @@ pub fn render(notes: &[Note], bpm: f64, sample_rate: u32, total_beats: f64) -> V
         noise_state ^= noise_state << 5;
         (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
     };
-    for note in notes {
-        let start = (note.start_beat * frames_per_beat) as usize;
-        let len = (note.length_beats * frames_per_beat) as usize;
-        let gain = note.velocity as f32 / 127.0 * 0.35;
-        let freq = note_hz(note.pitch);
+    for note in notes.iter().take(262_144) {
+        if !note.start_beat.is_finite()
+            || !note.length_beats.is_finite()
+            || note.length_beats <= 0.0
+        {
+            continue;
+        }
+        // Clip notes that start before the timeline instead of
+        // shifting them to frame 0 at full length.
+        let end_beat = note.start_beat + note.length_beats;
+        if end_beat <= 0.0 {
+            continue;
+        }
+        let clipped_start = note.start_beat.max(0.0);
+        let start = (clipped_start * frames_per_beat) as usize;
+        if start >= frames {
+            continue;
+        }
+        let len = (((end_beat - clipped_start) * frames_per_beat) as usize).min(frames - start);
+        let gain = note.velocity.min(127) as f32 / 127.0 * 0.35;
+        let freq = note_hz(note.pitch.min(127));
         for i in 0..len {
             let f = start + i;
             if f >= frames {
@@ -332,6 +434,13 @@ pub fn list_ports() -> (Vec<String>, Vec<String>) {
 
 /// Send MIDI clock (24 ppqn) + start/stop to first output for `beats`.
 pub fn send_clock(bpm: f64, beats: u32) -> Result<String, String> {
+    // Duration::from_secs_f64 panics on negative/NaN/inf intervals.
+    if !bpm.is_finite() || !(1.0..=1_000.0).contains(&bpm) {
+        return Err("bpm must be between 1 and 1000".to_string());
+    }
+    let ticks = beats
+        .checked_mul(24)
+        .ok_or_else(|| "too many beats".to_string())?;
     let out = midir::MidiOutput::new("alkali").map_err(|e| e.to_string())?;
     let ports = out.ports();
     let port = ports.first().ok_or("no MIDI output ports")?;
@@ -342,7 +451,7 @@ pub fn send_clock(bpm: f64, beats: u32) -> Result<String, String> {
     let interval = std::time::Duration::from_secs_f64(60.0 / bpm / 24.0);
     std::thread::spawn(move || {
         let _ = conn.send(&[0xfa]);
-        for _ in 0..beats * 24 {
+        for _ in 0..ticks {
             let _ = conn.send(&[0xf8]);
             std::thread::sleep(interval);
         }
@@ -353,6 +462,9 @@ pub fn send_clock(bpm: f64, beats: u32) -> Result<String, String> {
 
 /// Send MTC quarter-frame messages for `seconds` at 25fps.
 pub fn send_mtc(seconds: u32) -> Result<String, String> {
+    if seconds > 86_400 {
+        return Err("MTC duration capped at 24 hours".to_string());
+    }
     let out = midir::MidiOutput::new("alkali").map_err(|e| e.to_string())?;
     let ports = out.ports();
     let port = ports.first().ok_or("no MIDI output ports")?;
@@ -390,16 +502,20 @@ pub fn send_mtc(seconds: u32) -> Result<String, String> {
 
 /// Monophonic audio-to-MIDI via autocorrelation pitch tracking.
 pub fn audio_to_notes(samples: &[f32], sample_rate: u32, bpm: f64) -> Vec<(f32, f32, u8)> {
+    if sample_rate == 0 || sample_rate > 768_000 || !bpm.is_finite() || bpm <= 0.0 {
+        return Vec::new();
+    }
+    let bpm = bpm.clamp(1.0, 1_000.0);
     let window = 2048usize;
     let hop = 1024usize;
     let frames_per_beat = sample_rate as f64 * 60.0 / bpm;
     let mut notes: Vec<(f32, f32, u8)> = Vec::new();
     let mut pos = 0;
     while pos + window <= samples.len() / 2 {
-        let frame: Vec<f32> = (0..window).map(|i| samples[(pos + i) * 2]).collect();
+        let frame: Vec<f32> = (0..window).map(|i| clean(samples[(pos + i) * 2])).collect();
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / window as f32).sqrt();
         if rms > 0.02 {
-            let min_lag = sample_rate as usize / 1000;
+            let min_lag = (sample_rate as usize / 1000).max(1);
             let max_lag = sample_rate as usize / 50;
             let mut best_lag = 0;
             let mut best = f32::MIN;
@@ -459,13 +575,25 @@ pub fn notes_to_musicxml(tracks: &[ScoreTrack], bpm: f64) -> String {
     xml += "</part-list>\n";
     for (i, (_name, notes)) in tracks.iter().enumerate() {
         xml += &format!("<part id=\"P{}\"><measure number=\"1\">\n", i + 1);
+        let bpm = if bpm.is_finite() && bpm > 0.0 {
+            bpm.clamp(1.0, 1_000.0)
+        } else {
+            120.0
+        };
         xml += &format!("<attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>\n<direction><sound tempo=\"{bpm:.0}\"/></direction>\n");
-        let mut sorted = notes.clone();
-        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        let mut cursor = 0i32;
+        let mut sorted: Vec<(f32, f32, u8)> = notes
+            .iter()
+            .copied()
+            .filter(|(start, len, _)| start.is_finite() && len.is_finite())
+            .collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cursor = 0i64;
         for (start, len, note) in sorted {
-            let start_ticks = ((start.max(0.0) as f64) * 4.0).round() as i32;
-            let duration = ((len * 4.0).round() as i32).max(1);
+            let note = note.min(127);
+            // Tick positions saturate: an absurd start beat must not
+            // overflow the cursor arithmetic.
+            let start_ticks = (((start.max(0.0) as f64) * 4.0).round() as i64).min(4_000_000);
+            let duration = ((len.max(0.0) * 4.0).round() as i64).clamp(1, 4_000_000);
             if start_ticks > cursor {
                 xml += &format!(
                     "<forward><duration>{}</duration></forward>\n",
@@ -524,28 +652,36 @@ pub fn render_soundfont(
     sample_rate: u32,
     total_beats: f64,
 ) -> Option<Vec<f32>> {
+    let frames = render_frames(bpm, sample_rate, total_beats)?;
     let settings = fluidsynth_rs::Settings {
-        sample_rate: sample_rate as f32,
+        sample_rate: sample_rate.clamp(1_000, 192_000) as f32,
         ..Default::default()
     };
     let mut synth = fluidsynth_rs::Synth::new(settings);
     synth.load_soundfont(font_bytes).ok()?;
-    let frames = (total_beats * 60.0 / bpm * sample_rate as f64) as usize;
     let frames_per_beat = sample_rate as f64 * 60.0 / bpm;
     let mut events: Vec<(usize, bool, u8, u8, u8)> = Vec::new();
-    for n in notes {
+    for n in notes.iter().take(262_144) {
+        if !n.start_beat.is_finite() || !n.length_beats.is_finite() || n.length_beats <= 0.0 {
+            continue;
+        }
+        let end_beat = n.start_beat + n.length_beats;
+        if end_beat <= 0.0 {
+            continue;
+        }
+        let start_beat = n.start_beat.max(0.0);
         events.push((
-            ((n.start_beat * frames_per_beat) as usize),
+            ((start_beat * frames_per_beat) as usize).min(frames),
             true,
-            n.channel,
-            n.pitch,
-            n.velocity,
+            n.channel.min(15),
+            n.pitch.min(127),
+            n.velocity.min(127),
         ));
         events.push((
-            (((n.start_beat + n.length_beats) * frames_per_beat) as usize),
+            ((end_beat * frames_per_beat) as usize).min(frames),
             false,
-            n.channel,
-            n.pitch,
+            n.channel.min(15),
+            n.pitch.min(127),
             0,
         ));
     }
@@ -566,6 +702,9 @@ pub fn render_soundfont(
     }
     if pos < frames {
         synth.render(&mut out[pos * 2..]);
+    }
+    for sample in &mut out {
+        *sample = clean(*sample);
     }
     Some(out)
 }
@@ -823,7 +962,9 @@ pub fn encode_midi_event(event: &MidiInputEvent) -> Vec<u8> {
 
 /// MTC rate code for the hour byte: 24=0, 25=1, 29.97 drop=2, 30=3.
 pub fn mtc_rate_code(fps: f64) -> u8 {
-    if fps < 24.5 {
+    if !fps.is_finite() {
+        1 // 25 fps default, matching mtc_parts
+    } else if fps < 24.5 {
         0
     } else if fps < 27.0 {
         1
@@ -835,8 +976,17 @@ pub fn mtc_rate_code(fps: f64) -> u8 {
 }
 
 fn mtc_parts(seconds: f64, fps: f64) -> (u8, u8, u8, u8) {
-    let fps = if fps > 0.0 { fps } else { 25.0 };
-    let total_frames = (seconds.max(0.0) * fps).floor() as u64;
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps.clamp(1.0, 120.0)
+    } else {
+        25.0
+    };
+    let seconds = if seconds.is_finite() {
+        seconds.clamp(0.0, 86_400.0)
+    } else {
+        0.0
+    };
+    let total_frames = (seconds * fps).floor() as u64;
     let frames_per_sec = fps.round().max(1.0) as u64;
     let ff = (total_frames % frames_per_sec) as u8;
     let total_secs = total_frames / frames_per_sec;

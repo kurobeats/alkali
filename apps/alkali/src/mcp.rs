@@ -50,7 +50,7 @@ fn tool_list() -> Value {
                 "type": "object",
                 "properties": {
                     "out": {"type": "string", "default": "alkali-demo.wav"},
-                    "bpm": {"type": "number", "minimum": 1, "maximum": 1000, "default": 120},
+                    "bpm": {"type": "number", "minimum": 20, "maximum": 1000, "default": 120},
                     "key_shift": {"type": "number", "minimum": -48, "maximum": 48, "default": 0}
                 },
                 "additionalProperties": false
@@ -254,7 +254,7 @@ fn tool_demo(args: &Value) -> Result<ToolOut, ToolError> {
     let out = opt_str(args, "out")?.unwrap_or("alkali-demo.wav");
     let bpm = opt_f64(args, "bpm")?.unwrap_or(120.0);
     let key_shift = opt_f64(args, "key_shift")?.unwrap_or(0.0);
-    if !bpm.is_finite() || !(1.0..=1000.0).contains(&bpm) {
+    if !bpm.is_finite() || !(20.0..=1000.0).contains(&bpm) {
         return Err(ToolError::Protocol(format!("invalid bpm: {bpm}")));
     }
     if !key_shift.is_finite() || key_shift.abs() > 48.0 {
@@ -271,6 +271,11 @@ fn tool_convert(args: &Value) -> Result<ToolOut, ToolError> {
     let input = arg_str(args, "input")?;
     let output = arg_str(args, "output")?;
     let bitrate = opt_u32(args, "bitrate_kbps")?.unwrap_or(320);
+    if !(8..=320).contains(&bitrate) {
+        return Err(ToolError::Protocol(format!(
+            "invalid bitrate_kbps: {bitrate}"
+        )));
+    }
     let text = crate::convert_wav(input, output, bitrate).map_err(ToolError::Runtime)?;
     let bytes = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     let structured = json!({
@@ -352,7 +357,7 @@ fn tool_import_legacy(args: &Value) -> Result<ToolOut, ToolError> {
     let path = arg_str(args, "path")?;
     let bytes = std::fs::read(path)
         .map_err(|e| ToolError::Runtime(format!("could not read {path}: {e}")))?;
-    let (mut text, refs) = crate::import_legacy_report(path).map_err(ToolError::Runtime)?;
+    let (mut text, refs) = crate::import_legacy_report_bytes(path, &bytes);
     if !refs.is_empty() {
         text += "media references:\n";
         for r in &refs {
@@ -406,10 +411,27 @@ fn tool_list_midi_ports(args: &Value) -> Result<ToolOut, ToolError> {
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<ToolOut, ToolError> {
-    if !args.is_object() {
+    let Some(obj) = args.as_object() else {
         return Err(ToolError::Protocol(
             "tool arguments must be an object".into(),
         ));
+    };
+    // Schemas declare additionalProperties: false; enforce it so a
+    // misspelled argument is an error, not silently ignored.
+    let allowed: &[&str] = match name {
+        "info" | "beatmap" | "scan_plugin" | "import_legacy" => &["path"],
+        "convert" => &["input", "output", "bitrate_kbps"],
+        "demo" => &["out", "bpm", "key_shift"],
+        "render_legacy" => &["path", "output"],
+        "scan_plugins" | "list_midi_ports" => &[],
+        _ => &[],
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolError::Protocol(format!(
+                "unknown argument '{key}' for tool {name}"
+            )));
+        }
     }
     match name {
         "info" => tool_info(args),
@@ -505,6 +527,16 @@ fn call_tool_result(params: &Value) -> Result<Value, RpcError> {
 fn handle_method(method: &str, params: &Value) -> Result<Value, RpcError> {
     match method {
         "initialize" => {
+            if !params.is_object() && !params.is_null() {
+                return Err(RpcError::invalid_params(
+                    "initialize params must be an object",
+                ));
+            }
+            if let Some(v) = params.get("protocolVersion") {
+                if !v.is_string() {
+                    return Err(RpcError::invalid_params("protocolVersion must be a string"));
+                }
+            }
             let requested = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
@@ -524,7 +556,14 @@ fn handle_method(method: &str, params: &Value) -> Result<Value, RpcError> {
         "notifications/initialized" | "initialized" => Ok(json!({})),
         "ping" => Ok(json!({})),
         "shutdown" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tool_list()})),
+        "tools/list" => {
+            if !params.is_object() && !params.is_null() {
+                return Err(RpcError::invalid_params(
+                    "tools/list params must be an object",
+                ));
+            }
+            Ok(json!({"tools": tool_list()}))
+        }
         "tools/call" => call_tool_result(params),
         _ => Err(RpcError::method_not_found(format!(
             "method not found: {method}"
@@ -540,6 +579,14 @@ fn process_request(req: &Value) -> Option<Value> {
         ));
     };
     let id = req.get("id").cloned();
+    if let Some(id) = &id {
+        if !(id.is_string() || id.is_number() || id.is_null()) {
+            return Some(error_response(
+                Value::Null,
+                RpcError::invalid_request("id must be a string or number"),
+            ));
+        }
+    }
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(error_response(
             id.unwrap_or(Value::Null),
@@ -552,6 +599,13 @@ fn process_request(req: &Value) -> Option<Value> {
             RpcError::invalid_request("method must be a string"),
         ));
     };
+    // Only notifications may omit the id. A tools/call (or any
+    // other request method) without one used to execute its side
+    // effects with no response ever sent; drop it instead.
+    let is_notification = method.starts_with("notifications/") || method == "initialized";
+    if id.is_none() && !is_notification {
+        return None;
+    }
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     match handle_method(method, &params) {
         Ok(result) => id.map(|id| result_response(id, result)),
@@ -559,41 +613,152 @@ fn process_request(req: &Value) -> Option<Value> {
     }
 }
 
+/// One request line, capped: an unbounded line (or a batch with
+/// unbounded entries) is a memory/CPU denial of service against
+/// a server that also executes file-writing tools.
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BATCH: usize = 1024;
+
 pub fn serve() {
     let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let resp =
-                    error_response(Value::Null, RpcError::parse(format!("parse error: {e}")));
-                let _ = writeln!(stdout, "{resp}");
-                let _ = stdout.flush();
-                continue;
+    // Byte-wise lines: BufRead::lines() errors on invalid UTF-8
+    // and the old loop broke, killing the server on one bad line.
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        raw.clear();
+        let mut oversized = false;
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok(c) if !c.is_empty() => c,
+                _ => break,
+            };
+            let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (chunk.len(), false),
+            };
+            if raw.len() + take <= MAX_LINE_BYTES {
+                raw.extend_from_slice(&chunk[..take]);
+            } else {
+                oversized = true;
             }
-        };
-        if req.is_array() {
-            // JSON-RPC batch: process each entry; notifications produce no entries.
-            let mut responses = Vec::new();
-            for item in req.as_array().into_iter().flatten() {
-                if let Some(resp) = process_request(item) {
-                    responses.push(resp);
+            reader.consume(take);
+            if done {
+                break;
+            }
+        }
+        if raw.is_empty() && !oversized {
+            break; // EOF
+        }
+        let response: Option<Value> = if oversized {
+            Some(error_response(
+                Value::Null,
+                RpcError::parse(format!(
+                    "parse error: request exceeds {MAX_LINE_BYTES} bytes"
+                )),
+            ))
+        } else {
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim();
+            if line.is_empty() {
+                None
+            } else {
+                match serde_json::from_str::<Value>(line) {
+                    Ok(req) if req.is_array() => {
+                        let items = req.as_array().cloned().unwrap_or_default();
+                        if items.is_empty() {
+                            // JSON-RPC: empty batch is an invalid
+                            // request, answered with a single error.
+                            Some(error_response(
+                                Value::Null,
+                                RpcError::invalid_request("empty batch"),
+                            ))
+                        } else if items.len() > MAX_BATCH {
+                            Some(error_response(
+                                Value::Null,
+                                RpcError::invalid_request(format!(
+                                    "batch exceeds {MAX_BATCH} requests"
+                                )),
+                            ))
+                        } else {
+                            let responses: Vec<Value> =
+                                items.iter().filter_map(process_request).collect();
+                            if responses.is_empty() {
+                                None
+                            } else {
+                                Some(Value::Array(responses))
+                            }
+                        }
+                    }
+                    Ok(req) => process_request(&req),
+                    Err(e) => Some(error_response(
+                        Value::Null,
+                        RpcError::parse(format!("parse error: {e}")),
+                    )),
                 }
             }
-            if !responses.is_empty() {
-                let _ = writeln!(stdout, "{}", Value::Array(responses));
-                let _ = stdout.flush();
+        };
+        if let Some(resp) = response {
+            // Broken pipe: stop serving (and stop executing tools)
+            // instead of silently discarding every response.
+            if writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err() {
+                break;
             }
-            continue;
         }
-        if let Some(resp) = process_request(&req) {
-            let _ = writeln!(stdout, "{resp}");
-            let _ = stdout.flush();
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(v: Value) -> Option<Value> {
+        process_request(&v)
+    }
+
+    #[test]
+    fn notification_tools_call_does_not_execute() {
+        // No id + tools/call: dropped, no side effects, no reply.
+        let out = req(json!({"jsonrpc": "2.0", "method": "tools/call",
+            "params": {"name": "demo", "arguments": {"out": "/tmp/should-not-exist-alkali.wav"}}}));
+        assert!(out.is_none());
+        assert!(!std::path::Path::new("/tmp/should-not-exist-alkali.wav").exists());
+        // Real notifications still accepted silently.
+        assert!(req(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+    }
+
+    #[test]
+    fn weird_ids_and_params_are_invalid_request() {
+        let out = req(json!({"jsonrpc": "2.0", "id": {"a": 1}, "method": "ping"})).unwrap();
+        assert_eq!(out["error"]["code"], -32600);
+        assert!(out["id"].is_null());
+        let out = req(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": "hello"}))
+        .unwrap();
+        assert_eq!(out["error"]["code"], -32602);
+        let out = req(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 42}}))
+        .unwrap();
+        assert_eq!(out["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn unknown_tool_arguments_are_rejected() {
+        let out = req(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "info", "arguments": {"path": "x.wav", "evil": 1}}}))
+        .unwrap();
+        assert_eq!(out["error"]["code"], -32602);
+        assert!(out["error"]["message"].as_str().unwrap().contains("evil"));
+        // Out-of-range bitrate / bpm are protocol errors, not runtime.
+        let out = req(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "convert", "arguments":
+                {"input": "a.wav", "output": "b.mp3", "bitrate_kbps": 9999}}}))
+        .unwrap();
+        assert_eq!(out["error"]["code"], -32602);
+        let out = req(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "demo", "arguments": {"bpm": 1}}}))
+        .unwrap();
+        assert_eq!(out["error"]["code"], -32602);
     }
 }

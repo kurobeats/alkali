@@ -1575,6 +1575,17 @@ fn default_vca_gains() -> [f32; 4] {
 /// (grid left, pixels per beat, header width, row (top,bottom) spans, grid rect)
 type DropGeometry = (f32, f32, f32, Vec<(f32, f32)>, egui::Rect);
 
+type ExplorerCache = (
+    String,
+    Option<std::time::SystemTime>,
+    bool,
+    std::rc::Rc<Vec<String>>,
+    std::rc::Rc<Vec<String>>,
+    // Count of would-be-listed items hidden for non-UTF-8 names.
+    usize,
+);
+type ExplorerInfoCache = (String, Option<(std::time::SystemTime, u64)>, String);
+
 pub struct AlkaliApp {
     bpm: f64,
     key_shift: f64,
@@ -1617,8 +1628,10 @@ pub struct AlkaliApp {
     metronome: bool,
     last_autosave: std::time::Instant,
     editor_params: Vec<alkali_plugins::ParamInfo>,
-    /// Compat mirror of `theme_mode != Dark` (Preferences checkbox,
-    /// old project files); drawing reads gui_theme::palette().
+    /// Compat mirror of the resolved theme (Preferences checkbox,
+    /// old project files): Light = true, Dark = false, Auto =
+    /// whatever the OS theme last resolved to. Drawing reads
+    /// gui_theme::palette().
     light_theme: bool,
     theme_mode: gui_theme::ThemeMode,
     vca_gains: [f32; 4],
@@ -1808,6 +1821,15 @@ pub struct AlkaliApp {
     explorer_tree_scroll: f32,
     explorer_file_scroll: f32,
     explorer_view_details: bool,
+    /// Cached Explorer listing: (dir, dir mtime, readable, subdirs,
+    /// media entries). Re-scanning + sorting a huge folder twice
+    /// per frame froze the UI; mtime invalidation still picks up
+    /// files deleted/added while browsing.
+    explorer_cache: Option<ExplorerCache>,
+    /// Cached Explorer info line: (path, (mtime, len), text). The
+    /// info line previously decoded the whole selected file (and
+    /// parsed legacy projects) on every frame.
+    explorer_info_cache: Option<ExplorerInfoCache>,
     env_drag: Option<(usize, u8, usize)>,
     select_drag: Option<(usize, f32)>,
     prefs_kb_snapshot: Option<KeyBindings>,
@@ -2274,6 +2296,8 @@ impl Default for AlkaliApp {
             explorer_tree_scroll: 0.0,
             explorer_file_scroll: 0.0,
             explorer_view_details: false,
+            explorer_cache: None,
+            explorer_info_cache: None,
             env_drag: None,
             select_drag: None,
             prefs_kb_snapshot: None,
@@ -4835,17 +4859,35 @@ impl AlkaliApp {
     /// notes in place before reporting the action).
     fn push_undo_snapshot(&mut self, snapshot: String) {
         self.sync_undo_labels();
+        // Rapid clicking pushed identical full-project snapshots;
+        // skip duplicates (redo still clears below).
+        if self.undo_stack.last() == Some(&snapshot) {
+            self.redo_stack.clear();
+            self.wire.redo_labels.clear();
+            return;
+        }
         self.undo_stack.push(snapshot);
         self.wire
             .undo_labels
             .push(self.wire.pending_undo_label.take());
         // Preferences undo limit; 0/unlimited still caps memory.
         let limit = self.undo_limit.unwrap_or(10_000).max(1);
-        while self.undo_stack.len() > limit {
-            self.undo_stack.remove(0);
-            if !self.wire.undo_labels.is_empty() {
-                self.wire.undo_labels.remove(0);
-            }
+        // Count cap alone allowed 10k full snapshots (GBs with
+        // plug-in state); also cap total bytes at 64 MiB, keeping
+        // at least the newest snapshot.
+        const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+        let mut total: usize = self.undo_stack.iter().map(String::len).sum();
+        let mut drop = 0;
+        while drop + 1 < self.undo_stack.len()
+            && (self.undo_stack.len() - drop > limit || total > MAX_UNDO_BYTES)
+        {
+            total -= self.undo_stack[drop].len();
+            drop += 1;
+        }
+        if drop > 0 {
+            self.undo_stack.drain(..drop);
+            let label_drop = drop.min(self.wire.undo_labels.len());
+            self.wire.undo_labels.drain(..label_drop);
         }
         self.redo_stack.clear();
         self.wire.redo_labels.clear();
@@ -4947,8 +4989,11 @@ impl AlkaliApp {
     /// Load JSON project; on failure the current project and its path
     /// are untouched (so a later Ctrl+S cannot overwrite the bad file).
     fn load_from(&mut self, path: &str) -> bool {
-        let parsed = std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
+        // Regular-file + size guard: a FIFO named *.json blocked
+        // forever and a multi-GB file OOMed before parse failed.
+        let parsed = read_regular_capped(std::path::Path::new(path), 256 * 1024 * 1024)
+            .ok_or_else(|| "not a regular file, missing, or over 256 MiB".to_string())
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
             .and_then(|text| serde_json::from_str::<Project>(&text).map_err(|e| e.to_string()));
         match parsed {
             Ok(project) => {
@@ -5029,8 +5074,7 @@ impl AlkaliApp {
     /// Import an ACID `.acd` project; `replace` clears the current
     /// tracks (File > Open) vs appending (Explorer button).
     fn load_legacy_project(&mut self, path: &str, replace: bool) {
-        let Some(proj) = std::fs::read(path)
-            .ok()
+        let Some(proj) = read_regular_capped(std::path::Path::new(path), 256 * 1024 * 1024)
             .and_then(|b| alkali_project::parse_legacy_project(&b))
         else {
             self.status = format!("Unrecognised legacy project container: {path}");
@@ -5050,11 +5094,22 @@ impl AlkaliApp {
                     .collect()
             })
             .unwrap_or_default();
-        let max_end = proj
+        // A parseable container with no importable (media) tracks
+        // must not destroy the current project in replace mode.
+        if replace && proj.tracks.iter().all(|t| t.media_path.is_none()) {
+            self.status = format!("Legacy project has no importable tracks: {path}");
+            self.error_dialog = Some(format!(
+                "Could not import {path}: it contains no tracks with media.\n\nYour current project is unchanged."
+            ));
+            return;
+        }
+        let max_end = (proj
             .tracks
             .iter()
             .flat_map(|t| t.events.iter().map(|e| e.position_beats + e.length_beats))
-            .fold(0.0f64, f64::max) as f32;
+            .filter(|v| v.is_finite())
+            .fold(0.0f64, f64::max) as f32)
+            .clamp(0.0, 100_000.0);
         if replace {
             self.tracks.clear();
             self.selected = None;
@@ -5071,7 +5126,7 @@ impl AlkaliApp {
                 4
             };
             let per_bar = self.per_bar().max(1.0);
-            self.end_beat = ((max_end / per_bar).ceil() * per_bar).max(TOTAL_BEATS);
+            self.end_beat = ((max_end / per_bar).ceil() * per_bar).clamp(TOTAL_BEATS, 100_000.0);
             self.loop_region = (0.0, self.end_beat);
             self.loop_enabled = false;
             self.cursor_beat = 0.0;
@@ -5094,7 +5149,7 @@ impl AlkaliApp {
         } else {
             self.push_undo();
             if max_end > self.end_beat {
-                self.end_beat = max_end.ceil();
+                self.end_beat = max_end.ceil().min(100_000.0);
             }
         }
         let mut added = 0;
@@ -5112,7 +5167,7 @@ impl AlkaliApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| base.clone());
             let resolved = dir.join(&base);
-            let source = if resolved.exists() {
+            let source = if is_regular_file(&resolved) {
                 resolved.to_string_lossy().into_owned()
             } else {
                 missing.push(base.clone());
@@ -5135,13 +5190,16 @@ impl AlkaliApp {
                 .filter(|e| e.position_beats.is_finite() && e.length_beats.is_finite())
                 .map(|e| {
                     Event::new(
-                        (e.position_beats as f32).max(0.0),
-                        (e.length_beats as f32).max(0.0625),
+                        (e.position_beats as f32).clamp(0.0, 100_000.0),
+                        (e.length_beats as f32).clamp(0.0625, 100_000.0),
                     )
                 })
                 .collect();
-            t.detected_bpm = track.source_tempo_bpm;
-            t.root_note = track.root_note;
+            t.detected_bpm = track
+                .source_tempo_bpm
+                .filter(|b| b.is_finite() && *b > 0.0)
+                .map(|b| b.clamp(20.0, 400.0));
+            t.root_note = track.root_note.map(|n| n.min(127));
             if kind == "midi" {
                 t.midi_channel = 0;
                 let role = if lower.contains("drum") {
@@ -5391,12 +5449,36 @@ fn free_space_string(folder: &str) -> String {
 }
 
 fn load_source(source: &str) -> Option<Wav> {
+    load_source_result(source).ok()
+}
+
+/// [`load_source`] with the failure reason, so Add to Project can
+/// tell the user a file was rejected by the decoded-size cap
+/// instead of a bare "cannot load". (The old fallback re-read
+/// the whole file and retried native WAV after any failure,
+/// including the cap; `try_decode_audio_file` already tries
+/// native WAV first, so it only wasted the read.)
+fn load_source_result(source: &str) -> Result<Wav, String> {
     match source {
-        "chords" => Some(chords()),
-        "drums" => Some(drums()),
-        "bass" => Some(bass()),
-        path => alkali_audiofile::decode_audio_file(std::path::Path::new(path))
-            .or_else(|| std::fs::read(path).ok().and_then(|b| read_wav(&b).ok())),
+        "chords" => Ok(chords()),
+        "drums" => Ok(drums()),
+        "bass" => Ok(bass()),
+        path => {
+            // Never open FIFOs/devices/directories (blocks or
+            // worse); a missing file also short-circuits here.
+            if !is_regular_file(std::path::Path::new(path)) {
+                return Err(format!("cannot load {path}"));
+            }
+            alkali_audiofile::try_decode_audio_file(std::path::Path::new(path)).map_err(|e| match e
+            {
+                alkali_audiofile::DecodeError::TooLarge => {
+                    format!("cannot load {path}: {e}")
+                }
+                alkali_audiofile::DecodeError::Unsupported => {
+                    format!("cannot load {path}")
+                }
+            })
+        }
     }
 }
 
@@ -5566,6 +5648,86 @@ fn publish_html_titled(title: &str, author: &str, bpm: f64, key_shift: f64) -> S
     )
 }
 
+/// True when `path` exists and is a regular file (symlinks to a
+/// regular file count; FIFOs/devices/sockets/directories and
+/// symlink loops do not). Opening a FIFO named `x.wav` blocks
+/// forever, so every GUI file read goes through this check.
+fn is_regular_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Read a regular file with a size cap; `None` for non-regular
+/// files, missing files, and files over `max_bytes`.
+fn read_regular_capped(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
+/// One Explorer directory scan: (readable, subdirs, media files,
+/// hidden non-UTF-8 count), both lists natural-sorted. Only
+/// regular files are listed as media (a directory/FIFO/socket
+/// named `x.wav` is not playable and opening a FIFO hangs),
+/// symlink loops/broken links are skipped via metadata failure,
+/// and non-UTF-8 names are never lossy-mapped onto a different
+/// real file (which Delete could then remove). They are counted
+/// instead, so the Explorer can show a display-only placeholder
+/// row; the count carries no path, so nothing can select, drag,
+/// rename or delete through it.
+fn explorer_listing(dir: &str) -> (bool, Vec<String>, Vec<String>, usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (false, Vec::new(), Vec::new(), 0);
+    };
+    let mut dirs = Vec::new();
+    let mut entries = Vec::new();
+    let mut hidden_non_utf8 = 0usize;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue; // broken link / symlink loop / vanished
+        };
+        let Some(path_str) = path.to_str() else {
+            // Would this have been listed with a UTF-8 name?
+            // (Extension check on the lossy form is only used
+            // for counting, never as a path.)
+            let lossy = path.to_string_lossy();
+            let would_list = if meta.is_dir() {
+                !path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            } else {
+                meta.is_file() && is_explorer_media(&lossy)
+            };
+            if would_list {
+                hidden_non_utf8 += 1;
+            }
+            continue;
+        };
+        if meta.is_dir() {
+            if !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
+                dirs.push(path_str.to_string());
+            }
+        } else if meta.is_file() && is_explorer_media(path_str) {
+            entries.push(path_str.to_string());
+        }
+    }
+    dirs.sort_by(|a, b| natural_cmp(a, b));
+    entries.sort_by(|a, b| natural_cmp(a, b));
+    (true, dirs, entries, hidden_non_utf8)
+}
+
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
     loop {
@@ -5648,8 +5810,20 @@ fn sanitize_project(p: &mut Project) {
     }
     p.tempo_markers
         .retain(|(b, bpm)| b.is_finite() && bpm.is_finite() && *bpm > 0.0);
-    for (_, bpm) in &mut p.tempo_markers {
+    for (beat, bpm) in &mut p.tempo_markers {
+        *beat = beat.clamp(0.0, p.end_beat);
         *bpm = bpm.clamp(20.0, 400.0);
+    }
+    p.tempo_markers
+        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for list in [&mut p.marker_names, &mut p.region_names] {
+        list.retain(|(b, _)| b.is_finite());
+        for (b, _) in list.iter_mut() {
+            *b = b.clamp(0.0, p.end_beat);
+        }
+    }
+    for gain in &mut p.vca_gains {
+        *gain = finite_or(*gain, 1.0).clamp(0.0, 4.0);
     }
     for points in [&mut p.tempo_env, &mut p.key_env] {
         points.retain(|pt| pt.0.is_finite() && pt.1.is_finite());
@@ -5665,19 +5839,26 @@ fn sanitize_project(p: &mut Project) {
         for ev in &mut track.events {
             ev.start = finite_or(ev.start, 0.0).clamp(0.0, p.end_beat);
             ev.length = finite_or(ev.length, 1.0).clamp(0.0625, p.end_beat.max(1.0));
-            ev.source_start = finite_or(ev.source_start, 0.0).max(0.0);
-            ev.fade_in = finite_or(ev.fade_in, 0.0).max(0.0);
-            ev.fade_out = finite_or(ev.fade_out, 0.0).max(0.0);
+            ev.source_start = finite_or(ev.source_start, 0.0).clamp(0.0, 100_000.0);
+            ev.fade_in = finite_or(ev.fade_in, 0.0).clamp(0.0, 100_000.0);
+            ev.fade_out = finite_or(ev.fade_out, 0.0).clamp(0.0, 100_000.0);
         }
-        for points in [
-            &mut track.vol_env,
-            &mut track.pan_env,
-            &mut track.auto_env,
-            &mut track.surround_env,
-            &mut track.surround_y_env,
-            &mut track.lfe_env,
+        // Envelope beats AND values clamped to each lane's range:
+        // a crafted vol_env value of 1e30 otherwise explodes the
+        // render, and a NaN pan point sticks the mixer balance.
+        for (points, lo, hi) in [
+            (&mut track.vol_env, 0.0, 1.5),
+            (&mut track.pan_env, -1.0, 1.0),
+            (&mut track.auto_env, 0.0, 1.0),
+            (&mut track.surround_env, -1.0, 1.0),
+            (&mut track.surround_y_env, -1.0, 1.0),
+            (&mut track.lfe_env, 0.0, 1.5),
         ] {
             points.retain(|pt| pt.0.is_finite() && pt.1.is_finite());
+            for pt in points.iter_mut() {
+                pt.0 = pt.0.clamp(0.0, p.end_beat);
+                pt.1 = pt.1.clamp(lo, hi);
+            }
             points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         }
         track
@@ -5694,15 +5875,171 @@ fn sanitize_project(p: &mut Project) {
         for (_, slices) in &mut track.chopper_slices_by_source {
             *slices = gui_ext::normalized_chopper_slices(slices);
         }
+        // Everything else numeric that reaches render/mixer/UI.
+        track.fx_cutoff = finite_or(track.fx_cutoff, 18_000.0).clamp(20.0, 24_000.0);
+        for (v, hi) in [
+            (&mut track.fx_delay_mix, 1.0),
+            (&mut track.fx_reverb_mix, 1.0),
+            (&mut track.fx_chorus, 1.0),
+            (&mut track.fx_flange, 1.0),
+            (&mut track.fx_drive, 1.0),
+            (&mut track.fx_phaser, 1.0),
+            (&mut track.fx_ring, 1.0),
+            (&mut track.fx_autopan, 1.0),
+            (&mut track.fx_conv, 1.0),
+        ] {
+            *v = finite_or(*v, 0.0).clamp(0.0, hi);
+        }
+        for v in [&mut track.eq_low, &mut track.eq_mid, &mut track.eq_high] {
+            *v = finite_or(*v, 0.0).clamp(-24.0, 24.0);
+        }
+        track.pitch_shift = finite_or(track.pitch_shift, 0.0).clamp(-48.0, 48.0);
+        track.surround_x = finite_or(track.surround_x, 0.0).clamp(-1.0, 1.0);
+        track.surround_y = finite_or(track.surround_y, 0.0).clamp(-1.0, 1.0);
+        track.surround_center = finite_or(track.surround_center, 0.7).clamp(0.0, 1.0);
+        track.surround_smoothness = finite_or(track.surround_smoothness, 1.0).clamp(0.0, 1.0);
+        track.lfe_gain = finite_or(track.lfe_gain, 0.8).clamp(0.0, 1.5);
+        track.row_height = if track.row_height.is_finite() {
+            track.row_height.clamp(0.0, 512.0)
+        } else {
+            0.0
+        };
+        track.detected_bpm = track
+            .detected_bpm
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .map(|b| b.clamp(20.0, 400.0));
+        track.beat_map.retain(|b| b.is_finite());
+        for b in &mut track.beat_map {
+            *b = b.clamp(0.0, 1_000_000.0);
+        }
+        track.root_note = track.root_note.map(|n| n.min(127));
+        track.midi_channel = track.midi_channel.clamp(-1, 15);
+        track.vca_group = track.vca_group.min(3);
+        track.synth_program = track.synth_program.min(127);
+        track.synth_bank_msb = track.synth_bank_msb.min(127);
+        track.synth_bank_lsb = track.synth_bank_lsb.min(127);
+        track.param_values.retain(|(_, v)| v.is_finite());
+        track.param_values.truncate(4096);
+        if track.plugin_state_b64.len() > 24 * 1024 * 1024 {
+            track.plugin_state_b64.clear();
+        }
+        track.cc_events.retain(|(b, ..)| b.is_finite());
+        for (b, cc, val, ch) in &mut track.cc_events {
+            *b = b.clamp(0.0, p.end_beat);
+            *cc = (*cc).min(127);
+            *val = (*val).min(127);
+            *ch = (*ch).min(15);
+        }
+        track.bend_events.retain(|(b, ..)| b.is_finite());
+        for (b, val, ch) in &mut track.bend_events {
+            *b = b.clamp(0.0, p.end_beat);
+            *val = (*val).min(16_383);
+            *ch = (*ch).min(15);
+        }
+        // Playlists were never sanitised: active_playlist =
+        // usize::MAX overflowed on "Next playlist", and playlist
+        // events bypassed every event clamp above.
+        for playlist in &mut track.playlists {
+            for ev in playlist.iter_mut() {
+                ev.start = finite_or(ev.start, 0.0).clamp(0.0, p.end_beat);
+                ev.length = finite_or(ev.length, 1.0).clamp(0.0625, p.end_beat.max(1.0));
+                ev.source_start = finite_or(ev.source_start, 0.0).clamp(0.0, 100_000.0);
+                ev.fade_in = finite_or(ev.fade_in, 0.0).clamp(0.0, 100_000.0);
+                ev.fade_out = finite_or(ev.fade_out, 0.0).clamp(0.0, 100_000.0);
+            }
+        }
+        if track.active_playlist >= track.playlists.len() {
+            track.active_playlist = 0;
+        }
+        for note in &mut track.step_notes {
+            note.beat = note.beat.clamp(0.0, p.end_beat);
+            note.length = note.length.clamp(0.05, p.end_beat.max(1.0));
+        }
+    }
+    // Bus/sidechain targets: usage sites bounds-check, and a
+    // target past the current track count may become valid when
+    // bus tracks are added, so preserve it; only absurd values
+    // (negative other than -1, huge) reset.
+    for track in &mut p.tracks {
+        for idx in [&mut track.bus_target, &mut track.sidechain_from] {
+            if *idx < -1 || *idx > 100_000 {
+                *idx = -1;
+            }
+        }
     }
 }
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    use std::io::Write as _;
+    // Symlinks are written through (rename would replace the
+    // link itself), matching the CLI's write_atomic.
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return std::fs::write(path, bytes).map_err(|e| e.to_string());
+    }
+    // create_new with a unique suffix: the old predictable tmp
+    // name let a pre-planted symlink redirect the write.
+    let mut last_err = String::new();
+    for attempt in 0..100 {
+        let tmp = path.with_extension(format!("tmp-{}-{attempt}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| std::fs::rename(&tmp, path));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return match result {
+                    Ok(()) => Ok(()),
+                    // Only a permission failure (read-only dir)
+                    // may fall back; e.g. disk-full must not
+                    // truncate the existing file via direct write.
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        direct_write_fallback(path, bytes, e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return direct_write_fallback(path, bytes, e.to_string())
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    direct_write_fallback(
+        path,
+        bytes,
+        format!("could not create temp file: {last_err}"),
+    )
+}
+
+/// Read-only-directory fallback: the temp file cannot be created
+/// (or renamed) in a directory the user cannot write, but an
+/// existing writable file there can still be overwritten in
+/// place. Only for existing files — never creates a new file
+/// the atomic path could not, and the original error is kept
+/// when the direct write fails too.
+fn direct_write_fallback(
+    path: &std::path::Path,
+    bytes: &[u8],
+    original_err: String,
+) -> Result<(), String> {
+    if path.exists() && std::fs::write(path, bytes).is_ok() {
+        Ok(())
+    } else {
+        Err(original_err)
+    }
 }
 #[derive(Debug, Default)]
 struct PackReport {
@@ -5741,7 +6078,7 @@ fn pack_project_zip(
         if source.is_empty() || entries.iter().any(|(src, _)| src == source) {
             return;
         }
-        if !std::path::Path::new(source).exists() {
+        if !is_regular_file(std::path::Path::new(source)) {
             // Built-in loop names (chords/drums/bass) are not files.
             if source.contains('/') || source.contains('\\') || source.contains('.') {
                 report.missing.push(source.to_string());
@@ -5825,8 +6162,9 @@ fn pack_project_zip(
         for (source, name) in &entries {
             zip.start_file(format!("media/{name}"), opts)
                 .map_err(|e| e.to_string())?;
-            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            // Streamed: whole-file read of a multi-GB take OOMed.
+            let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
+            std::io::copy(&mut file, &mut zip).map_err(|e| e.to_string())?;
             count += 1;
         }
         zip.finish().map_err(|e| e.to_string())?;
@@ -6313,13 +6651,14 @@ fn sunken(painter: &egui::Painter, rect: egui::Rect, fill: egui::Color32) {
 }
 
 impl AlkaliApp {
-    /// Set the theme mode and keep the compat mirrors in sync:
-    /// `light_theme` and the Preferences checkbox are both
-    /// `mode != Dark` (Auto counts as light there; the resolved
-    /// dark/light for drawing comes from apply_theme).
+    /// Set the theme mode and keep the compat mirrors in sync.
+    /// Auto mirrors its last resolved value (gui_theme::is_dark,
+    /// refreshed every frame by apply_theme), not a blanket
+    /// "light" — on a dark system the Preferences checkbox and
+    /// persisted `theme_light` must read dark.
     fn set_theme_mode(&mut self, mode: gui_theme::ThemeMode) {
         self.theme_mode = mode;
-        self.light_theme = mode != gui_theme::ThemeMode::Dark;
+        self.light_theme = mode.mirror_light(Some(gui_theme::is_dark()));
         self.dialog_state.prefs.theme_light = self.light_theme;
         self.dialog_state.prefs.theme_mode = mode.as_str().into();
     }
@@ -6334,11 +6673,18 @@ impl AlkaliApp {
     /// rebuild, as before). Resolves Auto against the OS theme and
     /// publishes the result via gui_theme::set_dark so palette() /
     /// remap() in this file and the sibling modules agree.
-    fn apply_theme(&self, ctx: &egui::Context) {
+    fn apply_theme(&mut self, ctx: &egui::Context) {
         let dark = self
             .theme_mode
             .resolve_dark(ctx.system_theme().map(|t| t == egui::Theme::Dark));
         gui_theme::set_dark(dark);
+        // Keep the compat mirrors on the resolved value, so an
+        // OS theme flip while in Auto (or the first frame after
+        // choosing Auto, before the system theme was known)
+        // cannot leave `light_theme` / the Preferences checkbox
+        // claiming light on a dark screen.
+        self.light_theme = !dark;
+        self.dialog_state.prefs.theme_light = !dark;
         // Keep egui's own theme slot in step so set_visuals /
         // global_style_mut below land on the active style.
         ctx.set_theme(match self.theme_mode {
@@ -8038,6 +8384,10 @@ impl AlkaliApp {
         strip_w: f32,
         channel: &str,
         name: &str,
+        // Unique per strip: egui IDs keyed by display name made
+        // duplicate-named tracks (and a track named "Master")
+        // share mute/solo/fader interaction state.
+        strip_id: usize,
         volume: &mut f32,
         default_volume: f32,
         muted: &mut bool,
@@ -8114,7 +8464,7 @@ impl AlkaliApp {
         action.secondary = ui
             .interact(
                 name_rect,
-                ui.id().with(("mixer-name", name)),
+                ui.id().with(("mixer-name", strip_id)),
                 egui::Sense::click(),
             )
             .on_hover_text(name)
@@ -8134,7 +8484,7 @@ impl AlkaliApp {
             ui,
             &painter,
             btn(0),
-            ui.id().with(("mixer-mute", name)),
+            ui.id().with(("mixer-mute", strip_id)),
             ph::SPEAKER_X,
             12.0,
             if *muted {
@@ -8152,7 +8502,7 @@ impl AlkaliApp {
             ui,
             &painter,
             btn(1),
-            ui.id().with(("mixer-solo", name)),
+            ui.id().with(("mixer-solo", strip_id)),
             "!",
             12.0,
             if *solo {
@@ -8171,7 +8521,7 @@ impl AlkaliApp {
             ui,
             &painter,
             btn(2),
-            ui.id().with(("mixer-arm", name)),
+            ui.id().with(("mixer-arm", strip_id)),
             ph::RECORD,
             11.0,
             if arm_active {
@@ -8197,7 +8547,7 @@ impl AlkaliApp {
             ui,
             &painter,
             btn(3),
-            ui.id().with(("mixer-fx", name)),
+            ui.id().with(("mixer-fx", strip_id)),
             ph::FADERS,
             12.0,
             if fx_enabled { ink } else { pal.disabled_text },
@@ -8247,7 +8597,7 @@ impl AlkaliApp {
                             egui::pos2(gl - 3.0, bal_y),
                             egui::pos2(gr + 3.0, bal_y + 11.0),
                         ),
-                        ui.id().with(("mixer-pan", name)),
+                        ui.id().with(("mixer-pan", strip_id)),
                         egui::Sense::click_and_drag(),
                     )
                     .on_hover_text(format!(
@@ -8282,7 +8632,7 @@ impl AlkaliApp {
             let resp = ui
                 .interact(
                     dot_rect,
-                    ui.id().with(("mixer-clip", name, i)),
+                    ui.id().with(("mixer-clip", strip_id, i)),
                     egui::Sense::click(),
                 )
                 .on_hover_text(if clip {
@@ -8351,7 +8701,7 @@ impl AlkaliApp {
         };
         ui.interact(
             hover_rect,
-            ui.id().with(("mixer-hover", name)),
+            ui.id().with(("mixer-hover", strip_id)),
             egui::Sense::hover(),
         )
         .on_hover_text(format!(
@@ -8426,7 +8776,7 @@ impl AlkaliApp {
                     egui::pos2(x0 + 2.0, meter_top - 6.0),
                     egui::pos2(fader_x + 13.0, meter_bottom + 6.0),
                 ),
-                ui.id().with(("mixer-fader", name)),
+                ui.id().with(("mixer-fader", strip_id)),
                 egui::Sense::click_and_drag(),
             )
             .on_hover_text(format!(
@@ -8654,6 +9004,7 @@ impl AlkaliApp {
         self.autosave_interval = fx.autosave_interval;
         self.undo_limit = fx.undo_limit;
         self.confirm_media_delete = fx.confirm_media_delete;
+        alkali_audiofile::set_decoded_audio_limit_gb(fx.decoded_audio_limit_gb);
         self.tempo_min_bpm = fx.tempo_min_bpm;
         self.tempo_max_bpm = fx.tempo_max_bpm;
         self.midi_input_channel = fx.midi_input_channel;
@@ -8803,9 +9154,12 @@ impl AlkaliApp {
             self.status = "Video track added".into();
             return;
         }
-        let Some(wav) = load_source(path) else {
-            self.status = format!("Add to Project: cannot load {path}");
-            return;
+        let wav = match load_source_result(path) {
+            Ok(wav) => wav,
+            Err(detail) => {
+                self.status = format!("Add to Project: {detail}");
+                return;
+            }
         };
         let mut track = blank_track(&name, kind, color);
         track.source = path.to_string();
@@ -10403,7 +10757,7 @@ impl AlkaliApp {
             // Sync live settings into the dialog once, on open, so
             // per-frame sync never fights the user's edits. Snapshot
             // for Cancel-restore; refresh device/port lists.
-            // Theme mirrors: dark => theme_light false; mode as-is.
+            // Theme mirrors: resolved light/dark; mode as-is.
             self.dialog_state.prefs.theme_light = self.light_theme;
             self.dialog_state.prefs.theme_mode = self.theme_mode.as_str().into();
             self.dialog_state.prefs.snap = self.snap_enabled;
@@ -11803,28 +12157,35 @@ impl AlkaliApp {
             let playing = self.player.is_some();
             let mut open = true;
             let mut actions = Vec::new();
-            egui::Window::new("Event List")
-                .id(egui::Id::new("event-list-window"))
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(true)
-                .frame(gui_dialogs::dialog_frame())
-                .open(&mut open)
-                .default_pos([300.0, 80.0])
-                .default_size([1060.0, 600.0])
-                .min_size([760.0, 360.0])
-                .show(ctx, |ui| {
-                    actions = gui_dialogs::show_event_list(
-                        ui,
-                        &title,
-                        &track_names,
-                        &rows,
-                        &position,
-                        self.loop_region,
-                        loop_labels,
-                        playing,
-                    );
-                });
+            gui_dialogs::caller_window(
+                ctx,
+                "Event List",
+                [1060.0, 600.0],
+                [760.0, 360.0],
+                [300.0, 80.0],
+                true,
+            )
+            .id(egui::Id::new("event-list-window"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                actions = gui_dialogs::scrollable_caller_body(
+                    ui,
+                    "event-list-scroll",
+                    [1040.0, 586.0],
+                    |ui| {
+                        gui_dialogs::show_event_list(
+                            ui,
+                            &title,
+                            &track_names,
+                            &rows,
+                            &position,
+                            self.loop_region,
+                            loop_labels,
+                            playing,
+                        )
+                    },
+                );
+            });
             for action in actions {
                 match action {
                     EventListAction::RowClicked {
@@ -12007,42 +12368,50 @@ impl AlkaliApp {
                 .collect();
             let mut open = true;
             let mut actions = Vec::new();
-            egui::Window::new("Project Properties")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .frame(gui_dialogs::dialog_frame())
-                .open(&mut open)
-                .default_pos([620.0, 180.0])
-                .default_size([430.0, 470.0])
-                .show(ctx, |ui| {
-                    actions = gui_dialogs::show_project_properties(
-                        ui,
-                        &mut self.project_props_tab,
-                        gui_dialogs::ProjectPropsFields {
-                            title: &mut self.project_title,
-                            artist: &mut self.project_artist,
-                            engineer: &mut self.project_engineer,
-                            copyright: &mut self.project_copyright,
-                            comments: &mut self.project_comments,
-                            master_surround: &mut self.master_bus_surround,
-                            additional_buses: &mut self.additional_buses,
-                            sample_rate: &mut self.ext.device.sample_rate,
-                            bit_depth: &mut self.dialog_state.prefs.record_bit_depth,
-                            lfe_filter: &mut self.lfe_filter,
-                            lfe_cutoff: &mut self.lfe_cutoff,
-                            lfe_quality: &mut self.lfe_quality,
-                            start_new_projects: &mut self.start_new_projects,
-                            output_device: &mut self.ext.device.output_device,
-                            input_device: &mut self.ext.device.input_device,
-                            buffer_frames: &mut self.ext.device.buffer_frames,
-                            latency_ms: &mut self.ext.device.latency_ms,
-                        },
-                        &summary,
-                        &inputs,
-                        &outputs,
-                    );
-                });
+            gui_dialogs::caller_window(
+                ctx,
+                "Project Properties",
+                [430.0, 470.0],
+                [430.0, 470.0],
+                [620.0, 180.0],
+                false,
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                actions = gui_dialogs::scrollable_caller_body(
+                    ui,
+                    "project-props-scroll",
+                    [410.0, 456.0],
+                    |ui| {
+                        gui_dialogs::show_project_properties(
+                            ui,
+                            &mut self.project_props_tab,
+                            gui_dialogs::ProjectPropsFields {
+                                title: &mut self.project_title,
+                                artist: &mut self.project_artist,
+                                engineer: &mut self.project_engineer,
+                                copyright: &mut self.project_copyright,
+                                comments: &mut self.project_comments,
+                                master_surround: &mut self.master_bus_surround,
+                                additional_buses: &mut self.additional_buses,
+                                sample_rate: &mut self.ext.device.sample_rate,
+                                bit_depth: &mut self.dialog_state.prefs.record_bit_depth,
+                                lfe_filter: &mut self.lfe_filter,
+                                lfe_cutoff: &mut self.lfe_cutoff,
+                                lfe_quality: &mut self.lfe_quality,
+                                start_new_projects: &mut self.start_new_projects,
+                                output_device: &mut self.ext.device.output_device,
+                                input_device: &mut self.ext.device.input_device,
+                                buffer_frames: &mut self.ext.device.buffer_frames,
+                                latency_ms: &mut self.ext.device.latency_ms,
+                            },
+                            &summary,
+                            &inputs,
+                            &outputs,
+                        )
+                    },
+                );
+            });
             for action in actions {
                 match action {
                     ProjectPropsAction::Ok => {
@@ -12137,17 +12506,21 @@ impl AlkaliApp {
             };
             let mut open = true;
             let mut actions = Vec::new();
-            egui::Window::new("About Alkali")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .frame(gui_dialogs::dialog_frame())
-                .open(&mut open)
-                .default_pos([680.0, 220.0])
-                .default_size([454.0, 400.0])
-                .show(ctx, |ui| {
-                    actions = gui_dialogs::show_about(ui, &mut self.about_tab, &info);
-                });
+            gui_dialogs::caller_window(
+                ctx,
+                "About Alkali",
+                [454.0, 400.0],
+                [454.0, 400.0],
+                [680.0, 220.0],
+                false,
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                actions =
+                    gui_dialogs::scrollable_caller_body(ui, "about-scroll", [434.0, 386.0], |ui| {
+                        gui_dialogs::show_about(ui, &mut self.about_tab, &info)
+                    });
+            });
             if !actions.is_empty() {
                 self.show_about = false;
             }
@@ -12361,6 +12734,7 @@ impl AlkaliApp {
                                         strip_w,
                                         "P",
                                         "Preview",
+                                        usize::MAX - 1,
                                         &mut self.preview_volume,
                                         0.5,
                                         &mut self.preview_muted,
@@ -12408,6 +12782,7 @@ impl AlkaliApp {
                                             strip_w,
                                             &format!("{}", n + 1),
                                             &name,
+                                            ti,
                                             &mut tr.volume,
                                             0.501_187_2,
                                             &mut tr.muted,
@@ -12461,6 +12836,7 @@ impl AlkaliApp {
                                             strip_w,
                                             &letter,
                                             &name,
+                                            ti | (1usize << 40),
                                             &mut tr.volume,
                                             1.0,
                                             &mut tr.muted,
@@ -12505,6 +12881,7 @@ impl AlkaliApp {
                                         strip_w,
                                         "M",
                                         "Master",
+                                        usize::MAX,
                                         &mut self.master_volume,
                                         1.0,
                                         &mut self.master_muted,
@@ -12834,20 +13211,37 @@ impl AlkaliApp {
         // Folder tree: roots with +/- boxes and dotted connectors;
         // the current folder's subfolders nest under it.
         let roots = gui_parity::explorer_roots();
-        let mut dirs: Vec<String> = std::fs::read_dir(&self.explorer_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.path().is_dir())
-                    .map(|e| e.path().to_string_lossy().into_owned())
-                    .filter(|d| {
-                        !std::path::Path::new(d)
-                            .file_name()
-                            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                    })
-                    .collect()
+        // Cached listing (dir + mtime key): rescanning/sorting
+        // twice per frame froze huge folders; mtime still picks
+        // up additions/deletions while browsing.
+        let dir_mtime = std::fs::metadata(&self.explorer_dir)
+            .and_then(|m| m.modified())
+            .ok();
+        let cache_hit = self
+            .explorer_cache
+            .as_ref()
+            .is_some_and(|(d, m, ..)| d == &self.explorer_dir && *m == dir_mtime);
+        if !cache_hit {
+            let (readable, dirs, entries, hidden_non_utf8) = explorer_listing(&self.explorer_dir);
+            self.explorer_cache = Some((
+                self.explorer_dir.clone(),
+                dir_mtime,
+                readable,
+                std::rc::Rc::new(dirs),
+                std::rc::Rc::new(entries),
+                hidden_non_utf8,
+            ));
+        }
+        let (explorer_readable, dirs, entries, hidden_non_utf8) = self
+            .explorer_cache
+            .as_ref()
+            .map(|(_, _, readable, dirs, entries, hidden)| {
+                (*readable, dirs.clone(), entries.clone(), *hidden)
             })
-            .unwrap_or_default();
-        dirs.sort_by(|a, b| natural_cmp(a, b));
+            .unwrap_or((false, Default::default(), Default::default(), 0));
+        // File-pane rows: media entries plus, when present, one
+        // display-only placeholder row for hidden non-UTF-8 items.
+        let file_rows = entries.len() + usize::from(hidden_non_utf8 > 0);
         // (depth, label, path, has_children, expanded, icon glyph, icon colour)
         let mut tree_rows: Vec<(
             usize,
@@ -12894,7 +13288,7 @@ impl AlkaliApp {
                 ));
             }
             if is_current_root {
-                for dir in &dirs {
+                for dir in dirs.iter() {
                     let name = std::path::Path::new(dir)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -12937,6 +13331,18 @@ impl AlkaliApp {
                 }
             }
         }
+        // Clamp every frame, not only on wheel: deleting files
+        // while scrolled down left a blank, stuck pane.
+        if !self.explorer_tree_scroll.is_finite() {
+            self.explorer_tree_scroll = 0.0;
+        }
+        let tree_max = (tree_rows.len() as f32 * row_h - tree_rect.height()).max(0.0);
+        self.explorer_tree_scroll = self.explorer_tree_scroll.clamp(0.0, tree_max);
+        if !self.explorer_file_scroll.is_finite() {
+            self.explorer_file_scroll = 0.0;
+        }
+        let file_max = (file_rows as f32 * row_h - file_rect.height()).max(0.0);
+        self.explorer_file_scroll = self.explorer_file_scroll.clamp(0.0, file_max);
         let mut tree_selected_seen = false;
         let tree_painter = painter.with_clip_rect(tree_rect.shrink(2.0));
         for (i, (depth, label, path, has_children, expanded, glyph, col)) in
@@ -13041,25 +13447,17 @@ impl AlkaliApp {
         }
         // File list: media in current folder (folders shown when the
         // folder has no media, as in the Desktop capture).
-        let mut entries: Vec<String> = std::fs::read_dir(&self.explorer_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path().to_string_lossy().into_owned())
-                    .filter(|p| is_explorer_media(p))
-                    .collect()
-            })
-            .unwrap_or_default();
-        entries.sort_by(|a, b| natural_cmp(a, b));
+        // Entries come from the cached listing above.
         if scroll_delta != 0.0 {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
                 if file_rect.contains(pos) {
-                    let max = (entries.len() as f32 * row_h - file_rect.height()).max(0.0);
+                    let max = (file_rows as f32 * row_h - file_rect.height()).max(0.0);
                     self.explorer_file_scroll =
                         (self.explorer_file_scroll - scroll_delta).clamp(0.0, max);
                 }
             }
         }
-        let show_folders = entries.is_empty();
+        let show_folders = entries.is_empty() && hidden_non_utf8 == 0;
         let file_painter = painter.with_clip_rect(file_rect.shrink(2.0));
         if show_folders {
             for (i, (label, path)) in roots.iter().enumerate() {
@@ -13227,10 +13625,28 @@ impl AlkaliApp {
                 self.add_media_track(path);
             }
         }
+        if hidden_non_utf8 > 0 {
+            // Display-only placeholder: painted text with no
+            // interact/drag payload and no path behind it, so it
+            // cannot be selected or acted on as a different file.
+            let y =
+                file_rect.top() + 3.0 + entries.len() as f32 * row_h - self.explorer_file_scroll;
+            if y + row_h >= file_rect.top() && y <= file_rect.bottom() - 2.0 {
+                file_painter.text(
+                    egui::pos2(file_rect.left() + 21.0, y + 2.0),
+                    egui::Align2::LEFT_TOP,
+                    format!(
+                        "{hidden_non_utf8} item(s) with non-UTF-8 names hidden (rename to use)"
+                    ),
+                    egui::FontId::proportional(11.0),
+                    pal.weak_text,
+                );
+            }
+        }
         // Scrollbar thumbs.
         for (pane, scroll, total_rows) in [
             (tree_rect, self.explorer_tree_scroll, tree_rows.len()),
-            (file_rect, self.explorer_file_scroll, entries.len()),
+            (file_rect, self.explorer_file_scroll, file_rows),
         ] {
             let content_h = total_rows as f32 * row_h;
             if content_h > pane.height() {
@@ -13253,27 +13669,51 @@ impl AlkaliApp {
             .clone()
             .filter(|h| Some(h) != self.explorer_selected.as_ref())
             .or_else(|| self.explorer_selected.clone());
-        if let Some(path) = info_path {
-            let info = if alkali_project::is_legacy_project_path(&path) {
-                match std::fs::read(&path)
-                    .ok()
-                    .and_then(|b| alkali_project::parse_legacy_project(&b))
-                {
-                    Some(proj) => format!(
-                        "Legacy project: {:.1} BPM, {}/{}, {} tracks (double-click to open)",
-                        proj.tempo_bpm,
-                        proj.time_sig_num,
-                        proj.time_sig_den,
-                        proj.tracks.len()
-                    ),
-                    None => "Legacy project (double-click to open)".to_string(),
-                }
-            } else if is_video_path(&path) {
-                "Video".to_string()
-            } else if let Some(wav) = load_source(&path) {
-                describe(&wav)
+        if !explorer_readable {
+            painter.text(
+                egui::pos2(file_rect.left(), file_rect.bottom() + 3.0),
+                egui::Align2::LEFT_TOP,
+                "Folder cannot be read (missing or no permission)",
+                egui::FontId::proportional(11.0),
+                ink,
+            );
+        } else if let Some(path) = info_path {
+            // Cached by (path, mtime, len): decoding the selected
+            // file / parsing the legacy project every frame froze
+            // the UI on large files.
+            let key = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok().map(|mtime| (mtime, m.len())));
+            let cached = self
+                .explorer_info_cache
+                .as_ref()
+                .filter(|(p, k, _)| p == &path && *k == key)
+                .map(|(_, _, text)| text.clone());
+            let info = if let Some(text) = cached {
+                text
             } else {
-                String::new()
+                let text = if alkali_project::is_legacy_project_path(&path) {
+                    match read_regular_capped(std::path::Path::new(&path), 256 * 1024 * 1024)
+                        .and_then(|b| alkali_project::parse_legacy_project(&b))
+                    {
+                        Some(proj) => format!(
+                            "Legacy project: {:.1} BPM, {}/{}, {} tracks (double-click to open)",
+                            proj.tempo_bpm,
+                            proj.time_sig_num,
+                            proj.time_sig_den,
+                            proj.tracks.len()
+                        ),
+                        None => "Legacy project (double-click to open)".to_string(),
+                    }
+                } else if is_video_path(&path) {
+                    "Video".to_string()
+                } else if let Some(wav) = load_source(&path) {
+                    describe(&wav)
+                } else {
+                    String::new()
+                };
+                self.explorer_info_cache = Some((path.clone(), key, text.clone()));
+                text
             };
             if !info.is_empty() {
                 painter.text(
@@ -13905,7 +14345,8 @@ impl AlkaliApp {
                     self.status = format!("{} playlists saved", track.playlists.len());
                 }
                 if !track.playlists.is_empty() && ui.button("Next playlist").clicked() {
-                    track.active_playlist = (track.active_playlist + 1) % track.playlists.len();
+                    track.active_playlist =
+                        track.active_playlist.wrapping_add(1) % track.playlists.len();
                     track.events = track.playlists[track.active_playlist].clone();
                     self.status = format!("Playlist {}", track.active_playlist + 1);
                 }
@@ -15039,6 +15480,23 @@ impl eframe::App for AlkaliApp {
                 let grid_w = (avail.x - header_w).max(120.0);
                 self.last_grid_w = grid_w;
                 let total_beats = self.project_beats();
+                // NaN/inf view state survives clamp/max and would
+                // stick the timeline blank forever; repair it here.
+                if !self.zoom.is_finite() {
+                    self.zoom = 1.0;
+                }
+                self.zoom = self.zoom.clamp(0.2, 16.0);
+                if !self.view_start.is_finite() {
+                    self.view_start = 0.0;
+                }
+                self.view_start = self.view_start.clamp(0.0, total_beats);
+                if !self.cursor_beat.is_finite() {
+                    self.cursor_beat = 0.0;
+                }
+                self.cursor_beat = self.cursor_beat.clamp(0.0, total_beats);
+                if !self.track_scroll.is_finite() {
+                    self.track_scroll = 0.0;
+                }
                 let px_per_beat = 10.1 * self.zoom.max(0.05);
                 let view_start = self.view_start;
                 let per_bar = ((self.time_sig_num * 4) / self.time_sig_den.max(1)).max(1) as f32;
@@ -16578,23 +17036,21 @@ impl eframe::App for AlkaliApp {
                                             3 => &mut self.tracks[ti].surround_env,
                                             _ => &mut self.tracks[ti].pan_env,
                                         };
-                                        if let Some(pt) = points.get_mut(idx) {
+                                        // Remove + reinsert keeps the
+                                        // dragged point's identity;
+                                        // sort + position() jumped to
+                                        // a duplicate-beat neighbour.
+                                        if idx < points.len() {
+                                            let mut pt = points.remove(idx);
                                             pt.0 = beat_at;
                                             pt.1 = value;
+                                            let new_idx = points
+                                                .partition_point(|p| p.0 <= beat_at);
+                                            points.insert(new_idx, pt);
+                                            self.env_drag = Some((ti, code, new_idx));
                                             self.status = format!(
                                                 "Envelope point beat {beat_at:.2}, value {value:.2}"
                                             );
-                                        }
-                                        points.sort_by(|a, b| {
-                                            a.0.partial_cmp(&b.0)
-                                                .unwrap_or(std::cmp::Ordering::Equal)
-                                        });
-                                        // Re-find dragged point after sort.
-                                        if let Some(new_idx) = points
-                                            .iter()
-                                            .position(|p| (p.0 - beat_at).abs() < 0.001)
-                                        {
-                                            self.env_drag = Some((ti, code, new_idx));
                                         }
                                     }
                                 }
@@ -16955,6 +17411,12 @@ impl eframe::App for AlkaliApp {
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         self.fx_frame_finish(fx_capture, pointer_down);
     }
+}
+
+/// Decoded-audio cap from the persisted preferences, for CLI/MCP
+/// decode paths that do not construct the GUI state.
+pub(crate) fn saved_decoded_audio_limit_gb() -> u32 {
+    gui_ext::load_prefs().decoded_audio_limit_gb
 }
 
 pub fn run() -> eframe::Result<()> {
@@ -18634,19 +19096,32 @@ mod tests {
         app.dialog_state.prefs.snap = false;
         app.dialog_state.prefs.ripple_edits = true;
         app.dialog_state.prefs.theme_light = false;
+        app.dialog_state.prefs.decoded_audio_limit_gb = 4;
         app.apply_prefs_effects(false);
         assert!(!app.snap_enabled);
         assert!(app.ripple);
         assert!(!app.light_theme);
         assert_eq!(app.theme_mode, gui_theme::ThemeMode::Dark);
         assert!(app.ext.prefs.ripple_edits);
+        assert_eq!(
+            alkali_audiofile::decoded_audio_sample_limit(),
+            (4u64 << 30) / 4
+        );
+        app.dialog_state.prefs.decoded_audio_limit_gb = 2;
+        app.apply_prefs_effects(false);
+        assert_eq!(
+            alkali_audiofile::decoded_audio_sample_limit(),
+            (2u64 << 30) / 4
+        );
     }
 
     #[test]
     fn theme_is_app_pref_not_project_or_undo_data() {
         let mut app = AlkaliApp::default();
         app.set_theme_mode(gui_theme::ThemeMode::Auto);
-        assert!(app.light_theme && app.dialog_state.prefs.theme_light);
+        // Auto mirrors the resolved theme, not blanket light.
+        assert_eq!(app.light_theme, !gui_theme::is_dark());
+        assert_eq!(app.dialog_state.prefs.theme_light, app.light_theme);
         // Unrelated prefs apply must not clobber Auto.
         app.apply_prefs_effects(false);
         assert_eq!(app.theme_mode, gui_theme::ThemeMode::Auto);
@@ -18819,5 +19294,193 @@ mod tests {
         assert!(names.iter().any(|n| n == "media/kit.dls"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn adversarial_sanitize_crafted_project() {
+        let mut app = AlkaliApp::default();
+        let mut project = app.project_state();
+        project.vca_gains = [f32::NAN, 1e30, 1.0, 1.0];
+        project.tempo_markers = vec![(-5.0, 120.0), (1e30, f64::INFINITY)];
+        project.marker_names = vec![(f32::NAN, "x".into()), (-1.0, "y".into())];
+        let track = &mut project.tracks[0];
+        track.fx_cutoff = f32::NAN;
+        track.fx_drive = 1e30;
+        track.eq_low = -1e30;
+        track.pitch_shift = f32::INFINITY;
+        track.surround_x = 99.0;
+        track.row_height = f32::NAN;
+        track.detected_bpm = Some(f64::INFINITY);
+        track.root_note = Some(255);
+        track.midi_channel = 999;
+        track.vca_group = 999;
+        track.bus_target = 999_999;
+        track.sidechain_from = -99;
+        track.vol_env = vec![EnvPoint::new(-4.0, 1e30)];
+        track.pan_env = vec![EnvPoint::new(0.0, -99.0)];
+        track.playlists = vec![vec![Event::new(f32::NAN, f32::INFINITY)]];
+        track.active_playlist = usize::MAX;
+        track.cc_events = vec![(f32::NAN, 200, 200, 200)];
+        sanitize_project(&mut project);
+        assert!(project.vca_gains.iter().all(|g| g.is_finite() && *g <= 4.0));
+        assert_eq!(project.marker_names.len(), 1);
+        let track = &project.tracks[0];
+        assert!(track.fx_cutoff.is_finite());
+        assert!(track.fx_drive <= 1.0 && track.eq_low >= -24.0);
+        assert!(track.pitch_shift.is_finite() && track.surround_x <= 1.0);
+        assert_eq!(track.detected_bpm, None);
+        assert_eq!(track.root_note, Some(127));
+        assert_eq!(track.midi_channel, 15);
+        assert_eq!(track.bus_target, -1);
+        assert_eq!(track.sidechain_from, -1);
+        assert_eq!(track.vol_env[0].1, 1.5);
+        assert_eq!(track.pan_env[0].1, -1.0);
+        assert_eq!(track.active_playlist, 0);
+        assert!(track.playlists[0][0].start.is_finite());
+        assert!(track.cc_events.is_empty());
+        // Applying it must not panic either.
+        app.apply_project(project);
+    }
+
+    /// GUI atomic_write: read-only directory + writable file
+    /// falls back to in-place write; symlinks are written
+    /// through, not replaced. (As root the temp path succeeds
+    /// despite the mode bits; non-root run proves the fallback.)
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_readonly_dir_and_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_path("atomic-ro");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("project.json");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = atomic_write(&file, b"new-content");
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        result.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new-content");
+        // Symlink: target updated, link itself preserved.
+        let target = dir.join("real.json");
+        std::fs::write(&target, b"old").unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        atomic_write(&link, b"through").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"through");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_explorer_listing_and_fifo_guards() {
+        let dir = temp_path("explorer-weird");
+        std::fs::create_dir_all(dir.join("fake.wav")).unwrap(); // dir named .wav
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("unicod\u{00e9}-\u{1f3b5}.wav"), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("loop-b.wav", dir.join("loop-a.wav")).unwrap();
+            std::os::unix::fs::symlink("loop-a.wav", dir.join("loop-b.wav")).unwrap();
+            std::os::unix::fs::symlink("missing.wav", dir.join("broken.wav")).unwrap();
+            let _ = std::process::Command::new("mkfifo")
+                .arg(dir.join("pipe.wav"))
+                .status();
+            // Non-UTF-8 names: a media file and a folder count
+            // as hidden; a non-media file does not (it would not
+            // be listed anyway). None may appear as a path.
+            use std::os::unix::ffi::OsStrExt as _;
+            let bad_wav = std::ffi::OsStr::from_bytes(b"bad-\xff.wav");
+            std::fs::write(dir.join(bad_wav), b"x").unwrap();
+            let bad_dir = std::ffi::OsStr::from_bytes(b"dir-\xfe");
+            std::fs::create_dir_all(dir.join(bad_dir)).unwrap();
+            let bad_txt = std::ffi::OsStr::from_bytes(b"notes-\xff.txt");
+            std::fs::write(dir.join(bad_txt), b"x").unwrap();
+        }
+        let (readable, dirs, entries, hidden) = explorer_listing(dir.to_str().unwrap());
+        assert!(readable);
+        assert!(dirs.iter().any(|d| d.ends_with("sub")));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].contains("unicod"));
+        #[cfg(unix)]
+        assert_eq!(hidden, 2, "non-UTF-8 media + folder counted, not listed");
+        #[cfg(not(unix))]
+        assert_eq!(hidden, 0);
+        // Missing / no-perm style dir reports unreadable.
+        let (readable, _, _, _) = explorer_listing("/nonexistent-alkali-dir-xyz");
+        assert!(!readable);
+        // FIFO / directory sources never block or decode.
+        assert!(load_source(dir.join("fake.wav").to_str().unwrap()).is_none());
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.wav");
+            if fifo.exists() {
+                assert!(load_source(fifo.to_str().unwrap()).is_none());
+                // Opening a FIFO project must fail fast, unchanged.
+                let mut app = AlkaliApp::default();
+                let before = app.tracks.len();
+                assert!(!app.load_from(fifo.to_str().unwrap()));
+                app.load_legacy_project(fifo.to_str().unwrap(), true);
+                assert_eq!(app.tracks.len(), before);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_undo_storm_dedup_and_byte_cap() {
+        let mut app = AlkaliApp::default();
+        app.push_undo_snapshot("same".into());
+        app.push_undo_snapshot("same".into());
+        app.push_undo_snapshot("same".into());
+        assert_eq!(app.undo_stack.len(), 1);
+        // 3 x 30 MiB distinct snapshots: total capped at 64 MiB.
+        for i in 0..3 {
+            app.push_undo_snapshot(format!("{i}").repeat(30 * 1024 * 1024));
+        }
+        let total: usize = app.undo_stack.iter().map(String::len).sum();
+        assert!(total <= 64 * 1024 * 1024, "undo bytes {total}");
+        assert!(!app.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn adversarial_mixer_duplicate_names_frame() {
+        // Two strips with the same display name (and one named
+        // "Master") render with distinct strip ids, all solo/mute
+        // extremes, without panic.
+        let ctx = egui::Context::default();
+        let mut vols = [0.0f32, 4.0, f32::NAN];
+        let mut mutes = [true, true, false];
+        let mut solos = [true, true, true];
+        let mut meters: Vec<gui_parity::MeterState> =
+            (0..3).map(|_| gui_parity::MeterState::default()).collect();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for i in 0..3 {
+                        let name = if i == 2 { "Master" } else { "Loop" };
+                        AlkaliApp::mixer_strip_ui(
+                            ui,
+                            64.0,
+                            "1",
+                            name,
+                            i,
+                            &mut vols[i],
+                            0.5,
+                            &mut mutes[i],
+                            &mut solos[i],
+                            (1.0, 1.0),
+                            &mut meters[i],
+                            None,
+                            None,
+                            false,
+                        );
+                    }
+                });
+            });
+        });
     }
 }

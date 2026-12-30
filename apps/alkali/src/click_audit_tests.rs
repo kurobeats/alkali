@@ -558,6 +558,33 @@ impl Rig {
         }
     }
 
+    /// Scroll wheel over `pos`; negative delta reveals content
+    /// below/right. Several frames so smooth scrolling settles.
+    fn wheel(&mut self, app: &mut AlkaliApp, pos: egui::Pos2, delta: egui::Vec2) {
+        self.run(app, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..3 {
+            self.run(
+                app,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                }],
+            );
+        }
+        self.settle(app);
+    }
+
+    /// Any occurrence of `needle` whose centre is on screen.
+    fn on_screen_text_pos(&self, needle: &str) -> Option<egui::Pos2> {
+        (0..16)
+            .filter_map(|i| self.text_pos(needle, i))
+            .find(|pos| {
+                pos.x >= 0.0 && pos.y >= 0.0 && pos.x <= self.size.x && pos.y <= self.size.y
+            })
+    }
+
     fn key(&mut self, app: &mut AlkaliApp, key: egui::Key, modifiers: egui::Modifiers) {
         self.run(
             app,
@@ -3086,6 +3113,7 @@ fn mutated_prefs() -> gui_dialogs::PrefsState {
     p.multimedia_keyboard = false;
     p.prompt_region_marker_names = true;
     p.large_render_64bit = true;
+    p.decoded_audio_limit_gb = 8;
     p.recent_enabled = false;
     p.recent_projects = 9;
     p.temp_folder = "/tmp/alkali-audit-temp".into();
@@ -3197,6 +3225,7 @@ fn click_audit_prefs_effects_mapping() {
     assert_eq!(fx.undo_limit, Some(123));
     assert!(!fx.confirm_media_delete);
     assert!(fx.large_render_64bit);
+    assert_eq!(fx.decoded_audio_limit_gb, 8);
     assert_eq!(fx.recent_limit, None, "recent disabled");
     assert_eq!(
         fx.temp_dir,
@@ -3241,6 +3270,7 @@ fn click_audit_prefs_effects_mapping() {
     assert_eq!(d.playback_device, None);
     assert_eq!(d.midi_input_channel, None, "omni");
     assert_eq!(d.undo_limit, None, "unlimited");
+    assert_eq!(d.decoded_audio_limit_gb, 2);
     assert!(d.quick_fade_samples.is_some());
     // Behaviour helpers.
     assert_eq!(p.classify_import(1.0), gui_dialogs::ImportKind::OneShot);
@@ -3263,6 +3293,7 @@ fn click_audit_prefs_normalize_repairs() {
     p.autosave_minutes = 0;
     p.undo_depth = 999_999;
     p.recent_projects = 999;
+    p.decoded_audio_limit_gb = 999;
     p.grid = "bogus".into();
     p.buffer_seconds = 99.0;
     p.buffer_frames = 1;
@@ -3288,6 +3319,7 @@ fn click_audit_prefs_normalize_repairs() {
     assert_eq!(p.autosave_minutes, 1);
     assert!(p.undo_depth <= 10_000);
     assert!(p.recent_projects <= 32);
+    assert_eq!(p.decoded_audio_limit_gb, 64);
     assert_eq!(p.grid, "Ruler Marks");
     assert!(p.buffer_seconds <= 2.0);
     assert!(p.buffer_frames >= 16);
@@ -3370,14 +3402,20 @@ fn click_audit_prefs_dialog_apply_and_revert() {
 fn click_audit_theme_and_toolbar_state() {
     let mut app = seeded();
     for (mode, light) in [
-        (gui_theme::ThemeMode::Light, true),
-        (gui_theme::ThemeMode::Dark, false),
-        (gui_theme::ThemeMode::Auto, true),
+        (gui_theme::ThemeMode::Light, Some(true)),
+        (gui_theme::ThemeMode::Dark, Some(false)),
+        // Auto mirrors the resolved OS theme; the exact value
+        // depends on the process-global dark flag other tests
+        // may flip, so only consistency is asserted here (the
+        // pure mapping is covered in gui_theme tests).
+        (gui_theme::ThemeMode::Auto, None),
     ] {
         app.set_theme_mode(mode);
         assert_eq!(app.theme_mode, mode);
-        assert_eq!(app.light_theme, light);
-        assert_eq!(app.dialog_state.prefs.theme_light, light);
+        if let Some(light) = light {
+            assert_eq!(app.light_theme, light);
+        }
+        assert_eq!(app.dialog_state.prefs.theme_light, app.light_theme);
         assert_eq!(app.dialog_state.prefs.theme_mode, mode.as_str());
     }
     // Persisted variant writes settings under the redirected HOME.
@@ -3394,6 +3432,80 @@ fn click_audit_theme_and_toolbar_state() {
         "click_audit toolbar groups after Reset: {:?}",
         app.toolbar_groups
     );
+}
+
+#[test]
+fn caller_windows_reachable_at_320x240() {
+    // About / Project Properties / Event List are caller-owned
+    // windows (not DialogWindow): at 320x240 their title bars
+    // must start on screen and their bottom controls must be
+    // reachable by scrolling, not clipped away.
+    let centre = egui::pos2(160.0, 120.0);
+
+    // About: scroll to OK and click it closed.
+    let mut app = seeded();
+    app.show_about = true;
+    let mut rig = Rig::new();
+    rig.size = egui::vec2(320.0, 240.0);
+    rig.settle(&mut app);
+    assert!(
+        rig.on_screen_text_pos("About Alkali").is_some(),
+        "about title on screen at 320x240: {:?}",
+        rig.texts
+    );
+    rig.wheel(&mut app, centre, egui::vec2(-700.0, -700.0));
+    let ok = rig.on_screen_text_pos("OK").unwrap_or_else(|| {
+        panic!(
+            "about OK reachable by scrolling: {:?}",
+            rig.texts
+                .iter()
+                .filter(|(t, _, _)| t.contains("OK")
+                    || t.contains("About")
+                    || t.contains("General"))
+                .collect::<Vec<_>>()
+        )
+    });
+    rig.click_at(&mut app, ok);
+    rig.settle(&mut app);
+    assert!(!app.show_about, "about OK closes at 320x240");
+
+    // Project Properties: scroll to Cancel and click it closed.
+    let mut app = seeded();
+    app.show_project_props = true;
+    let mut rig = Rig::new();
+    rig.size = egui::vec2(320.0, 240.0);
+    rig.settle(&mut app);
+    assert!(
+        rig.on_screen_text_pos("Project Properties").is_some(),
+        "project props title on screen at 320x240"
+    );
+    rig.wheel(&mut app, centre, egui::vec2(-700.0, -700.0));
+    let cancel = rig
+        .on_screen_text_pos("Cancel")
+        .expect("project props Cancel reachable by scrolling");
+    rig.click_at(&mut app, cancel);
+    rig.settle(&mut app);
+    assert!(!app.show_project_props, "project props Cancel closes");
+
+    // Event List: banner on screen, footer reachable by
+    // scrolling, Esc still closes.
+    let mut app = seeded();
+    app.show_event_list = true;
+    let mut rig = Rig::new();
+    rig.size = egui::vec2(320.0, 240.0);
+    rig.settle(&mut app);
+    assert!(
+        rig.on_screen_text_pos("Alkali MIDI List Editor").is_some(),
+        "event list banner on screen at 320x240"
+    );
+    rig.wheel(&mut app, centre, egui::vec2(-900.0, -900.0));
+    assert!(
+        rig.on_screen_text_pos("Loop:").is_some(),
+        "event list footer reachable by scrolling"
+    );
+    rig.key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    rig.settle(&mut app);
+    assert!(!app.show_event_list, "event list Esc closes at 320x240");
 }
 
 // ---------------------------------------------------------------------
@@ -3819,6 +3931,9 @@ const CLICKABLE_PATTERNS: &[(&str, &str, u8)] = &[
     ("checkbox_new", "Checkbox::new(", 1),
     ("collapsing_header", "CollapsingHeader::new(", 0),
     ("window", "Window::new(", 0),
+    // Caller-owned windows behind the clamped shell helper;
+    // first literal in the call is the title.
+    ("window", "caller_window(", 0),
     ("color_edit", ".color_edit_button_srgba(", 3),
     ("color_edit", "color_edit_button_rgb(", 3),
     ("indent_btn", "indent_btn(", 1),
@@ -4324,7 +4439,9 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui_dialogs.rs", "combo", "event-list-track", 1),
     ("gui_dialogs.rs", "combo", "proj-sample-rate", 1),
     ("gui_dialogs.rs", "dialog_button", "96,000 Hz, 24 Bit, Stereo", 1),
-    ("gui_dialogs.rs", "dialog_button", "<dynamic>", 2),
+    // Bottom-row buttons now go through dialog_button_sized
+    // (narrow-window shrink); one dynamic call site remains.
+    ("gui_dialogs.rs", "dialog_button", "<dynamic>", 1),
     ("gui_dialogs.rs", "dialog_button", "About...", 1),
     ("gui_dialogs.rs", "dialog_button", "Audio preferences...", 1),
     ("gui_dialogs.rs", "dialog_button", "Browse...", 2),
@@ -4340,6 +4457,7 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui_dialogs.rs", "drag_value", "end", 1),
     ("gui_dialogs.rs", "drag_value", "fields.additional_buses", 1),
     ("gui_dialogs.rs", "drag_value", "s.autosave_minutes", 1),
+    ("gui_dialogs.rs", "drag_value", "s.decoded_audio_limit_gb", 1),
     ("gui_dialogs.rs", "drag_value", "s.latency_offset_ms", 1),
     ("gui_dialogs.rs", "drag_value", "s.loop_max_seconds", 1),
     ("gui_dialogs.rs", "drag_value", "s.loop_min_seconds", 1),
@@ -4383,7 +4501,7 @@ const AUDITED_CLICKABLES: &[(&str, &str, &str, usize)] = &[
     ("gui_dialogs.rs", "text_edit", "state.description", 1),
     ("gui_dialogs.rs", "text_edit", "state.position", 1),
     ("gui_dialogs.rs", "text_edit", "text", 1),
-    ("gui_dialogs.rs", "window", "<dynamic>", 2),
+    ("gui_dialogs.rs", "window", "<dynamic>", 3),
     ("gui_explorer_full.rs", "button_new", "<dynamic>", 1),
     ("gui_explorer_full.rs", "button_new", "Rename", 1),
     ("gui_explorer_full.rs", "dialog_button", "Cancel", 2),
@@ -4625,4 +4743,433 @@ fn click_audit_dock_panel_does_not_grow_across_frames() {
         (after - initial).abs() <= 0.5,
         "timeline height drifted {initial} -> {after}"
     );
+}
+
+// ---------------------------------------------------------------------
+// Adversarial C: dialog keyboard/modal/resize abuse (synthetic frames)
+// ---------------------------------------------------------------------
+
+fn adv_press(rig: &mut Rig, app: &mut AlkaliApp, key: egui::Key) {
+    rig.key(app, key, egui::Modifiers::NONE);
+}
+
+#[test]
+fn adversarial_dialog_esc_enter_close_without_shortcut_fallthrough() {
+    // Every dialog closes on Esc; the same Esc must not fall
+    // through to the Escape shortcut (transport stop).
+    for (label, setup, is_open) in [
+        (
+            "prefs",
+            (|a: &mut AlkaliApp| a.show_prefs = true) as fn(&mut AlkaliApp),
+            (|a: &AlkaliApp| a.show_prefs) as fn(&AlkaliApp) -> bool,
+        ),
+        (
+            "render",
+            |a: &mut AlkaliApp| a.show_render_as = true,
+            |a: &AlkaliApp| a.show_render_as,
+        ),
+        (
+            "record",
+            |a: &mut AlkaliApp| a.show_record_dialog = true,
+            |a: &AlkaliApp| a.show_record_dialog,
+        ),
+        (
+            "tempo",
+            |a: &mut AlkaliApp| a.show_tempo_key = true,
+            |a: &AlkaliApp| a.show_tempo_key,
+        ),
+        (
+            "event-props",
+            |a: &mut AlkaliApp| a.show_event_props = true,
+            |a: &AlkaliApp| a.show_event_props,
+        ),
+        (
+            "about",
+            |a: &mut AlkaliApp| a.show_about = true,
+            |a: &AlkaliApp| a.show_about,
+        ),
+        (
+            "project-props",
+            |a: &mut AlkaliApp| a.show_project_props = true,
+            |a: &AlkaliApp| a.show_project_props,
+        ),
+        (
+            "event-list",
+            |a: &mut AlkaliApp| a.show_event_list = true,
+            |a: &AlkaliApp| a.show_event_list,
+        ),
+    ] {
+        let mut app = seeded();
+        setup(&mut app);
+        app.paused_beat = Some(8.0);
+        app.status = "before".into();
+        let mut rig = Rig::new();
+        rig.settle(&mut app);
+        assert!(is_open(&app), "{label} starts open");
+        adv_press(&mut rig, &mut app, egui::Key::Escape);
+        assert!(!is_open(&app), "{label} closes on Esc");
+        assert_eq!(
+            app.paused_beat,
+            Some(8.0),
+            "{label}: Esc fell through to transport stop"
+        );
+        assert_ne!(app.status, "Stopped", "{label}: Esc fallthrough");
+    }
+    // Marker prompt: Esc cancels, Enter confirms (both were dead:
+    // focus was re-requested every frame).
+    let mut app = seeded();
+    app.dialog_state.prefs.prompt_region_marker_names = true;
+    app.request_marker(false, 6.0);
+    assert!(app.wire.marker_prompt.is_some());
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    assert!(app.wire.marker_prompt.is_none(), "marker Esc cancels");
+    assert!(!app.markers.contains(&6.0), "marker Esc does not insert");
+    let mut app = seeded();
+    app.dialog_state.prefs.prompt_region_marker_names = true;
+    app.request_marker(false, 6.0);
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    adv_press(&mut rig, &mut app, egui::Key::Enter);
+    rig.run(&mut app, Vec::new());
+    assert!(app.wire.marker_prompt.is_none(), "marker Enter confirms");
+    assert!(app.markers.contains(&6.0), "marker Enter inserts");
+    // Enter confirming prefs must not fall through to Enter
+    // (pause/resume): paused_beat survives, no playback attempt.
+    let mut app = seeded();
+    app.show_prefs = true;
+    app.paused_beat = Some(8.0);
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    adv_press(&mut rig, &mut app, egui::Key::Enter);
+    assert!(!app.show_prefs, "prefs Enter applies and closes");
+    assert_eq!(app.paused_beat, Some(8.0), "Enter fell through to pause");
+    // Ctrl+Esc / Alt+Enter / held-key repeat are not dialog keys.
+    let mut app = seeded();
+    app.show_tempo_key = true;
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    rig.key(&mut app, egui::Key::Escape, egui::Modifiers::CTRL);
+    assert!(app.show_tempo_key, "Ctrl+Esc must not cancel");
+    rig.key(&mut app, egui::Key::Enter, egui::Modifiers::ALT);
+    assert!(app.show_tempo_key, "Alt+Enter must not confirm");
+    // Held Esc: egui recomputes `repeat` from keys-down state, so
+    // press and hold, reopen the dialog under the held key, and
+    // the repeat frames must not cancel it.
+    let esc_event = |pressed: bool| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    rig.run(&mut app, vec![esc_event(true)]);
+    assert!(!app.show_tempo_key, "plain Esc cancels");
+    app.show_tempo_key = true;
+    rig.run(&mut app, vec![esc_event(true)]);
+    assert!(app.show_tempo_key, "repeat Esc must not cancel");
+    rig.run(&mut app, vec![esc_event(false)]);
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    assert!(!app.show_tempo_key, "fresh Esc still cancels");
+}
+
+#[test]
+fn adversarial_combo_popup_and_field_edit_own_esc_enter() {
+    // Esc with a combo popup open closes only the popup.
+    let mut app = seeded();
+    app.show_render_as = true;
+    app.dialog_state.render.folder = temp_dir("adv-render").to_string_lossy().into_owned();
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    assert!(rig.click_text(&mut app, "Wave (*.wav)", 0), "format combo");
+    rig.run(&mut app, Vec::new());
+    assert!(rig.has_text("FLAC (*.flac)"), "combo popup open");
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    rig.run(&mut app, Vec::new());
+    assert!(app.show_render_as, "Esc closed dialog, not just popup");
+    assert!(!rig.has_text("FLAC (*.flac)"), "popup closed");
+    // Enter with the popup open must not Save.
+    assert!(
+        rig.click_text(&mut app, "Wave (*.wav)", 0),
+        "format combo again"
+    );
+    rig.run(&mut app, Vec::new());
+    adv_press(&mut rig, &mut app, egui::Key::Enter);
+    rig.run(&mut app, Vec::new());
+    assert!(app.show_render_as, "Enter in combo saved the render");
+    // Typing shortcuts do not dispatch while a field is focused.
+    app.dialog_state.render.filename = "abc".into();
+    rig.settle(&mut app);
+    assert!(rig.click_text(&mut app, "abc", 0), "filename field");
+    rig.type_text(&mut app, "Z");
+    assert_eq!(app.dialog_state.render.filename.len(), 4);
+    assert!(app.dialog_state.render.filename.contains('Z'));
+    rig.key(&mut app, egui::Key::S, egui::Modifiers::CTRL);
+    assert!(app.show_render_as, "Ctrl+S while typing dispatched");
+    // Esc is Cancel even while typing (classic modal behaviour);
+    // only a combo popup owns the first Esc.
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    assert!(!app.show_render_as, "Esc while typing cancels");
+    clean_cwd_artefacts();
+}
+
+#[test]
+fn adversarial_modal_backdrop_and_confirm_stacking() {
+    // Pointer input does not reach the UI under a modal dialog.
+    let mut app = seeded();
+    app.show_prefs = true;
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    let _ = rig.click_text(&mut app, "File", 0);
+    rig.run(&mut app, Vec::new());
+    assert!(app.show_prefs);
+    assert!(
+        !rig.has_text("New project"),
+        "File menu opened behind prefs"
+    );
+    // Default All confirmation: nothing behind it is clickable,
+    // and closing prefs with its X does not resurrect it.
+    assert!(rig.click_text(&mut app, "Default All", 0), "Default All");
+    rig.run(&mut app, Vec::new());
+    assert!(app.dialog_state.prefs.confirm_default_all);
+    let splash = app.dialog_state.prefs.show_splash;
+    let _ = rig.click_text(&mut app, "Show logo splash screen on startup", 0);
+    rig.run(&mut app, Vec::new());
+    assert_eq!(
+        app.dialog_state.prefs.show_splash, splash,
+        "checkbox behind confirm toggled"
+    );
+    assert!(rig.click_text(&mut app, "No", 0), "confirm No");
+    rig.run(&mut app, Vec::new());
+    assert!(!app.dialog_state.prefs.confirm_default_all);
+    assert!(app.show_prefs, "No returns to prefs");
+    // Rapid toggling a checkbox ends where it started.
+    for _ in 0..6 {
+        assert!(rig.click_text(&mut app, "Show logo splash screen on startup", 0));
+    }
+    assert_eq!(app.dialog_state.prefs.show_splash, splash);
+}
+
+#[test]
+fn adversarial_tiny_and_huge_windows_keep_dialogs_reachable() {
+    for (label, setup, is_open, button) in [
+        (
+            "prefs",
+            (|a: &mut AlkaliApp| a.show_prefs = true) as fn(&mut AlkaliApp),
+            (|a: &AlkaliApp| a.show_prefs) as fn(&AlkaliApp) -> bool,
+            "Cancel",
+        ),
+        (
+            "render",
+            |a: &mut AlkaliApp| a.show_render_as = true,
+            |a: &AlkaliApp| a.show_render_as,
+            "Cancel",
+        ),
+        (
+            "record",
+            |a: &mut AlkaliApp| a.show_record_dialog = true,
+            |a: &AlkaliApp| a.show_record_dialog,
+            "Cancel",
+        ),
+        (
+            "tempo",
+            |a: &mut AlkaliApp| a.show_tempo_key = true,
+            |a: &AlkaliApp| a.show_tempo_key,
+            "Cancel",
+        ),
+    ] {
+        let mut app = seeded();
+        setup(&mut app);
+        let mut rig = Rig::new();
+        rig.size = egui::vec2(320.0, 240.0);
+        rig.settle(&mut app);
+        rig.run(&mut app, Vec::new());
+        // The cancel button and a close X are inside the screen.
+        let pos = rig
+            .text_pos(button, 0)
+            .unwrap_or_else(|| panic!("{label}: {button} not visible at 320x240"));
+        assert!(
+            (0.0..=320.0).contains(&pos.x) && (0.0..=240.0).contains(&pos.y),
+            "{label}: {button} at {pos:?} outside 320x240"
+        );
+        assert!(
+            rig.click_text(&mut app, button, 0),
+            "{label} click {button}"
+        );
+        rig.run(&mut app, Vec::new());
+        assert!(!is_open(&app), "{label} closes via {button} at 320x240");
+    }
+    // Extreme main-window sizes render without panicking, with a
+    // dialog open and theme flipping mid-dialog.
+    let mut app = seeded();
+    app.show_prefs = true;
+    let mut rig = Rig::new();
+    for size in [
+        egui::vec2(1.0, 1.0),
+        egui::vec2(50.0, 50.0),
+        egui::vec2(320.0, 240.0),
+        egui::vec2(4000.0, 3000.0),
+        egui::vec2(1600.0, 1000.0),
+    ] {
+        rig.size = size;
+        rig.run(&mut app, Vec::new());
+        rig.run(&mut app, Vec::new());
+        assert!(app.show_prefs, "prefs survives resize to {size:?}");
+    }
+    for mode in [
+        gui_theme::ThemeMode::Dark,
+        gui_theme::ThemeMode::Light,
+        gui_theme::ThemeMode::Auto,
+        gui_theme::ThemeMode::Dark,
+    ] {
+        app.set_theme_mode(mode);
+        rig.run(&mut app, Vec::new());
+        assert!(app.show_prefs, "prefs survives theme {mode:?}");
+        assert!(rig.has_text("Cancel"), "prefs usable in theme {mode:?}");
+    }
+    app.set_theme_mode(gui_theme::ThemeMode::Light);
+    gui_theme::set_dark(false);
+}
+
+#[test]
+fn adversarial_keyboard_mash_with_dialog_open() {
+    let mut app = seeded();
+    app.show_prefs = true;
+    let tracks = app.tracks.len();
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    for key in [
+        egui::Key::Space,
+        egui::Key::Delete,
+        egui::Key::Backspace,
+        egui::Key::Home,
+        egui::Key::End,
+        egui::Key::ArrowDown,
+        egui::Key::ArrowUp,
+        egui::Key::ArrowLeft,
+        egui::Key::ArrowRight,
+        egui::Key::F1,
+        egui::Key::F5,
+        egui::Key::Q,
+        egui::Key::W,
+        egui::Key::R,
+    ] {
+        rig.key(&mut app, key, egui::Modifiers::NONE);
+    }
+    for key in [
+        egui::Key::Z,
+        egui::Key::S,
+        egui::Key::N,
+        egui::Key::O,
+        egui::Key::A,
+    ] {
+        rig.key(&mut app, key, egui::Modifiers::CTRL);
+    }
+    assert!(app.show_prefs, "mash closed prefs");
+    assert_eq!(app.tracks.len(), tracks, "mash edited the project");
+    assert!(app.player.is_none(), "mash started playback");
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    assert!(!app.show_prefs, "Esc still closes after mash");
+}
+
+#[test]
+fn adversarial_record_and_render_close_paths_reset_state() {
+    // Record X while "recording": state resets, reopening shows
+    // Start (not a stuck Stop with disabled fields).
+    let mut app = seeded();
+    app.show_record_dialog = true;
+    app.dialog_state.record.recording = true;
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    assert!(rig.click_text(&mut app, "×", 1), "record title X");
+    rig.run(&mut app, Vec::new());
+    assert!(!app.show_record_dialog, "record X closes");
+    assert!(
+        !app.dialog_state.record.recording,
+        "record X clears recording"
+    );
+    app.show_record_dialog = true;
+    rig.settle(&mut app);
+    assert!(rig.has_text("Start"), "record reopened ready to start");
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    assert!(!app.show_record_dialog);
+    // Render X, then reopen: file name field is focused again.
+    let mut app = seeded();
+    app.show_render_as = true;
+    app.dialog_state.render.folder = temp_dir("adv-render2").to_string_lossy().into_owned();
+    app.dialog_state.render.filename = "abc".into();
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    rig.type_text(&mut app, "Z");
+    assert_eq!(app.dialog_state.render.filename, "abcZ");
+    assert!(rig.click_text(&mut app, "×", 1), "render title X");
+    rig.run(&mut app, Vec::new());
+    assert!(!app.show_render_as, "render X closes");
+    app.show_render_as = true;
+    rig.settle(&mut app);
+    rig.type_text(&mut app, "Q");
+    assert_eq!(
+        app.dialog_state.render.filename, "abcZQ",
+        "filename field refocused on reopen"
+    );
+    // A huge paste into the filename is bounded.
+    rig.type_text(&mut app, &"x".repeat(100_000));
+    assert!(
+        app.dialog_state.render.filename.chars().count() <= 4096,
+        "filename paste bounded: {}",
+        app.dialog_state.render.filename.chars().count()
+    );
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    rig.run(&mut app, Vec::new());
+    if app.show_render_as {
+        adv_press(&mut rig, &mut app, egui::Key::Escape);
+    }
+    assert!(!app.show_render_as);
+    clean_cwd_artefacts();
+}
+
+#[test]
+fn adversarial_dragvalue_numeric_typing() {
+    // Huge / negative / empty / non-numeric / NaN text typed into
+    // a DragValue must clamp or leave the value, never poison it,
+    // and the committing Enter must not also confirm the dialog.
+    let mut app = seeded();
+    app.show_tempo_key = true;
+    app.dialog_state.tempo_key.change_tempo = true;
+    app.dialog_state.tempo_key.tempo_bpm = 123.456;
+    let mut rig = Rig::new();
+    rig.settle(&mut app);
+    for (text, lo, hi) in [
+        ("NaN", 40.0, 300.0),
+        ("-99999", 40.0, 40.0),
+        ("1e999", 300.0, 300.0),
+        ("abc", 40.0, 300.0),
+        ("", 40.0, 300.0),
+        ("150", 150.0, 150.0),
+    ] {
+        let shown = format!("{:.3}", app.dialog_state.tempo_key.tempo_bpm);
+        assert!(
+            rig.click_text(&mut app, &shown, 0),
+            "tempo field {shown} clickable"
+        );
+        rig.key(&mut app, egui::Key::A, egui::Modifiers::CTRL);
+        if !text.is_empty() {
+            rig.type_text(&mut app, text);
+        } else {
+            rig.key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE);
+        }
+        adv_press(&mut rig, &mut app, egui::Key::Enter);
+        let bpm = app.dialog_state.tempo_key.tempo_bpm;
+        assert!(
+            app.show_tempo_key,
+            "Enter committing {text:?} confirmed dialog"
+        );
+        assert!(
+            bpm.is_finite() && (lo..=hi).contains(&bpm),
+            "typing {text:?} gave bpm {bpm}, want {lo}..={hi}"
+        );
+    }
+    adv_press(&mut rig, &mut app, egui::Key::Escape);
+    assert!(!app.show_tempo_key);
 }

@@ -37,7 +37,18 @@ impl LoopMeta {
     /// 1.0 = no stretch. One-shots never stretch.
     pub fn stretch_ratio(&self, project_tempo: f64) -> f64 {
         match self.track_type {
-            TrackType::Loop | TrackType::BeatMapped => project_tempo / self.tempo,
+            TrackType::Loop | TrackType::BeatMapped => {
+                if !self.tempo.is_finite() || self.tempo <= 0.0 || !project_tempo.is_finite() {
+                    // A corrupt loop tempo (or project tempo) must not
+                    // propagate inf/NaN into the stretch engine.
+                    return 1.0;
+                }
+                // Zero project tempo stays 0.0 (callers treat it as
+                // "no playback"); negatives clamp there too, and the
+                // ratio is capped so a tiny loop tempo cannot demand
+                // an unbounded stretch.
+                (project_tempo.max(0.0) / self.tempo).clamp(0.0, 64.0)
+            }
             _ => 1.0,
         }
     }
@@ -73,10 +84,26 @@ pub struct TempoMap {
     markers: Vec<TempoMarker>,
 }
 
+/// Tempos outside this range are clamped: a 1e-300 or 1e300 BPM marker
+/// would otherwise turn beat<->second conversion into inf/0 downstream.
+pub const MIN_BPM: f64 = 1.0;
+pub const MAX_BPM: f64 = 1_000.0;
+
+fn sanitize_bpm(bpm: f64) -> f64 {
+    if bpm.is_finite() && bpm > 0.0 {
+        bpm.clamp(MIN_BPM, MAX_BPM)
+    } else {
+        120.0
+    }
+}
+
 impl TempoMap {
     pub fn new(bpm: f64) -> Self {
         Self {
-            markers: vec![TempoMarker { beat: 0.0, bpm }],
+            markers: vec![TempoMarker {
+                beat: 0.0,
+                bpm: sanitize_bpm(bpm),
+            }],
         }
     }
 
@@ -84,6 +111,7 @@ impl TempoMap {
         if !beat.is_finite() || !bpm.is_finite() || bpm <= 0.0 {
             return;
         }
+        let bpm = sanitize_bpm(bpm);
         match self.markers.iter_mut().find(|m| m.beat == beat) {
             Some(m) => m.bpm = bpm,
             None => {
@@ -94,16 +122,29 @@ impl TempoMap {
     }
 
     pub fn bpm_at(&self, beat: f64) -> f64 {
+        if beat.is_nan() {
+            return self.markers.first().map(|m| m.bpm).unwrap_or(120.0);
+        }
         self.markers
             .iter()
             .rev()
             .find(|m| m.beat <= beat)
             .map(|m| m.bpm)
-            .unwrap_or(120.0)
+            .unwrap_or_else(|| self.markers.first().map(|m| m.bpm).unwrap_or(120.0))
     }
 
     /// Convert a beat position to seconds, integrating the tempo map.
     pub fn beat_to_seconds(&self, beat: f64) -> f64 {
+        if beat.is_nan() {
+            return 0.0;
+        }
+        // Before the first marker, extrapolate at its tempo (the first
+        // marker's beat is the zero-seconds origin).
+        if let Some(first) = self.markers.first() {
+            if beat < first.beat {
+                return ((beat - first.beat) * 60.0 / first.bpm).clamp(-f64::MAX, f64::MAX);
+            }
+        }
         let mut seconds = 0.0;
         for pair in self.markers.windows(2) {
             let (a, b) = (pair[0], pair[1]);
@@ -113,14 +154,16 @@ impl TempoMap {
             let span = beat.min(b.beat) - a.beat;
             seconds += span * 60.0 / a.bpm;
             if beat <= b.beat {
-                return seconds;
+                return seconds.clamp(-f64::MAX, f64::MAX);
             }
         }
-        let last = self.markers.last().unwrap();
-        if beat > last.beat {
-            seconds += (beat - last.beat) * 60.0 / last.bpm;
+        if let Some(last) = self.markers.last() {
+            if beat > last.beat {
+                seconds += (beat - last.beat) * 60.0 / last.bpm;
+            }
         }
-        seconds
+        // Saturate rather than return inf for absurd beat positions.
+        seconds.clamp(-f64::MAX, f64::MAX)
     }
 }
 
@@ -134,19 +177,35 @@ pub struct Event {
 /// Paint `loop_beats`-long repetitions from `from` to `to`, snapped to the
 /// loop grid — the core painting gesture. Partial final repetition is kept,
 /// trimmed to `to`.
+/// Upper bound on painted repetitions. A microscopic loop length over a
+/// huge range would otherwise loop (nearly) forever allocating events;
+/// painting truncates at this many repetitions instead.
+pub const MAX_PAINT_EVENTS: usize = 1_000_000;
+
 pub fn paint(loop_beats: f64, from: f64, to: f64) -> Vec<Event> {
-    if loop_beats <= 0.0 || to <= from {
+    if !loop_beats.is_finite()
+        || !from.is_finite()
+        || !to.is_finite()
+        || loop_beats <= 0.0
+        || to <= from
+    {
         return Vec::new();
     }
     let mut events = Vec::new();
     let mut start = from;
-    while start < to {
+    while start < to && events.len() < MAX_PAINT_EVENTS {
         let len = loop_beats.min(to - start);
         events.push(Event {
             start_beat: start,
             length_beats: len,
         });
-        start += loop_beats;
+        let next = start + loop_beats;
+        if next <= start {
+            // loop_beats is below the float resolution at `start`:
+            // further repetitions would never advance.
+            break;
+        }
+        start = next;
     }
     events
 }

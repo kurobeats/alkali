@@ -24,7 +24,7 @@ impl Take {
         self.samples.len() / 2
     }
     pub fn end_frame(&self) -> usize {
-        self.start_frame + self.frames()
+        self.start_frame.saturating_add(self.frames())
     }
 }
 
@@ -88,10 +88,14 @@ impl RecordBuffer {
     /// Returns the number of frames actually written. A trailing odd
     /// sample in `input` is ignored.
     pub fn write_block(&mut self, start_frame: usize, input: &[f32]) -> usize {
+        // Destination cap (~25 min at 44.1 kHz): a bogus start frame
+        // must not resize `existing` to an unbounded allocation.
+        const MAX_DEST_FRAME: i128 = 1 << 26;
         let mut written = 0usize;
         for (i, frame) in input.as_chunks::<2>().0.iter().enumerate() {
-            let dest = start_frame as i64 + i as i64 - self.latency_frames as i64;
-            if dest < 0 {
+            // i128: start_frame near usize::MAX wrapped negative as i64.
+            let dest = start_frame as i128 + i as i128 - self.latency_frames as i128;
+            if !(0..=MAX_DEST_FRAME).contains(&dest) {
                 continue;
             }
             let dest = dest as usize;
@@ -103,12 +107,13 @@ impl RecordBuffer {
             if self.existing.len() < (dest + 1) * 2 {
                 self.existing.resize((dest + 1) * 2, 0.0);
             }
+            let (l, r) = (crate::clean_sample(frame[0]), crate::clean_sample(frame[1]));
             if self.overdub {
-                self.existing[dest * 2] += frame[0];
-                self.existing[dest * 2 + 1] += frame[1];
+                self.existing[dest * 2] = crate::clean_sample(self.existing[dest * 2] + l);
+                self.existing[dest * 2 + 1] = crate::clean_sample(self.existing[dest * 2 + 1] + r);
             } else {
-                self.existing[dest * 2] = frame[0];
-                self.existing[dest * 2 + 1] = frame[1];
+                self.existing[dest * 2] = l;
+                self.existing[dest * 2 + 1] = r;
             }
             // Accumulate into the current take; a destination gap
             // finishes the previous take first.
@@ -125,8 +130,8 @@ impl RecordBuffer {
                 });
             }
             if let Some(take) = &mut self.current_take {
-                take.samples.push(frame[0]);
-                take.samples.push(frame[1]);
+                take.samples.push(l);
+                take.samples.push(r);
             }
             written += 1;
         }
@@ -185,7 +190,7 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn new(settings: AudioSettings) -> Self {
-        let sample_rate = settings.sample_rate.unwrap_or(44_100);
+        let sample_rate = crate::sanitize_sample_rate(settings.sample_rate.unwrap_or(44_100));
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(8192 * 2);
         Self {
             settings,
@@ -314,7 +319,9 @@ impl Recorder {
                     for frame in data.chunks(channels) {
                         let l = frame.first().copied().unwrap_or(0.0);
                         let r = frame.get(1).copied().unwrap_or(l);
-                        peak = peak.max(l.abs()).max(r.abs());
+                        peak = peak
+                            .max(crate::clean_sample(l).abs())
+                            .max(crate::clean_sample(r).abs());
                         if let Some(buf) = captured_guard.as_mut() {
                             buf.push(l);
                             buf.push(r);
@@ -324,8 +331,8 @@ impl Recorder {
                             let _ = producer.push(r);
                         }
                     }
-                    let prev = f32::from_bits(level.load(Ordering::Relaxed));
-                    level.store(peak.max(prev * 0.9).to_bits(), Ordering::Relaxed);
+                    let prev = crate::clean_sample(f32::from_bits(level.load(Ordering::Relaxed)));
+                    level.store(peak.max(prev * 0.9).min(16.0).to_bits(), Ordering::Relaxed);
                 },
                 |err| eprintln!("audio input stream error: {err}"),
                 None,

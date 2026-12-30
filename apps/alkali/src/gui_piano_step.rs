@@ -165,8 +165,8 @@ pub fn format_mbt(beat: f32, beats_per_bar: u32) -> String {
     let beat = if beat.is_finite() { beat.max(0.0) } else { 0.0 };
     format!(
         "{}.{}.{:03}",
-        (beat / per_bar) as u32 + 1,
-        (beat % per_bar) as u32 + 1,
+        ((beat / per_bar) as u64).saturating_add(1),
+        ((beat % per_bar) as u64).saturating_add(1),
         (beat.fract() * 1000.0) as u32
     )
 }
@@ -185,10 +185,29 @@ pub fn format_duration_beats(beats: f32) -> String {
 
 /// Snap a beat position to a grid (`snap_beats <= 0` disables).
 pub fn snap_beat(beat: f32, snap_beats: f32) -> f32 {
-    if snap_beats > 0.0 && beat.is_finite() {
-        (beat / snap_beats).round() * snap_beats
-    } else {
+    if snap_beats > 0.0 && snap_beats.is_finite() && beat.is_finite() {
+        let snapped = (beat / snap_beats).round() * snap_beats;
+        if snapped.is_finite() {
+            snapped.max(0.0)
+        } else {
+            beat.max(0.0)
+        }
+    } else if beat.is_finite() {
         beat.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Finite beat position clamped to a sane project extent; used
+/// wherever a caller/persisted value could be NaN or infinite
+/// (a NaN scroll/zoom otherwise sticks forever: every clamp of
+/// NaN returns NaN).
+fn finite_beat(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1_000_000.0)
+    } else {
+        fallback
     }
 }
 
@@ -410,10 +429,19 @@ impl PianoRollState {
     /// Row height actually used, capped so the panel fits
     /// [`Self::MAX_PANEL_HEIGHT`].
     pub fn effective_row_height(&self) -> f32 {
-        let budget = Self::MAX_PANEL_HEIGHT - 26.0 - PIANO_RULER_HEIGHT - self.velocity_height;
-        self.row_height
-            .clamp(6.0, 28.0)
-            .min((budget / self.row_count().max(1) as f32).max(6.0))
+        let vel = if self.velocity_height.is_finite() {
+            self.velocity_height
+        } else {
+            PIANO_VELOCITY_HEIGHT
+        };
+        let budget = Self::MAX_PANEL_HEIGHT - 26.0 - PIANO_RULER_HEIGHT - vel;
+        (if self.row_height.is_finite() {
+            self.row_height
+        } else {
+            11.0
+        })
+        .clamp(6.0, 28.0)
+        .min((budget / self.row_count().max(1) as f32).max(6.0))
     }
 
     /// Total height [`show_piano_roll`] will allocate (toolbar +
@@ -476,8 +504,8 @@ impl PianoRollState {
         if notes.is_empty() {
             return;
         }
-        let lo = notes.iter().map(|n| n.pitch).min().unwrap_or(60) as i32;
-        let hi = notes.iter().map(|n| n.pitch).max().unwrap_or(60) as i32;
+        let lo = notes.iter().map(|n| n.pitch.min(127)).min().unwrap_or(60) as i32;
+        let hi = notes.iter().map(|n| n.pitch.min(127)).max().unwrap_or(60) as i32;
         let rows = (hi - lo + 5).clamp(12, 64);
         self.centre_range(((lo + hi) / 2).clamp(0, 127) as u8, rows as u8);
         // centre_range may shift at the edges; guarantee visibility.
@@ -544,9 +572,36 @@ impl PianoRollState {
         if self.high_pitch < self.low_pitch {
             std::mem::swap(&mut self.low_pitch, &mut self.high_pitch);
         }
+        self.high_pitch = self.high_pitch.min(127);
+        self.low_pitch = self.low_pitch.min(self.high_pitch);
+        if !self.row_height.is_finite() {
+            self.row_height = 11.0;
+        }
+        if !self.velocity_height.is_finite() {
+            self.velocity_height = PIANO_VELOCITY_HEIGHT;
+        }
         self.row_height = self.effective_row_height();
-        self.px_per_beat = self.px_per_beat.clamp(4.0, 400.0);
-        self.scroll_beat = self.scroll_beat.clamp(0.0, total_beats.max(0.0));
+        self.px_per_beat = if self.px_per_beat.is_finite() {
+            self.px_per_beat.clamp(4.0, 400.0)
+        } else {
+            48.0
+        };
+        let total = finite_beat(total_beats, 0.0);
+        self.scroll_beat = finite_beat(self.scroll_beat, 0.0).clamp(0.0, total);
+        self.note_length = if self.note_length.is_finite() {
+            self.note_length.clamp(0.05, 16.0)
+        } else {
+            0.5
+        };
+        self.velocity = self.velocity.clamp(1, 127);
+        if let Some(snap) = self.snap_choice {
+            if !snap.is_finite() || snap < 0.0 {
+                self.snap_choice = None;
+            }
+        }
+        if !self.snap_beats.is_finite() || self.snap_beats < 0.0 {
+            self.snap_beats = 0.0;
+        }
     }
 
     /// X coordinate of a beat inside the grid rect.
@@ -566,8 +621,20 @@ impl PianoRollState {
 
     /// Pitch whose row contains y (clamped to the visible range).
     pub fn pitch_at_y(&self, y: f32, grid: egui::Rect) -> u8 {
-        let row = ((y - grid.top()) / self.row_height).floor() as i32;
-        (self.high_pitch as i32 - row).clamp(self.low_pitch as i32, self.high_pitch as i32) as u8
+        let (lo, hi) = (
+            self.low_pitch.min(self.high_pitch) as i32,
+            self.low_pitch.max(self.high_pitch).min(127) as i32,
+        );
+        let row_h = if self.row_height.is_finite() && self.row_height > 0.0 {
+            self.row_height
+        } else {
+            11.0
+        };
+        if !y.is_finite() {
+            return hi as u8;
+        }
+        let row = ((y - grid.top()) / row_h).floor() as i32;
+        (hi - row).clamp(lo, hi) as u8
     }
 
     /// Screen rectangle of a note.
@@ -629,8 +696,22 @@ pub fn show_piano_roll(
     notes: &mut Vec<PianoNote>,
     total_beats: f32,
 ) -> Option<PianoAction> {
+    // A zero/negative/NaN project length must not reach the
+    // clamp(0.0, total_beats) calls below (min > max panics).
+    let total_beats = finite_beat(total_beats, 0.0);
     state.sync_range_for_notes(notes);
     state.clamp_view(total_beats);
+    // Undo/delete-all while a drag is in flight can shrink or
+    // replace the note list under a stored index; drop stale
+    // gesture targets instead of moving a different note.
+    if state.drag.is_some_and(|(i, ..)| i >= notes.len()) {
+        state.drag = None;
+        state.gesture_undo_reported = false;
+    }
+    if state.velocity_drag.is_some_and(|i| i >= notes.len()) {
+        state.velocity_drag = None;
+        state.gesture_undo_reported = false;
+    }
     if let Some(sel) = state.selected {
         if sel >= notes.len() {
             state.selected = None;
@@ -960,7 +1041,7 @@ pub fn show_piano_roll(
                                     state.beat_at_x(pos.x, layout.grid),
                                     state.effective_snap(),
                                 );
-                                note.length = (end - note.beat).clamp(0.05, total_beats);
+                                note.length = (end - note.beat).clamp(0.05, total_beats.max(0.05));
                                 let note = *note;
                                 action = Some(
                                     state.gesture_action(PianoAction::NoteResized { index, note }),
@@ -1509,7 +1590,7 @@ impl StepRecordState {
     /// Start a session at `current_beat` (e.g. the edit cursor).
     pub fn new(current_beat: f32) -> Self {
         Self {
-            current_beat: current_beat.max(0.0),
+            current_beat: finite_beat(current_beat, 0.0),
             ..Self::default()
         }
     }
@@ -1526,7 +1607,7 @@ impl StepRecordState {
         self.pitch = pitch.min(127);
         self.velocity = velocity.clamp(1, 127);
         let note = PianoNote {
-            beat: self.current_beat.max(0.0),
+            beat: finite_beat(self.current_beat, 0.0),
             pitch: self.pitch,
             velocity: self.velocity,
             length: self.duration.beats(),
@@ -1543,7 +1624,10 @@ impl StepRecordState {
         self.confirm_discard = false;
         self.confirm_clear = false;
         if self.auto_advance {
-            self.current_beat += self.step_size.beats();
+            self.current_beat = finite_beat(
+                finite_beat(self.current_beat, 0.0) + self.step_size.beats(),
+                0.0,
+            );
         }
         note
     }
@@ -1552,16 +1636,19 @@ impl StepRecordState {
     /// advances (that is its purpose), regardless of auto-advance.
     /// Returns `(beat, length)` of the rest.
     pub fn insert_rest(&mut self) -> (f32, f32) {
-        let beat = self.current_beat.max(0.0);
+        let beat = finite_beat(self.current_beat, 0.0);
         let length = self.step_size.beats();
-        self.current_beat = beat + length;
+        self.current_beat = finite_beat(beat + length, beat);
         (beat, length)
     }
 
     /// Move the insert position by whole steps (negative = back),
     /// clamped at beat 0.
     pub fn step_by(&mut self, steps: i32) {
-        self.current_beat = (self.current_beat + steps as f32 * self.step_size.beats()).max(0.0);
+        self.current_beat = finite_beat(
+            finite_beat(self.current_beat, 0.0) + steps as f32 * self.step_size.beats(),
+            0.0,
+        );
     }
 
     /// Remove the most recent entry and return the position to its
@@ -2385,5 +2472,74 @@ mod tests {
         state.off_velocity = 7;
         let note = state.midi_note_input(62, 90).unwrap();
         assert_eq!((note.channel, note.off_velocity), (3, 7));
+    }
+
+    #[test]
+    fn adversarial_extremes_do_not_panic_or_stick() {
+        // Huge / non-finite positions format without overflow.
+        let _ = format_mbt(1e30, 4);
+        assert_eq!(format_mbt(f32::NAN, 0), "1.1.000");
+        assert_eq!(snap_beat(f32::NAN, 0.25), 0.0);
+        assert_eq!(snap_beat(1e30, 1e-30), 1e30);
+        // Reversed pitch range + zero row height: no clamp panic.
+        let mut state = PianoRollState {
+            low_pitch: 90,
+            high_pitch: 30,
+            row_height: 0.0,
+            px_per_beat: f32::NAN,
+            scroll_beat: f32::INFINITY,
+            note_length: f32::NAN,
+            ..Default::default()
+        };
+        let grid = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        assert!((30..=90).contains(&state.pitch_at_y(10.0, grid)));
+        // Synthetic frames: zero-length project, delete-everything
+        // under a stale drag, drag far outside the window.
+        let ctx = egui::Context::default();
+        let mut notes = vec![PianoNote::new(0.0, 60)];
+        state.drag = Some((99, false, 0.0));
+        state.velocity_drag = Some(99);
+        state.selected = Some(99);
+        for total in [0.0, -5.0, f32::NAN, f32::INFINITY] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(900.0, 600.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(-5000.0, 9000.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(-5000.0, 9000.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(-5000.0, 9000.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let _ = show_piano_roll(ui, &mut state, &mut notes, total);
+                });
+            });
+            assert!(state.px_per_beat.is_finite() && state.scroll_beat.is_finite());
+            assert!(state.drag.is_none() && state.velocity_drag.is_none());
+        }
+        notes.clear();
+        state.fit_to_notes(&notes); // delete everything: no-op
+                                    // Step recorder at non-finite positions stays finite.
+        let mut step = StepRecordState::new(f32::INFINITY);
+        assert!(step.current_beat.is_finite());
+        step.current_beat = f32::NAN;
+        let note = step.insert_note();
+        assert!(note.beat.is_finite() && step.current_beat.is_finite());
+        step.step_by(i32::MAX);
+        assert!(step.current_beat.is_finite());
     }
 }

@@ -12,6 +12,18 @@ use crate::devices::{choose_config, find_output_device, AudioSettings};
 use crate::fx::{FxParams, FxState};
 use crate::fx2::{Fx2Params, Fx2State};
 use crate::fx3::{Fx3Params, Fx3State};
+use crate::{clamp_finite, clean_sample, sanitize_sample_rate};
+
+/// Cap on per-track latency-compensation delay (~24 s at 44.1 kHz): a
+/// plug-in reporting u32::MAX latency must not size a delay line.
+pub(crate) const MAX_DELAY_FRAMES: usize = 1 << 20;
+
+fn sanitize_gain(gain: f32) -> f32 {
+    clamp_finite(gain, 0.0, -16.0, 16.0)
+}
+fn sanitize_send(level: f32) -> f32 {
+    clamp_finite(level, 0.0, -4.0, 4.0)
+}
 
 /// Shared peak accumulator for per-track and per-bus meters.
 pub type MeterSink = Arc<Mutex<Vec<(f32, f32)>>>;
@@ -107,7 +119,11 @@ impl PitchShiftState {
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        if sample_rate == self.sample_rate || sample_rate == 0 {
+        if sample_rate == 0 {
+            return;
+        }
+        let sample_rate = sanitize_sample_rate(sample_rate);
+        if sample_rate == self.sample_rate {
             return;
         }
         let semitones = self.semitones;
@@ -136,6 +152,7 @@ impl PitchShiftState {
 
     /// Shift one stereo frame.
     pub fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let (l, r) = (clean_sample(l), clean_sample(r));
         let capacity = self.history.len() / 2;
         self.history[self.write_idx * 2] = l;
         self.history[self.write_idx * 2 + 1] = r;
@@ -364,6 +381,7 @@ fn frame_to_beat_calc(sr: f64, project_bpm: f64, markers: &[(f64, f64)], frame: 
 
 impl BlockMixer {
     pub fn new(sample_rate: u32) -> Self {
+        let sample_rate = sanitize_sample_rate(sample_rate);
         Self {
             tracks: Vec::new(),
             buses: Vec::new(),
@@ -408,6 +426,7 @@ impl BlockMixer {
     }
 
     pub fn add_track(&mut self, track: MixTrack) -> usize {
+        self.sync_state_vecs();
         self.states
             .push(FxChainState::new(self.sample_rate, track.fx));
         self.conv_states.push(ConvState::new(
@@ -427,6 +446,7 @@ impl BlockMixer {
     /// Add a named bus track; returns its index for
     /// [`MixTrack::bus_sends`].
     pub fn add_bus(&mut self, name: impl Into<String>, fx: ChainParams, gain: f32) -> usize {
+        self.sync_state_vecs();
         self.bus_states
             .push(FxChainState::new(self.sample_rate, fx));
         self.bus_bufs.push(Vec::new());
@@ -436,7 +456,11 @@ impl BlockMixer {
 
     /// Rebuild all FX state at a new sample rate (device rate adaptation).
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        if sample_rate == self.sample_rate || sample_rate == 0 {
+        if sample_rate == 0 {
+            return;
+        }
+        let sample_rate = sanitize_sample_rate(sample_rate);
+        if sample_rate == self.sample_rate {
             return;
         }
         self.sample_rate = sample_rate;
@@ -505,10 +529,16 @@ impl BlockMixer {
 
     fn valid_project_bpm(&self) -> f64 {
         if self.project_bpm.is_finite() && self.project_bpm > 0.0 {
-            self.project_bpm
+            self.project_bpm.clamp(1.0, 1_000.0)
         } else {
             120.0
         }
+    }
+
+    /// Effective rate for musical math even if the pub field was
+    /// poked directly after construction.
+    fn effective_sample_rate(&self) -> u32 {
+        sanitize_sample_rate(self.sample_rate)
     }
 
     /// Sorted, sanitised tempo markers (later duplicate beat wins).
@@ -518,6 +548,7 @@ impl BlockMixer {
             .iter()
             .copied()
             .filter(|(beat, bpm)| beat.is_finite() && bpm.is_finite() && *bpm > 0.0)
+            .map(|(beat, bpm)| (beat, bpm.clamp(1.0, 1_000.0)))
             .collect();
         markers.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         markers.dedup_by(|later, earlier| {
@@ -539,7 +570,7 @@ impl BlockMixer {
 
     fn frame_to_beat_with(&self, markers: &[(f64, f64)], frame: usize) -> f64 {
         frame_to_beat_calc(
-            self.sample_rate as f64,
+            self.effective_sample_rate() as f64,
             self.valid_project_bpm(),
             markers,
             frame,
@@ -549,7 +580,10 @@ impl BlockMixer {
     /// Beat position -> timeline frame (fractional; round as needed).
     /// Inverse of [`frame_to_beat`](Self::frame_to_beat).
     pub fn beat_to_frame(&self, beat: f64) -> f64 {
-        let sr = self.sample_rate as f64;
+        if !beat.is_finite() {
+            return 0.0;
+        }
+        let sr = self.effective_sample_rate() as f64;
         let markers = self.sorted_markers();
         let mut cur_beat = 0.0f64;
         let mut cursor = 0.0f64;
@@ -560,13 +594,13 @@ impl BlockMixer {
                 continue;
             }
             if beat < marker_beat {
-                return cursor + (beat - cur_beat) * sr * 60.0 / bpm;
+                return (cursor + (beat - cur_beat) * sr * 60.0 / bpm).clamp(-f64::MAX, f64::MAX);
             }
             cursor += (marker_beat - cur_beat) * sr * 60.0 / bpm;
             cur_beat = marker_beat;
             bpm = marker_bpm;
         }
-        cursor + (beat - cur_beat) * sr * 60.0 / bpm
+        (cursor + (beat - cur_beat) * sr * 60.0 / bpm).clamp(-f64::MAX, f64::MAX)
     }
 
     /// Tempo in effect at a beat position.
@@ -599,11 +633,11 @@ impl BlockMixer {
             self.frame_to_beat_with(markers, mapped_frame)
         } else {
             let bpm = if fallback_bpm.is_finite() && fallback_bpm > 0.0 {
-                fallback_bpm
+                fallback_bpm.clamp(1.0, 1_000.0)
             } else {
                 self.valid_project_bpm()
             };
-            mapped_frame as f64 * bpm / (self.sample_rate as f64 * 60.0)
+            mapped_frame as f64 * bpm / (self.effective_sample_rate() as f64 * 60.0)
         }
     }
 
@@ -613,6 +647,7 @@ impl BlockMixer {
             .iter()
             .copied()
             .filter(|(b, s)| b.is_finite() && s.is_finite())
+            .map(|(b, s)| (b, s.clamp(-36.0, 36.0)))
             .collect();
         points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         points
@@ -641,6 +676,20 @@ impl BlockMixer {
     }
 
     fn sync_state_vecs(&mut self) {
+        // Deleting tracks/buses (directly, via the pub vecs) must drop
+        // their DSP state too, or the next track added inherits a
+        // stale (possibly NaN-poisoned) FX chain by position.
+        let n = self.tracks.len();
+        self.states.truncate(n);
+        self.conv_states.truncate(n);
+        self.sidechain_envs.truncate(n);
+        self.delay_lines.truncate(n);
+        self.delay_idx.truncate(n);
+        self.track_bufs.truncate(n);
+        self.duck_bufs.truncate(n);
+        let b = self.buses.len();
+        self.bus_states.truncate(b);
+        self.bus_bufs.truncate(b);
         // Keep state vecs in sync if caller pushed tracks/buses directly.
         while self.states.len() < self.tracks.len() {
             let i = self.states.len();
@@ -688,24 +737,24 @@ impl BlockMixer {
         let any_solo = self.tracks.iter().any(|t| t.solo && !t.mute);
         let markers = self.sorted_markers();
         let has_markers = !markers.is_empty();
-        let sr = self.sample_rate as f64;
+        let sr = self.effective_sample_rate() as f64;
         let project_bpm = self.valid_project_bpm();
 
         // 1. Render every track into its own buffer (post gain/pan,
         //    post FX, post convolution), before any ducking/summing.
         for (i, track) in self.tracks.iter_mut().enumerate() {
             let audible = !track.mute && (!any_solo || track.solo);
-            let pan = track.pan.clamp(-1.0, 1.0);
-            let gl = track.gain * ((1.0 - pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
-            let gr = track.gain * ((1.0 + pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
+            let pan = clamp_finite(track.pan, 0.0, -1.0, 1.0);
+            let gain = sanitize_gain(track.gain);
+            let gl = gain * ((1.0 - pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
+            let gr = gain * ((1.0 + pan) / 2.0).sqrt() * std::f32::consts::SQRT_2;
             let src_frames = track.source.len() / 2;
             let loop_region = self.loop_region;
             for f in 0..frames {
+                let timeline = start_frame.saturating_add(f);
                 let mapped = match loop_region {
-                    Some((ls, le)) if le > ls && start_frame + f >= ls => {
-                        ls + (start_frame + f - ls) % (le - ls)
-                    }
-                    _ => start_frame + f,
+                    Some((ls, le)) if le > ls && timeline >= ls => ls + (timeline - ls) % (le - ls),
+                    _ => timeline,
                 };
                 let (l, r) = if !audible || src_frames == 0 {
                     (0.0, 0.0)
@@ -725,17 +774,18 @@ impl BlockMixer {
                         let frac = (pos - i0 as f64) as f32;
                         let i1 = (i0 + 1).min(src_frames - 1);
                         (
-                            (track.source[i0 * 2] * (1.0 - frac) + track.source[i1 * 2] * frac)
+                            (clean_sample(track.source[i0 * 2]) * (1.0 - frac)
+                                + clean_sample(track.source[i1 * 2]) * frac)
                                 * gl,
-                            (track.source[i0 * 2 + 1] * (1.0 - frac)
-                                + track.source[i1 * 2 + 1] * frac)
+                            (clean_sample(track.source[i0 * 2 + 1]) * (1.0 - frac)
+                                + clean_sample(track.source[i1 * 2 + 1]) * frac)
                                 * gr,
                         )
                     }
                 } else if mapped < src_frames {
                     (
-                        track.source[mapped * 2] * gl,
-                        track.source[mapped * 2 + 1] * gr,
+                        clean_sample(track.source[mapped * 2]) * gl,
+                        clean_sample(track.source[mapped * 2 + 1]) * gr,
                     )
                 } else {
                     (0.0, 0.0)
@@ -750,9 +800,14 @@ impl BlockMixer {
             self.conv_states[i].process(&mut self.track_bufs[i]);
             if let Some(insert) = track.insert.as_mut() {
                 insert(&mut self.track_bufs[i]);
+                // A plug-in emitting NaN/inf must not poison the bus,
+                // sidechain envelope or meters downstream.
+                for sample in &mut self.track_bufs[i] {
+                    *sample = clean_sample(*sample);
+                }
             }
             // Latency compensation delay line (post-insert).
-            let delay = track.delay_frames;
+            let delay = track.delay_frames.min(MAX_DELAY_FRAMES);
             if delay > 0 {
                 let cap = delay * 2;
                 if self.delay_lines[i].len() != cap {
@@ -779,27 +834,27 @@ impl BlockMixer {
         // 2. Sidechain ducking. Gains are computed for every track
         //    first, from pre-duck source buffers, so chains
         //    (A ducks B ducks C) don't depend on track order.
-        let attack = 1.0 - (-1.0 / (0.001 * self.sample_rate as f32)).exp();
-        let release = 1.0 - (-1.0 / (0.100 * self.sample_rate as f32)).exp();
+        let attack = 1.0 - (-1.0 / (0.001 * self.effective_sample_rate() as f32)).exp();
+        let release = 1.0 - (-1.0 / (0.100 * self.effective_sample_rate() as f32)).exp();
         for i in 0..self.tracks.len() {
             let (source, amount) = (
                 self.tracks[i].sidechain_from,
-                self.tracks[i].sidechain_amount.clamp(0.0, 1.0),
+                clamp_finite(self.tracks[i].sidechain_amount, 0.0, 0.0, 1.0),
             );
             let source = source.filter(|&s| s < self.tracks.len() && amount > 0.0);
             match source {
                 None => {
-                    self.sidechain_envs[i] *= 1.0 - release;
+                    self.sidechain_envs[i] = clean_sample(self.sidechain_envs[i] * (1.0 - release));
                     self.duck_bufs[i].fill(1.0);
                 }
                 Some(source) => {
-                    let mut env = self.sidechain_envs[i];
+                    let mut env = clean_sample(self.sidechain_envs[i]);
                     for f in 0..frames {
                         let level = self.track_bufs[source][f * 2]
                             .abs()
                             .max(self.track_bufs[source][f * 2 + 1].abs());
                         let coeff = if level > env { attack } else { release };
-                        env += (level - env) * coeff;
+                        env = clean_sample(env + (clean_sample(level) - env) * coeff);
                         self.duck_bufs[i][f] = 1.0 - amount * env.clamp(0.0, 1.0);
                     }
                     self.sidechain_envs[i] = env;
@@ -807,7 +862,9 @@ impl BlockMixer {
             }
         }
         for i in 0..self.tracks.len() {
-            if self.tracks[i].sidechain_from.is_some() && self.tracks[i].sidechain_amount > 0.0 {
+            if self.tracks[i].sidechain_from.is_some()
+                && clamp_finite(self.tracks[i].sidechain_amount, 0.0, 0.0, 1.0) > 0.0
+            {
                 for f in 0..frames {
                     let duck = self.duck_bufs[i][f];
                     self.track_bufs[i][f * 2] *= duck;
@@ -832,11 +889,13 @@ impl BlockMixer {
                 peak_r = peak_r.max(r.abs());
                 out[f * 2] += l;
                 out[f * 2 + 1] += r;
-                if track.bus_send != 0.0 {
-                    self.bus_buf[f * 2] += l * track.bus_send;
-                    self.bus_buf[f * 2 + 1] += r * track.bus_send;
+                let bus_send = sanitize_send(track.bus_send);
+                if bus_send != 0.0 {
+                    self.bus_buf[f * 2] += l * bus_send;
+                    self.bus_buf[f * 2 + 1] += r * bus_send;
                 }
                 for &(bus_idx, level) in &track.bus_sends {
+                    let level = sanitize_send(level);
                     if level != 0.0 {
                         if let Some(buf) = self.bus_bufs.get_mut(bus_idx) {
                             buf[f * 2] += l * level;
@@ -854,12 +913,13 @@ impl BlockMixer {
         for (i, bus) in self.buses.iter().enumerate() {
             self.bus_states[i].set_params(bus.fx);
             self.bus_states[i].process(&mut self.bus_bufs[i]);
-            if !bus.mute && bus.gain != 0.0 {
+            let bus_gain = sanitize_gain(bus.gain);
+            if !bus.mute && bus_gain != 0.0 {
                 let mut peak_l = 0.0f32;
                 let mut peak_r = 0.0f32;
                 for f in 0..frames {
-                    let l = self.bus_bufs[i][f * 2] * bus.gain;
-                    let r = self.bus_bufs[i][f * 2 + 1] * bus.gain;
+                    let l = clean_sample(self.bus_bufs[i][f * 2]) * bus_gain;
+                    let r = clean_sample(self.bus_bufs[i][f * 2 + 1]) * bus_gain;
                     peak_l = peak_l.max(l.abs());
                     peak_r = peak_r.max(r.abs());
                     out[f * 2] += l;
@@ -890,20 +950,23 @@ impl BlockMixer {
 
         // 5. Shared reverb bus (processed every block for tails).
         self.bus.process(&mut self.bus_buf);
+        let bus_return = sanitize_send(self.bus_return);
         for (o, b) in out.iter_mut().zip(self.bus_buf.iter()) {
-            *o += b * self.bus_return;
+            *o += clean_sample(*b) * bus_return;
         }
 
         // 6. Metronome click, triggered statefully at beat boundaries.
         if self.metronome {
-            let click_len = ((self.sample_rate as f32 * 0.03) as usize).max(1);
+            let click_len = ((self.effective_sample_rate() as f32 * 0.03) as usize).max(1);
             for f in 0..frames {
                 // Clicks delayed by the compensated insert latency so
                 // they align with the (delayed) tracks.
                 let mapped = self
-                    .map_frame(start_frame + f)
+                    .map_frame(start_frame.saturating_add(f))
                     .saturating_sub(self.latency_frames);
-                let beat = self.musical_beat_with(&markers, mapped, self.bpm);
+                let beat = self
+                    .musical_beat_with(&markers, mapped, self.bpm)
+                    .clamp(-4.0e15, 4.0e15);
                 let floor = beat.floor() as i64;
                 let contiguous = self.metro_last_frame == Some(mapped.wrapping_sub(1));
                 let trigger = if contiguous {
@@ -914,7 +977,11 @@ impl BlockMixer {
                     // hair before one, from float rounding).
                     let frac = beat - floor as f64;
                     let eff_bpm = if markers.is_empty() {
-                        self.bpm
+                        if self.bpm.is_finite() && self.bpm > 0.0 {
+                            self.bpm.clamp(1.0, 1_000.0)
+                        } else {
+                            self.valid_project_bpm()
+                        }
                     } else {
                         self.bpm_at_beat_with(&markers, beat)
                     };
@@ -933,7 +1000,7 @@ impl BlockMixer {
                 self.metro_last_beat_floor = floor;
                 if self.metro_click_remaining > 0 {
                     let elapsed = self.metro_click_total - self.metro_click_remaining;
-                    let t = elapsed as f32 / self.sample_rate as f32;
+                    let t = elapsed as f32 / self.effective_sample_rate() as f32;
                     let env = (-t * 90.0).exp();
                     let click = (std::f32::consts::TAU * self.metro_click_freq * t).sin()
                         * env
@@ -949,8 +1016,9 @@ impl BlockMixer {
         }
 
         // 7. Master soft clip + gain.
+        let master_gain = sanitize_gain(self.master_gain);
         for sample in out.iter_mut() {
-            *sample = sample.tanh() * self.master_gain;
+            *sample = clean_sample(*sample).tanh() * master_gain;
         }
 
         // 8. Key-envelope pitch shift on the master.
@@ -958,7 +1026,7 @@ impl BlockMixer {
         let key_active = key_points.iter().any(|(_, s)| s.abs() > 0.001);
         if key_active {
             for f in 0..frames {
-                let mapped = self.map_frame(start_frame + f);
+                let mapped = self.map_frame(start_frame.saturating_add(f));
                 let beat = self.musical_beat_with(&markers, mapped, project_bpm);
                 self.pitch
                     .set_semitones(Self::key_semitones_at(&key_points, beat));
@@ -971,7 +1039,7 @@ impl BlockMixer {
         // 9. Punch gate last, so pitch/FX tails can't leak outside.
         if let Some((punch_start, punch_end)) = self.punch_region {
             for f in 0..frames {
-                let mapped = self.map_frame(start_frame + f);
+                let mapped = self.map_frame(start_frame.saturating_add(f));
                 if mapped < punch_start || mapped >= punch_end {
                     out[f * 2] = 0.0;
                     out[f * 2 + 1] = 0.0;
@@ -1039,7 +1107,7 @@ impl BlockMixer {
     /// every track delayed by `max - own`, metronome by `max`.
     /// Returns the max latency.
     pub fn apply_latency_compensation(&mut self) -> usize {
-        let max = self.max_insert_latency();
+        let max = self.max_insert_latency().min(MAX_DELAY_FRAMES);
         for track in &mut self.tracks {
             track.delay_frames = max.saturating_sub(track.insert_latency_frames);
         }
@@ -1084,7 +1152,7 @@ impl SnapshotMixer {
         }
     }
     pub fn set_fade_frames(&mut self, frames: usize) {
-        self.fade_frames = frames;
+        self.fade_frames = frames.min(MAX_DELAY_FRAMES);
     }
     pub fn frame(&self) -> usize {
         self.frame
@@ -1132,7 +1200,7 @@ impl SnapshotMixer {
                 self.fading = None;
             }
         }
-        self.frame += frames;
+        self.frame = self.frame.saturating_add(frames);
     }
 }
 
@@ -1204,7 +1272,7 @@ impl RingDrainer {
     /// Fill interleaved output with `channels` per frame from stereo ring.
     pub fn drain_into(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
-        let gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
+        let gain = sanitize_gain(f32::from_bits(self.gain.load(Ordering::Relaxed)));
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
         let mut underruns = 0usize;
@@ -1214,7 +1282,7 @@ impl RingDrainer {
             let r = self.consumer.pop().ok();
             match (l, r) {
                 (Some(l), Some(r)) => {
-                    let (l, r) = (l * gain, r * gain);
+                    let (l, r) = (clean_sample(l) * gain, clean_sample(r) * gain);
                     peak_l = peak_l.max(l.abs());
                     peak_r = peak_r.max(r.abs());
                     for (c, s) in chunk.iter_mut().enumerate() {
@@ -1283,7 +1351,8 @@ impl StreamingPlayer {
             find_output_device(settings).ok_or_else(|| "no audio output device".to_string())?;
         let (config, channels, sample_rate) = choose_config(&device, settings, false)?;
 
-        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(ring_frames.max(1024) * 2);
+        let ring_frames = ring_frames.clamp(1024, 1 << 20);
+        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(ring_frames * 2);
         let mut drainer = RingDrainer::new(consumer);
         let underruns = drainer.underrun_frames.clone();
         let position = drainer.position_frames.clone();
@@ -1344,7 +1413,7 @@ impl StreamingPlayer {
             let mut frame = start_frame;
             move |out: &mut [f32]| {
                 mixer.process_block(out, frame);
-                frame += out.len() / 2;
+                frame = frame.saturating_add(out.len() / 2);
             }
         })
     }
@@ -1373,7 +1442,7 @@ impl StreamingPlayer {
             let mut frame = start_frame;
             move |out: &mut [f32]| {
                 mixer.process_block(out, frame);
-                frame += out.len() / 2;
+                frame = frame.saturating_add(out.len() / 2);
             }
         })
     }
@@ -1384,7 +1453,8 @@ impl StreamingPlayer {
     }
     /// Live output gain applied in the device callback.
     pub fn set_gain(&self, gain: f32) {
-        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+        self.gain
+            .store(sanitize_gain(gain).to_bits(), Ordering::Relaxed);
     }
     pub fn gain(&self) -> f32 {
         f32::from_bits(self.gain.load(Ordering::Relaxed))

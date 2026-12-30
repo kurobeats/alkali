@@ -252,12 +252,14 @@ pub(crate) fn choose_config(
     let mut config = supported.config();
     if let Some(frames) = settings.buffer_frames.filter(|&f| f > 0) {
         if let cpal::SupportedBufferSize::Range { min, max } = supported.buffer_size() {
-            config.buffer_size = cpal::BufferSize::Fixed(frames.clamp(*min, *max));
+            if min <= max {
+                config.buffer_size = cpal::BufferSize::Fixed(frames.clamp(*min, *max));
+            }
         }
         // Unknown range: leave the backend default rather than risk a
         // stream-build failure for an unverifiable request.
     }
-    Ok((config, channels.max(1), sample_rate))
+    Ok((config, channels.max(1), sample_rate.max(1)))
 }
 
 #[cfg(test)]

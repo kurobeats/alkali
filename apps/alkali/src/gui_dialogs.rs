@@ -300,6 +300,12 @@ pub(crate) fn dialog_button(ui: &mut Ui, label: &str) -> egui::Response {
 /// [`dialog_button`] with an enabled flag (disabled buttons keep the
 /// grey face and grey text, e.g. Apply / Start in the captures).
 pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> egui::Response {
+    dialog_button_sized(ui, enabled, label, 75.0)
+}
+
+/// [`dialog_button_enabled`] with a caller-chosen minimum width,
+/// so button rows can shrink instead of overflowing a tiny window.
+fn dialog_button_sized(ui: &mut Ui, enabled: bool, label: &str, min_w: f32) -> egui::Response {
     // Classic push-button, custom-painted: raised bevel normally,
     // sunken bevel + label shifted 1px while the mouse is down,
     // flat grey and never indented when disabled.
@@ -308,7 +314,19 @@ pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> 
         .layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), text())
         .size()
         .x;
-    let size = egui::vec2((text_w + 16.0).max(75.0), 23.0);
+    let min_w = if min_w.is_finite() {
+        min_w.clamp(24.0, 75.0)
+    } else {
+        75.0
+    };
+    let size = egui::vec2(
+        if min_w >= 75.0 {
+            (text_w + 16.0).max(min_w)
+        } else {
+            min_w
+        },
+        23.0,
+    );
     let (rect, resp) = ui.allocate_exact_size(
         size,
         if enabled {
@@ -346,16 +364,40 @@ pub(crate) fn dialog_button_enabled(ui: &mut Ui, enabled: bool, label: &str) -> 
 /// Returns the index clicked this frame, if any.
 pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
     let mut clicked = None;
+    // Shrink padding, then font, when the strip would overflow a
+    // narrow window: the last tabs must stay reachable instead of
+    // running off the right edge (8 prefs tabs in a 320px window).
+    let avail = ui.available_width();
+    let measure = |ui: &Ui, size: f32| -> Vec<f32> {
+        labels
+            .iter()
+            .map(|label| {
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), egui::FontId::proportional(size), text())
+                    .size()
+                    .x
+            })
+            .collect()
+    };
+    let mut font_size = 11.0f32;
+    let mut pad = 14.0f32;
+    let mut widths = measure(ui, font_size);
+    let total = |widths: &[f32], pad: f32| widths.iter().sum::<f32>() + pad * widths.len() as f32;
+    if avail.is_finite() && total(&widths, pad) > avail && !labels.is_empty() {
+        pad = 4.0;
+        if total(&widths, pad) > avail {
+            let scale =
+                ((avail - pad * labels.len() as f32) / widths.iter().sum::<f32>()).clamp(0.55, 1.0);
+            font_size = (11.0 * scale).max(7.0);
+            widths = measure(ui, font_size);
+        }
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for (i, label) in labels.iter().enumerate() {
             let active = i == selected;
-            let text_w = ui
-                .painter()
-                .layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), text())
-                .size()
-                .x;
-            let size = egui::vec2(text_w + 14.0, if active { 22.0 } else { 20.0 });
+            let text_w = widths[i];
+            let size = egui::vec2(text_w + pad, if active { 22.0 } else { 20.0 });
             let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
             // Inactive tabs sit 2px lower so the active tab stands proud.
             let rect = if active {
@@ -395,7 +437,7 @@ pub(crate) fn dialog_tab_bar(ui: &mut Ui, labels: &[&str], selected: usize) -> O
                     ),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(font_size),
                 text(),
             );
             if resp.clicked() {
@@ -428,7 +470,11 @@ pub(crate) fn dialog_title_bar(
     show_help: bool,
 ) -> Option<DialogTitleAction> {
     let mut action = None;
-    let width = ui.available_width();
+    let width = if ui.available_width().is_finite() {
+        ui.available_width().max(0.0)
+    } else {
+        0.0
+    };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, palette().face_raised);
@@ -445,12 +491,13 @@ pub(crate) fn dialog_title_bar(
         ("\u{00d7}", DialogTitleAction::Close, "Close"),
         ("?", DialogTitleAction::Help, "Help"),
     ] {
-        if act == DialogTitleAction::Help && !show_help {
+        if act == DialogTitleAction::Help && (!show_help || width < 64.0) {
+            // In a tiny window the close button wins the space.
             continue;
         }
         let btn = egui::Rect::from_min_size(
-            egui::pos2(right - 20.0, rect.top() + 1.0),
-            egui::vec2(18.0, 18.0),
+            egui::pos2((right - 20.0).max(rect.left()), rect.top() + 1.0),
+            egui::vec2(18.0_f32.min(width), 18.0),
         );
         right -= 22.0;
         let resp = ui
@@ -497,7 +544,11 @@ pub(crate) fn tabbed_page<R>(
     ui.add_space(-3.0);
     let page_w = ui.available_width();
     let inner = sunken_group(ui, |ui| {
-        ui.set_min_width((page_w - 18.0).max(120.0));
+        ui.set_min_width(
+            (page_w - 18.0)
+                .clamp(40.0, 120.0)
+                .max((page_w - 18.0).min(120.0)),
+        );
         add_contents(ui)
     })
     .inner;
@@ -598,6 +649,12 @@ fn bottom_right_buttons_enabled<const N: usize>(
     enabled: [bool; N],
 ) -> [bool; N] {
     let mut clicked = [false; N];
+    let avail = ui.available_width();
+    let min_w = if avail.is_finite() && N > 0 {
+        ((avail - 6.0 * (N - 1) as f32) / N as f32).clamp(24.0, 75.0)
+    } else {
+        75.0
+    };
     // Fixed-height row: a bare right-to-left centred layout would
     // centre the buttons in *all* remaining height, which in a
     // resizable dialog feeds back and grows the window each frame.
@@ -607,7 +664,7 @@ fn bottom_right_buttons_enabled<const N: usize>(
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for i in (0..N).rev() {
-                if dialog_button_enabled(ui, enabled[i], labels[i]).clicked() {
+                if dialog_button_sized(ui, enabled[i], labels[i], min_w).clicked() {
                     clicked[i] = true;
                 }
             }
@@ -618,12 +675,33 @@ fn bottom_right_buttons_enabled<const N: usize>(
 
 /// Single-line text field of the given width, in the field colour.
 pub(crate) fn text_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
+    // Bound width and pasted length: a multi-megabyte paste into a
+    // filename/folder field otherwise stalls layout every frame.
+    let width = if width.is_finite() {
+        width.clamp(40.0, 2000.0)
+    } else {
+        120.0
+    };
     ui.add(
         egui::TextEdit::singleline(text)
             .desired_width(width)
             .min_size(egui::vec2(width, 21.0))
+            .char_limit(4096)
             .background_color(field()),
     )
+}
+
+/// Display-truncate a stored value for a combo's selected text, so
+/// a corrupt multi-kilobyte device name does not lay out in full.
+fn combo_display(value: &str) -> String {
+    const MAX: usize = 200;
+    if value.chars().count() <= MAX {
+        value.to_string()
+    } else {
+        let mut out: String = value.chars().take(MAX).collect();
+        out.push('\u{2026}');
+        out
+    }
 }
 
 /// Combo box editing a `String`, choosing from fixed `(value, label)`
@@ -639,8 +717,8 @@ pub(crate) fn combo_str(
         .iter()
         .find(|(v, _)| *v == value.as_str())
         .map(|(_, label)| *label)
-        .unwrap_or(value.as_str())
-        .to_string();
+        .map(combo_display)
+        .unwrap_or_else(|| combo_display(value));
     let mut changed = false;
     ui.style_mut().visuals.widgets.inactive.bg_fill = field();
     ui.style_mut().visuals.widgets.inactive.weak_bg_fill = field();
@@ -793,6 +871,58 @@ impl<'a> DialogWindow<'a> {
             modal,
             show_help,
         } = self;
+        // Capture popup/keyboard state *before* the body renders:
+        // Esc/Enter checks after the body cannot otherwise tell
+        // "Esc closed the combo popup / cancelled the field edit"
+        // from "Esc cancels the dialog" (the popup and the field
+        // have already surrendered by then). See esc_pressed.
+        capture_input_guard(ctx);
+        // Cap every dialog to the visible screen. A fixed 444px
+        // modal centred in a 320x240 window otherwise puts its
+        // title bar, close button and OK/Cancel row off-screen,
+        // leaving Esc as the only way out.
+        let screen = ctx.content_rect();
+        let cap_w = if screen.width().is_finite() && screen.width() > 0.0 {
+            (screen.width() - 8.0).clamp(24.0, 100_000.0)
+        } else {
+            100_000.0
+        };
+        let cap_h = if screen.height().is_finite() && screen.height() > 0.0 {
+            (screen.height() - 8.0).clamp(24.0, 100_000.0)
+        } else {
+            100_000.0
+        };
+        let cap_size = |size: [f32; 2]| -> [f32; 2] {
+            [
+                if size[0].is_finite() {
+                    size[0].clamp(24.0_f32.min(cap_w), cap_w)
+                } else {
+                    cap_w.min(444.0)
+                },
+                if size[1].is_finite() {
+                    size[1].clamp(24.0_f32.min(cap_h), cap_h)
+                } else {
+                    cap_h.min(442.0)
+                },
+            ]
+        };
+        if modal && screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0 {
+            // Invisible backdrop: modal dialogs must block pointer
+            // input to everything underneath (menus, toolbar,
+            // timeline, and any dialog below a stacked confirm),
+            // not just own the keyboard. Shown before the window
+            // so the window and its popups stay on top.
+            let backdrop_id = id
+                .unwrap_or_else(|| egui::Id::new(title))
+                .with("modal-backdrop");
+            egui::Area::new(backdrop_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                });
+        }
         let mut close_clicked = false;
         let mut window = egui::Window::new(title)
             .title_bar(false)
@@ -800,26 +930,51 @@ impl<'a> DialogWindow<'a> {
             .resizable(resizable)
             .frame(dialog_frame());
         if let Some(pos) = default_pos {
+            let pos = if pos[0].is_finite() && pos[1].is_finite() && screen.is_finite() {
+                [
+                    pos[0].clamp(screen.left(), (screen.right() - 80.0).max(screen.left())),
+                    pos[1].clamp(screen.top(), (screen.bottom() - 40.0).max(screen.top())),
+                ]
+            } else {
+                pos
+            };
             window = window.default_pos(pos);
         }
         if let Some(size) = default_size {
-            window = window.default_size(size);
+            window = window.default_size(cap_size(size));
         }
         if let Some(width) = width {
+            let width = if width.is_finite() {
+                width.clamp(24.0_f32.min(cap_w), cap_w)
+            } else {
+                cap_w.min(444.0)
+            };
             window = window
                 .default_width(width)
                 .min_width(width)
                 .max_width(width);
         }
-        // Explicit id/min/max win over the fixed-width defaults.
+        // Explicit id/min/max win over the fixed-width defaults,
+        // still capped to the screen.
         if let Some(id) = id {
             window = window.id(id);
         }
         if let Some(size) = min_size {
-            window = window.min_size(size);
+            window = window.min_size(cap_size(size));
         }
         if let Some(size) = max_size {
+            let mut size = cap_size(size);
+            if let Some(min) = min_size {
+                let min = cap_size(min);
+                size[0] = size[0].max(min[0]);
+                size[1] = size[1].max(min[1]);
+            }
             window = window.max_size(size);
+        }
+        if max_size.is_none() {
+            // Even auto-sized dialogs may not grow past the
+            // screen; content scrolls or clips inside.
+            window = window.max_size([cap_w, cap_h]);
         }
         if modal {
             window = window
@@ -827,13 +982,29 @@ impl<'a> DialogWindow<'a> {
                 .movable(false)
                 .order(egui::Order::Foreground);
         }
+        let window_id = id.unwrap_or_else(|| egui::Id::new(title));
         let resp = window.show(ctx, |ui| {
             style_dialog_ui(ui);
+            // Content must not force the window wider than its
+            // capped size (long labels/grids in a tiny window
+            // otherwise push the close/buttons off-screen).
+            if ui.available_width().is_finite() {
+                ui.set_max_width(ui.available_width().max(0.0));
+            }
             if let Some(DialogTitleAction::Close) = dialog_title_bar(ui, title, show_help) {
                 close_clicked = true;
             }
             add_contents(ui)
         });
+        if modal && !egui::Popup::is_any_open(ctx) {
+            // Clicking the backdrop moves its layer to the top of
+            // the foreground order; without this the dialog itself
+            // becomes unclickable after one outside click. A
+            // stacked confirm still wins: it is shown (and moved
+            // to the top) after the dialog below it. Skipped while
+            // a combo popup is open so the popup stays on top.
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, window_id));
+        }
         if close_clicked {
             if let Some(open) = open {
                 *open = false;
@@ -879,13 +1050,249 @@ fn dialog_window_resizable_height<'a>(
         .max_size([width, max_h])
 }
 
-/// Esc pressed this frame (modal dialogs own it: Cancel).
-pub fn esc_pressed(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+/// Clamp a caller-owned window's (size, min size, position) to
+/// the screen. Pure, so the tiny-window behaviour is unit
+/// testable without rendering a frame.
+pub(crate) fn clamped_window_geometry(
+    screen: egui::Rect,
+    desired: [f32; 2],
+    min: [f32; 2],
+    pos: [f32; 2],
+) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    // 8px total margin, matching DialogWindow's screen cap.
+    let cap = [
+        (screen.width() - 8.0).clamp(24.0, 100_000.0),
+        (screen.height() - 8.0).clamp(24.0, 100_000.0),
+    ];
+    let clamp_size = |size: [f32; 2]| {
+        [
+            if size[0].is_finite() {
+                size[0].clamp(24.0_f32.min(cap[0]), cap[0])
+            } else {
+                cap[0]
+            },
+            if size[1].is_finite() {
+                size[1].clamp(24.0_f32.min(cap[1]), cap[1])
+            } else {
+                cap[1]
+            },
+        ]
+    };
+    let size = clamp_size(desired);
+    let min = clamp_size(min);
+    // Position so the whole window starts on screen when it fits.
+    let pos = [
+        if pos[0].is_finite() {
+            pos[0].clamp(
+                screen.left() + 4.0,
+                (screen.right() - 4.0 - size[0]).max(screen.left() + 4.0),
+            )
+        } else {
+            screen.left() + 4.0
+        },
+        if pos[1].is_finite() {
+            pos[1].clamp(
+                screen.top() + 4.0,
+                (screen.bottom() - 4.0 - size[1]).max(screen.top() + 4.0),
+            )
+        } else {
+            screen.top() + 4.0
+        },
+    ];
+    (size, min, pos)
 }
-/// Enter pressed while not typing in a text field (default button).
+
+/// Window shell for the caller-owned dialogs that are not
+/// rendered through [`DialogWindow`] (About / Project
+/// Properties / Event List). Same classic frame, but the
+/// desired/min size and default position are clamped to the
+/// screen and the window is constrained to it, so at 320x240
+/// the title bar and close button cannot start off-screen
+/// (their bodies additionally scroll via
+/// [`scrollable_caller_body`]). At normal sizes this is exactly
+/// the geometry the callers used before.
+pub(crate) fn caller_window(
+    ctx: &egui::Context,
+    title: &str,
+    desired: [f32; 2],
+    min: [f32; 2],
+    pos: [f32; 2],
+    resizable: bool,
+) -> egui::Window<'static> {
+    let screen = ctx.content_rect();
+    let (size, min, pos) = clamped_window_geometry(screen, desired, min, pos);
+    egui::Window::new(title.to_string())
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(resizable)
+        .frame(dialog_frame())
+        .constrain_to(screen.shrink(4.0))
+        .default_pos(pos)
+        .default_size(size)
+        .min_size(min)
+        .max_size([
+            (screen.width() - 8.0).clamp(24.0, 100_000.0),
+            (screen.height() - 8.0).clamp(24.0, 100_000.0),
+        ])
+}
+
+/// Body wrapper for caller-owned dialogs: at the size the body
+/// was designed for (`needed`, the window content size) it
+/// renders directly, pixel-identical to before; in a smaller
+/// window it scrolls both ways at the designed size, so every
+/// control (including the OK/Cancel row and right-hand fields)
+/// stays reachable instead of clipping off-screen.
+pub(crate) fn scrollable_caller_body<R>(
+    ui: &mut Ui,
+    id_salt: &str,
+    needed: [f32; 2],
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let avail = ui.available_size();
+    if avail.x >= needed[0] - 1.0 && avail.y >= needed[1] - 1.0 {
+        return body(ui);
+    }
+    egui::ScrollArea::both()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .max_width(avail.x.max(0.0))
+        .max_height(avail.y.max(0.0))
+        .show(ui, |ui| {
+            ui.set_min_size(egui::vec2(needed[0], needed[1]));
+            body(ui)
+        })
+        .inner
+}
+
+/// Popup/keyboard state captured before a dialog body rendered,
+/// stamped with the frame it belongs to.
+#[derive(Clone, Copy)]
+struct InputGuard {
+    frame: u64,
+    popup_open: bool,
+    keyboard_wanted: bool,
+    /// Keyboard was wanted last frame. egui clears focus on Esc
+    /// in `begin_pass`, before any dialog renders, so on the Esc
+    /// frame itself `keyboard_wanted` is already false; the
+    /// previous frame is the only record that the Esc was aimed
+    /// at a text field.
+    prev_keyboard_wanted: bool,
+}
+
+fn capture_input_guard(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let previous = ctx.data(|d| d.get_temp::<InputGuard>(egui::Id::new("dialog-input-guard")));
+    let prev_keyboard_wanted = match previous {
+        Some(old) if old.frame == frame => old.prev_keyboard_wanted,
+        Some(old) if old.frame + 1 == frame => old.keyboard_wanted,
+        _ => false,
+    };
+    let guard = InputGuard {
+        frame,
+        popup_open: egui::Popup::is_any_open(ctx),
+        keyboard_wanted: ctx.egui_wants_keyboard_input(),
+        prev_keyboard_wanted,
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("dialog-input-guard"), guard));
+}
+
+fn current_input_guard(ctx: &egui::Context) -> InputGuard {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<InputGuard>(egui::Id::new("dialog-input-guard")))
+        .filter(|g| g.frame == frame)
+        .unwrap_or(InputGuard {
+            frame,
+            popup_open: egui::Popup::is_any_open(ctx),
+            keyboard_wanted: ctx.egui_wants_keyboard_input(),
+            prev_keyboard_wanted: false,
+        })
+}
+
+/// Consume a plain (or Shift-only) press of `key`, returning true
+/// only for a fresh, non-repeat press.
+///
+/// Consuming matters: dialogs render before the app's shortcut
+/// dispatch in the same frame, so an unconsumed Esc that closes a
+/// dialog would fall through to the Escape shortcut (transport
+/// stop) and an unconsumed Enter that confirms would fall through
+/// to Enter (pause/resume). Ctrl/Cmd/Alt chords are left alone
+/// (Ctrl+Esc is not Cancel), and held-key repeats are swallowed
+/// without retriggering.
+fn consume_dialog_key(ctx: &egui::Context, key: egui::Key) -> bool {
+    ctx.input_mut(|i| {
+        let mut fresh = false;
+        i.events.retain(|event| match event {
+            egui::Event::Key {
+                key: event_key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if *event_key == key && !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                if !repeat {
+                    fresh = true;
+                }
+                false
+            }
+            _ => true,
+        });
+        fresh
+    })
+}
+
+/// Esc pressed this frame (modal dialogs own it: Cancel, even
+/// while a field is focused, as in the reference dialogs).
+///
+/// Returns false (swallowing the press) when the Esc was aimed at
+/// a combo popup that was open before the dialog body rendered:
+/// that Esc closes only the popup, a second Esc cancels.
+pub fn esc_pressed(ctx: &egui::Context) -> bool {
+    let guard = current_input_guard(ctx);
+    let fresh = consume_dialog_key(ctx, egui::Key::Escape);
+    fresh && !guard.popup_open
+}
+
+/// Esc with no popup/typing guard, for dialogs whose only field
+/// is always focused (the marker-name prompt).
+pub(crate) fn esc_pressed_unconditional(ctx: &egui::Context) -> bool {
+    consume_dialog_key(ctx, egui::Key::Escape)
+}
+
+/// Enter pressed while not typing in a text field (default
+/// button). Like [`esc_pressed`], an Enter that committed a
+/// field edit or chose a combo item does not also confirm.
 pub fn enter_pressed(ctx: &egui::Context) -> bool {
-    !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+    let guard = current_input_guard(ctx);
+    let fresh = consume_dialog_key(ctx, egui::Key::Enter);
+    fresh && !guard.popup_open && !guard.keyboard_wanted && !ctx.egui_wants_keyboard_input()
+}
+
+/// Enter with no typing guard (marker-name prompt).
+pub(crate) fn enter_pressed_unconditional(ctx: &egui::Context) -> bool {
+    consume_dialog_key(ctx, egui::Key::Enter)
+}
+
+/// Capture the input guard at the start of a dialog body that is
+/// not rendered through [`DialogWindow`] (About / Project
+/// Properties / Event List), returning the guard to pass to
+/// [`esc_pressed_guarded`] / [`enter_pressed_guarded`].
+pub(crate) fn capture_body_input_guard(ctx: &egui::Context) -> (bool, bool) {
+    capture_input_guard(ctx);
+    let guard = current_input_guard(ctx);
+    (
+        guard.popup_open,
+        guard.keyboard_wanted || guard.prev_keyboard_wanted,
+    )
+}
+
+pub(crate) fn esc_pressed_guarded(ctx: &egui::Context, guard: (bool, bool)) -> bool {
+    let fresh = consume_dialog_key(ctx, egui::Key::Escape);
+    fresh && !guard.0
+}
+
+pub(crate) fn enter_pressed_guarded(ctx: &egui::Context, guard: (bool, bool)) -> bool {
+    let fresh = consume_dialog_key(ctx, egui::Key::Enter);
+    fresh && !guard.0 && !guard.1 && !ctx.egui_wants_keyboard_input()
 }
 /// Request focus once per dialog opening (tracked by `id` + open edge).
 fn focus_once(ctx: &egui::Context, id: &str, resp: &egui::Response) {
@@ -974,6 +1381,34 @@ pub fn show_event_properties(
 ) -> bool {
     if !*open {
         return false;
+    }
+    // Repair non-finite / out-of-vocabulary state before widgets
+    // see it: a NaN DragValue clamps to its range maximum, so a
+    // corrupt pitch would silently become +24 semitones.
+    if !state.start.is_finite() {
+        state.start = 0.0;
+    }
+    if !state.length.is_finite() || state.length <= 0.0 {
+        state.length = 4.0;
+    }
+    state.source_start_samples = state.source_start_samples.max(0);
+    if !state.pitch_semitones.is_finite() {
+        state.pitch_semitones = 0.0;
+    }
+    if !state.gain_db.is_finite() {
+        state.gain_db = 0.0;
+    }
+    if !state.tempo_bpm.is_finite() {
+        state.tempo_bpm = 0.0;
+    }
+    if !state.beats.is_finite() {
+        state.beats = 4.0;
+    }
+    if !["loop", "oneshot", "beatmapped", "midi", "bus"].contains(&state.track_kind.as_str()) {
+        state.track_kind = "loop".to_string();
+    }
+    if state.root_note != "None" && !KEY_NAMES.contains(&state.root_note.as_str()) {
+        state.root_note = "None".to_string();
     }
     let mut changed = false;
     // Reference 22: a small floating window (~230x182) with just the
@@ -1124,6 +1559,9 @@ pub fn show_event_properties(
                         });
                 });
         });
+    if *open && esc_pressed(ctx) {
+        *open = false;
+    }
     changed
 }
 
@@ -1286,6 +1724,8 @@ pub struct PrefsEffects {
     pub multimedia_keyboard: bool,
     pub prompt_region_marker_names: bool,
     pub large_render_64bit: bool,
+    /// Decoded-audio memory cap per file in GiB; 0 = unlimited.
+    pub decoded_audio_limit_gb: u32,
     /// `None` = recent-project list disabled.
     pub recent_limit: Option<usize>,
     pub temp_dir: PathBuf,
@@ -1365,8 +1805,7 @@ pub fn device_option(name: &str) -> Option<String> {
 /// Missing fields in older files fall back to the defaults, and
 /// loading runs [`PrefsState::normalize`]. The active tab is UI
 /// state and is not persisted.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PrefsState {
     #[serde(skip)]
     pub tab: PrefsTab,
@@ -1384,7 +1823,6 @@ pub struct PrefsState {
     /// Theme choice: `"light"`, `"dark"` or `"auto"` (follow system).
     /// Missing in older settings files: derived from `theme_light`
     /// by [`PrefsState::reconcile_theme`] during `normalize`.
-    #[serde(default)]
     pub theme_mode: String,
     pub open_last_project: bool,
     pub show_splash: bool,
@@ -1403,6 +1841,8 @@ pub struct PrefsState {
     pub prompt_region_marker_names: bool,
     /// Render very large Wave files in 64-bit float format.
     pub large_render_64bit: bool,
+    /// Decoded-audio memory cap per file in GiB (0 = unlimited).
+    pub decoded_audio_limit_gb: u32,
     pub recent_enabled: bool,
     pub recent_projects: u32,
     pub temp_folder: String,
@@ -1417,7 +1857,6 @@ pub struct PrefsState {
 
     // Audio
     /// Default stereo/front playback device name.
-    #[serde(default = "default_audio_device_type")]
     pub audio_device_type: String,
     pub playback_device: String,
     pub rear_device: String,
@@ -1528,6 +1967,7 @@ impl Default for PrefsState {
             multimedia_keyboard: true,
             prompt_region_marker_names: false,
             large_render_64bit: false,
+            decoded_audio_limit_gb: 2,
             recent_enabled: true,
             recent_projects: 6,
             temp_folder: String::new(),
@@ -1592,6 +2032,115 @@ impl Default for PrefsState {
     }
 }
 
+/// Tolerant deserialisation: each field is read independently,
+/// so one corrupt field in a settings file (a negative unsigned
+/// value, a string where a number belongs, a wrong-length array)
+/// falls back to its default instead of discarding every
+/// preference -- and, when embedded in the app settings file,
+/// every other setting alongside it. Unknown fields are ignored;
+/// a non-object value yields the defaults.
+impl<'de> Deserialize<'de> for PrefsState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut prefs = PrefsState::default();
+        let Some(object) = value.as_object() else {
+            return Ok(prefs);
+        };
+        macro_rules! field {
+            ($name:ident) => {
+                if let Some(raw) = object.get(stringify!($name)) {
+                    if let Ok(parsed) = serde_json::from_value(raw.clone()) {
+                        prefs.$name = parsed;
+                    }
+                }
+            };
+        }
+        field!(autosave);
+        field!(autosave_minutes);
+        field!(theme_light);
+        field!(theme_mode);
+        field!(open_last_project);
+        field!(show_splash);
+        field!(draw_event_contents);
+        field!(undo_for_fx_params);
+        field!(undo_depth);
+        field!(confirm_media_delete);
+        field!(close_media_when_inactive);
+        field!(close_ports_when_inactive);
+        field!(multimedia_keyboard);
+        field!(prompt_region_marker_names);
+        field!(large_render_64bit);
+        field!(decoded_audio_limit_gb);
+        field!(recent_enabled);
+        field!(recent_projects);
+        field!(temp_folder);
+        field!(snap);
+        field!(snap_grid_only);
+        field!(grid);
+        field!(ripple_edits);
+        field!(lock_envelopes_to_events);
+        field!(audio_device_type);
+        field!(playback_device);
+        field!(rear_device);
+        field!(center_lfe_device);
+        field!(record_device);
+        field!(buffer_seconds);
+        field!(buffer_frames);
+        field!(sample_rate);
+        field!(record_bit_depth);
+        field!(auto_latency_offset);
+        field!(latency_offset_ms);
+        field!(loop_min_seconds);
+        field!(loop_max_seconds);
+        field!(beatmap_auto_start_long_files);
+        field!(quick_fade_edges);
+        field!(quick_fade_ms);
+        field!(midi_in);
+        field!(midi_out);
+        field!(midi_thru);
+        field!(generate_midi_clock);
+        field!(enable_realtime_midi);
+        field!(midi_input_channel);
+        field!(plugin_path);
+        field!(plugin_path_alt1);
+        field!(plugin_path_alt2);
+        field!(plugin_scan_on_startup);
+        field!(tempo_min_bpm);
+        field!(tempo_max_bpm);
+        field!(editing_apps);
+        field!(editing_app_names);
+        field!(detect_external_editors);
+        field!(default_track_kind);
+        field!(default_fade_curve);
+        field!(sync_generate_device);
+        field!(sync_generate_frame_rate);
+        field!(sync_clock_device);
+        field!(sync_trigger_device);
+        field!(sync_trigger_frame_rate);
+        field!(envelope_color_target);
+        field!(envelope_colors);
+        field!(envelope_color_custom);
+        field!(browser_multi_preview);
+        field!(preview_loop_repeats);
+        field!(preview_oneshot_seconds);
+        field!(preview_tempo_mapped_measures);
+        // Keep the usable entries of a partly-corrupt list.
+        if let Some(raw) = object.get("disabled_instruments") {
+            if let Some(items) = raw.as_array() {
+                prefs.disabled_instruments = items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .take(8192)
+                    .collect();
+            }
+        }
+        Ok(prefs)
+    }
+}
+
 impl PrefsState {
     /// Clamp every field into its valid range and repair inverted
     /// ranges. Called on load and before applying, so hand-edited or
@@ -1601,10 +2150,21 @@ impl PrefsState {
         self.autosave_minutes = self.autosave_minutes.clamp(1, 120);
         self.undo_depth = self.undo_depth.min(10_000);
         self.recent_projects = self.recent_projects.min(32);
+        self.decoded_audio_limit_gb = self.decoded_audio_limit_gb.min(64);
         if !GRID_SPACINGS.contains(&self.grid.as_str()) {
             self.grid = "Ruler Marks".to_string();
         }
-        self.buffer_seconds = self.buffer_seconds.clamp(0.05, 2.0);
+        // `f32::clamp` passes NaN straight through, and a NaN
+        // tempo bound later panics in `clamp_tempo`; every float
+        // field is therefore repaired to a finite default first.
+        fn finite_clamp(v: f32, default: f32, min: f32, max: f32) -> f32 {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                default
+            }
+        }
+        self.buffer_seconds = finite_clamp(self.buffer_seconds, 0.35, 0.05, 2.0);
         self.buffer_frames = self.buffer_frames.clamp(16, 16_384);
         if ![22_050, 44_100, 48_000, 88_200, 96_000, 192_000].contains(&self.sample_rate) {
             self.sample_rate = 44_100;
@@ -1612,16 +2172,16 @@ impl PrefsState {
         if ![16, 24, 32].contains(&self.record_bit_depth) {
             self.record_bit_depth = 16;
         }
-        self.latency_offset_ms = self.latency_offset_ms.clamp(-1000.0, 1000.0);
-        self.loop_min_seconds = self.loop_min_seconds.clamp(0.0, 3600.0);
-        self.loop_max_seconds = self.loop_max_seconds.clamp(0.0, 3600.0);
+        self.latency_offset_ms = finite_clamp(self.latency_offset_ms, 0.0, -1000.0, 1000.0);
+        self.loop_min_seconds = finite_clamp(self.loop_min_seconds, 0.5, 0.0, 3600.0);
+        self.loop_max_seconds = finite_clamp(self.loop_max_seconds, 30.0, 0.0, 3600.0);
         if self.loop_max_seconds < self.loop_min_seconds {
             std::mem::swap(&mut self.loop_min_seconds, &mut self.loop_max_seconds);
         }
         self.quick_fade_ms = self.quick_fade_ms.min(1000);
         self.midi_input_channel = self.midi_input_channel.clamp(-1, 15);
-        self.tempo_min_bpm = self.tempo_min_bpm.clamp(40.0, 300.0);
-        self.tempo_max_bpm = self.tempo_max_bpm.clamp(40.0, 300.0);
+        self.tempo_min_bpm = finite_clamp(self.tempo_min_bpm, 70.0, 40.0, 300.0);
+        self.tempo_max_bpm = finite_clamp(self.tempo_max_bpm, 200.0, 40.0, 300.0);
         if self.tempo_max_bpm < self.tempo_min_bpm {
             std::mem::swap(&mut self.tempo_min_bpm, &mut self.tempo_max_bpm);
         }
@@ -1647,8 +2207,46 @@ impl PrefsState {
         self.preview_loop_repeats = self.preview_loop_repeats.clamp(1, 64);
         self.preview_oneshot_seconds = self.preview_oneshot_seconds.clamp(1, 600);
         self.preview_tempo_mapped_measures = self.preview_tempo_mapped_measures.clamp(1, 256);
+        // Bound stored strings: a corrupt settings file with a
+        // multi-megabyte device name / path would otherwise be
+        // cloned and laid out in combos every frame.
+        fn cap_string(value: &mut String, max_chars: usize) {
+            if value.chars().count() > max_chars {
+                *value = value.chars().take(max_chars).collect();
+            }
+        }
+        for value in [
+            &mut self.temp_folder,
+            &mut self.playback_device,
+            &mut self.rear_device,
+            &mut self.center_lfe_device,
+            &mut self.record_device,
+            &mut self.midi_in,
+            &mut self.midi_out,
+            &mut self.plugin_path,
+            &mut self.plugin_path_alt1,
+            &mut self.plugin_path_alt2,
+            &mut self.sync_generate_device,
+            &mut self.sync_clock_device,
+            &mut self.sync_trigger_device,
+        ] {
+            cap_string(value, 4096);
+        }
+        for value in self
+            .editing_apps
+            .iter_mut()
+            .chain(&mut self.editing_app_names)
+        {
+            cap_string(value, 4096);
+        }
+        self.disabled_instruments
+            .retain(|name| !name.trim().is_empty());
+        for name in &mut self.disabled_instruments {
+            cap_string(name, 512);
+        }
         self.disabled_instruments.sort();
         self.disabled_instruments.dedup();
+        self.disabled_instruments.truncate(4096);
     }
 
     /// Whether any setting differs from `baseline` (the state when
@@ -1681,6 +2279,9 @@ impl PrefsState {
     /// Parse persisted JSON; unknown/missing fields fall back to
     /// defaults and the result is normalised.
     pub fn from_json(text: &str) -> Result<Self, String> {
+        if text.len() > 4_000_000 {
+            return Err("preferences file is implausibly large".to_string());
+        }
         let mut prefs: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
         prefs.normalize();
         Ok(prefs)
@@ -1707,12 +2308,19 @@ impl PrefsState {
     /// Load from `path`; a missing file yields the defaults (first
     /// run), a corrupt file is an error the caller can surface.
     pub fn load_from_path(path: &Path) -> std::io::Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_json(&text)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
-        }
+        use std::io::Read;
+        // Bounded read: a corrupt multi-gigabyte "preferences"
+        // file must not be slurped whole before the size check.
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut text = String::new();
+        file.by_ref().take(4_000_001).read_to_string(&mut text)?;
+        Self::from_json(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// The non-empty plug-in search folders, in order.
@@ -1763,15 +2371,53 @@ impl PrefsState {
 
     /// Clamp a project tempo into the Editing-tab range.
     pub fn clamp_tempo(&self, bpm: f32) -> f32 {
-        bpm.clamp(self.tempo_min_bpm, self.tempo_max_bpm)
+        // Safe even before normalize() and while the user has
+        // dragged the Editing-tab range inverted: NaN bounds used
+        // to panic here, inverted bounds too.
+        let mut lo = if self.tempo_min_bpm.is_finite() {
+            self.tempo_min_bpm.clamp(40.0, 300.0)
+        } else {
+            70.0
+        };
+        let mut hi = if self.tempo_max_bpm.is_finite() {
+            self.tempo_max_bpm.clamp(40.0, 300.0)
+        } else {
+            200.0
+        };
+        if hi < lo {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        if bpm.is_nan() {
+            120.0_f32.clamp(lo, hi)
+        } else {
+            bpm.clamp(lo, hi)
+        }
     }
 
     /// Classify imported audio by length: shorter than the loop
     /// range is a one-shot, inside it a loop, longer tempo-mapped.
     pub fn classify_import(&self, seconds: f32) -> ImportKind {
-        if seconds < self.loop_min_seconds {
+        let lo = if self.loop_min_seconds.is_finite() {
+            self.loop_min_seconds.max(0.0)
+        } else {
+            0.5
+        };
+        let hi = if self.loop_max_seconds.is_finite() {
+            self.loop_max_seconds.max(lo)
+        } else {
+            30.0_f32.max(lo)
+        };
+        if !seconds.is_finite() {
+            // NaN duration is unknown media, not a long file.
+            return if seconds == f32::INFINITY {
+                ImportKind::Beatmapped
+            } else {
+                ImportKind::OneShot
+            };
+        }
+        if seconds < lo {
             ImportKind::OneShot
-        } else if seconds <= self.loop_max_seconds {
+        } else if seconds <= hi {
             ImportKind::Loop
         } else {
             ImportKind::Beatmapped
@@ -1783,7 +2429,13 @@ impl PrefsState {
     /// here as one beat; "Measures" uses `beats_per_measure`.
     pub fn grid_beats(&self, beats_per_measure: f32) -> f32 {
         match self.grid.as_str() {
-            "Measures" => beats_per_measure.max(1.0),
+            "Measures" => {
+                if beats_per_measure.is_finite() {
+                    beats_per_measure.clamp(1.0, 32.0)
+                } else {
+                    4.0
+                }
+            }
             "Half Notes" => 2.0,
             "Quarter Note Triplets" => 2.0 / 3.0,
             "8th Notes" => 0.5,
@@ -1823,25 +2475,37 @@ impl PrefsState {
         bpm: f64,
         beats_per_measure: f64,
     ) -> PreviewPlan {
+        let media_seconds = if media_seconds.is_finite() {
+            media_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let repeats = self.preview_loop_repeats.clamp(1, 64);
         match kind {
             "loop" => PreviewPlan {
-                repeats: self.preview_loop_repeats,
-                max_seconds: media_seconds * self.preview_loop_repeats as f64,
+                repeats,
+                max_seconds: media_seconds * repeats as f64,
             },
             "beatmapped" => {
-                let measures_seconds = if bpm > 0.0 {
-                    self.preview_tempo_mapped_measures as f64 * beats_per_measure * 60.0 / bpm
+                let measures = self.preview_tempo_mapped_measures.clamp(1, 256) as f64;
+                let beats = if beats_per_measure.is_finite() {
+                    beats_per_measure.clamp(1.0, 32.0)
+                } else {
+                    4.0
+                };
+                let measures_seconds = if bpm.is_finite() && bpm > 0.0 {
+                    measures * beats * 60.0 / bpm.clamp(1.0, 1000.0)
                 } else {
                     media_seconds
                 };
                 PreviewPlan {
                     repeats: 1,
-                    max_seconds: measures_seconds.min(media_seconds),
+                    max_seconds: measures_seconds.min(media_seconds).max(0.0),
                 }
             }
             _ => PreviewPlan {
                 repeats: 1,
-                max_seconds: (self.preview_oneshot_seconds as f64).min(media_seconds),
+                max_seconds: (self.preview_oneshot_seconds.clamp(1, 600) as f64).min(media_seconds),
             },
         }
     }
@@ -1862,7 +2526,13 @@ impl PrefsState {
 
     /// Streaming ring size in frames from the buffering slider.
     pub fn streaming_ring_frames(&self) -> usize {
-        (self.buffer_seconds * self.sample_rate as f32).round() as usize
+        let seconds = if self.buffer_seconds.is_finite() {
+            self.buffer_seconds.clamp(0.05, 2.0)
+        } else {
+            0.35
+        };
+        let rate = self.sample_rate.clamp(8_000, 192_000);
+        ((seconds * rate as f32).round() as usize).max(1)
     }
 
     /// Make `theme_mode` and `theme_light` agree. A missing/invalid
@@ -1871,6 +2541,11 @@ impl PrefsState {
     /// the dialog on open) is derived from `theme_light`; `"auto"`
     /// is left alone, with `theme_light` as its last resolved value.
     pub fn reconcile_theme(&mut self) {
+        // Canonicalise hand-edited spellings (" Dark ") first.
+        let trimmed = self.theme_mode.trim().to_ascii_lowercase();
+        if ["light", "dark", "auto"].contains(&trimmed.as_str()) {
+            self.theme_mode = trimmed;
+        }
         match self.theme_mode.as_str() {
             "auto" => {}
             "light" if self.theme_light => {}
@@ -1889,7 +2564,7 @@ impl PrefsState {
     /// keeping `theme_light` in sync (`"auto"` resolves against the
     /// currently active theme until the coordinator re-resolves it).
     pub fn set_theme_mode(&mut self, mode: &str) {
-        match mode {
+        match mode.trim().to_ascii_lowercase().as_str() {
             "dark" => {
                 self.theme_mode = "dark".to_string();
                 self.theme_light = false;
@@ -1907,6 +2582,15 @@ impl PrefsState {
 
     /// Snapshot of every behavioural effect; see [`PrefsEffects`].
     pub fn effects(&self) -> PrefsEffects {
+        // Never propagate corrupt/un-normalised state (NaN floats,
+        // a MIDI channel of 256 truncating to channel 0, an "inf"
+        // frame rate) into live behaviour.
+        let mut normalized = self.clone();
+        normalized.normalize();
+        normalized.effects_inner()
+    }
+
+    fn effects_inner(&self) -> PrefsEffects {
         PrefsEffects {
             autosave_interval: self
                 .autosave
@@ -1933,6 +2617,7 @@ impl PrefsState {
             multimedia_keyboard: self.multimedia_keyboard,
             prompt_region_marker_names: self.prompt_region_marker_names,
             large_render_64bit: self.large_render_64bit,
+            decoded_audio_limit_gb: self.decoded_audio_limit_gb,
             recent_limit: self.recent_enabled.then_some(self.recent_projects as usize),
             temp_dir: self.temp_dir(),
             snap_enabled: self.snap,
@@ -1956,15 +2641,16 @@ impl PrefsState {
             },
             loop_min_seconds: self.loop_min_seconds,
             loop_max_seconds: self.loop_max_seconds,
-            quick_fade_samples: self
-                .quick_fade_edges
-                .then(|| (self.quick_fade_ms as usize * self.sample_rate as usize) / 1000),
+            quick_fade_samples: self.quick_fade_edges.then(|| {
+                ((self.quick_fade_ms.min(1000) as u64 * self.sample_rate as u64) / 1000) as usize
+            }),
             midi_in: device_option(&self.midi_in),
             midi_out: device_option(&self.midi_out),
             midi_thru: self.midi_thru,
             generate_midi_clock: self.generate_midi_clock,
             enable_realtime_midi: self.enable_realtime_midi,
-            midi_input_channel: (self.midi_input_channel >= 0)
+            midi_input_channel: (0..=15)
+                .contains(&self.midi_input_channel)
                 .then_some(self.midi_input_channel as u8),
             plugin_paths: self.plugin_paths().into_iter().map(PathBuf::from).collect(),
             plugin_scan_on_startup: self.plugin_scan_on_startup,
@@ -1977,10 +2663,10 @@ impl PrefsState {
             default_fade_curve: self.default_fade_curve.clone(),
             sync: SyncEffects {
                 generate_timecode_device: device_option(&self.sync_generate_device),
-                generate_frame_rate: self.sync_generate_frame_rate.parse().unwrap_or(25.0),
+                generate_frame_rate: parse_frame_rate(&self.sync_generate_frame_rate),
                 generate_clock_device: device_option(&self.sync_clock_device),
                 trigger_device: device_option(&self.sync_trigger_device),
-                trigger_frame_rate: self.sync_trigger_frame_rate.parse().unwrap_or(25.0),
+                trigger_frame_rate: parse_frame_rate(&self.sync_trigger_frame_rate),
             },
             browser_multi_preview: self.browser_multi_preview,
             preview_loop_repeats: self.preview_loop_repeats,
@@ -1988,6 +2674,17 @@ impl PrefsState {
             preview_tempo_mapped_measures: self.preview_tempo_mapped_measures,
         }
     }
+}
+
+/// Sync frame rate from its label; anything non-finite or out of
+/// range (a hand-edited "inf" parses as f32 infinity) is 25 fps.
+fn parse_frame_rate(label: &str) -> f32 {
+    label
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|rate| rate.is_finite() && (1.0..=120.0).contains(rate))
+        .unwrap_or(25.0)
 }
 
 /// Grid-spacing choices, reference order.
@@ -2021,7 +2718,7 @@ fn combo_device(
     let selected = if device_option(value).is_none() {
         none_label.to_string()
     } else {
-        value.clone()
+        combo_display(value)
     };
     ui.style_mut().visuals.widgets.inactive.bg_fill = field();
     ui.style_mut().visuals.widgets.inactive.weak_bg_fill = field();
@@ -2050,6 +2747,8 @@ fn combo_device(
 fn folder_field(ui: &mut Ui, value: &mut String, width: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        // Keep the Browse button on-screen in a narrow dialog.
+        let width = width.min((ui.available_width() - 87.0).max(60.0));
         text_field(ui, value, width);
         if dialog_button(ui, "Browse...").clicked() {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -2093,8 +2792,26 @@ pub fn show_preferences_dirty(
     mut keyboard_ui: impl FnMut(&mut Ui),
 ) -> PrefsAction {
     if !*open {
+        // Never leave a Default All confirmation armed for the
+        // next opening.
+        state.confirm_default_all = false;
         return PrefsAction::None;
     }
+    // Repair non-finite floats before widgets see them (a NaN
+    // slider/DragValue jumps to its range maximum).
+    for value in [
+        &mut state.buffer_seconds,
+        &mut state.latency_offset_ms,
+        &mut state.loop_min_seconds,
+        &mut state.loop_max_seconds,
+        &mut state.tempo_min_bpm,
+        &mut state.tempo_max_bpm,
+    ] {
+        if !value.is_finite() {
+            *value = 0.0;
+        }
+    }
+    let confirm_at_start = state.confirm_default_all;
     let mut action = PrefsAction::None;
     let mut close = false;
     // Reference 50: ~434x442 dialog, classic tab strip over a
@@ -2104,6 +2821,13 @@ pub fn show_preferences_dirty(
         ctx,
         |ui| {
             style_dialog_ui(ui);
+            if confirm_at_start {
+                // The Default All confirmation is modal over this
+                // dialog: fields, tabs and buttons behind it are
+                // inert (the backdrop blocks the pointer; this
+                // also blocks keyboard focus traversal).
+                ui.disable();
+            }
             let labels: Vec<&str> = PrefsTab::ALL.iter().map(|t| t.label()).collect();
             let selected = PrefsTab::ALL
                 .iter()
@@ -2117,7 +2841,7 @@ pub fn show_preferences_dirty(
             // margins, Default All, button row): egui grows a
             // resizable window to fit overflowing content, so
             // under-reserving makes the dialog grow every frame.
-            let page_h = (ui.available_height() - 76.0).clamp(150.0, 760.0);
+            let page_h = (ui.available_height() - 76.0).clamp(40.0, 760.0);
             sunken_group(ui, |ui| {
                 let page_w = ui.available_width();
                 ui.allocate_ui_with_layout(
@@ -2183,6 +2907,12 @@ pub fn show_preferences_dirty(
             }
         },
     );
+    if !*open && state.confirm_default_all && !close {
+        // Closed via the title-bar X while the confirmation was
+        // up: do not resurrect the confirmation next opening.
+        state.confirm_default_all = false;
+        return PrefsAction::None;
+    }
     // "Default All" confirmation, modal over the preferences dialog.
     if state.confirm_default_all {
         let mut confirm_open = true;
@@ -2276,7 +3006,10 @@ fn prefs_video(ui: &mut Ui) {
     ui.add_space(4.0);
     ui.label("Details:");
     sunken(ui, face(), Margin::symmetric(4, 3), |ui| {
-        ui.allocate_exact_size(egui::vec2(388.0, 64.0), egui::Sense::hover());
+        ui.allocate_exact_size(
+            egui::vec2(388.0_f32.min(ui.available_width().max(0.0)), 64.0),
+            egui::Sense::hover(),
+        );
     });
 }
 
@@ -2289,7 +3022,7 @@ fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&
             .max_height(178.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_min_width(388.0);
+                ui.set_min_width(388.0_f32.min(ui.available_width().max(0.0)));
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.checkbox(
                     &mut s.open_last_project,
@@ -2372,6 +3105,10 @@ fn prefs_general(ui: &mut Ui, s: &mut PrefsState, keyboard_ui: &mut impl FnMut(&
             ui.horizontal(|ui| {
                 ui.label("Undo history depth (0 = unlimited):");
                 ui.add(egui::DragValue::new(&mut s.undo_depth).range(0..=10_000));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Decoded audio memory limit (GB, 0 = unlimited):");
+                ui.add(egui::DragValue::new(&mut s.decoded_audio_limit_gb).range(0..=64));
             });
             ui.horizontal(|ui| {
                 ui.label("Grid spacing:");
@@ -2549,7 +3286,7 @@ fn prefs_midi(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
     // column headers, ~110px and ~95px tall.
     ui.label("Make these devices available for MIDI track playback and Generate MIDI Clock:");
     sunken_field(ui, |ui| {
-        ui.set_min_width(388.0);
+        ui.set_min_width(388.0_f32.min(ui.available_width().max(0.0)));
         ui.set_min_height(102.0);
         ui.horizontal(|ui| {
             ui.label("Port");
@@ -2576,7 +3313,7 @@ fn prefs_midi(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) {
     ui.add_space(8.0);
     ui.label("Make these devices available for MIDI input:");
     sunken_field(ui, |ui| {
-        ui.set_min_width(388.0);
+        ui.set_min_width(388.0_f32.min(ui.available_width().max(0.0)));
         ui.set_min_height(86.0);
         ui.horizontal(|ui| {
             ui.label("Port");
@@ -2645,7 +3382,7 @@ fn prefs_instruments(ui: &mut Ui, s: &mut PrefsState, lists: &PrefsLists<'_>) ->
     ui.add_space(6.0);
     ui.label("Select instruments to be available as soft synths:");
     sunken_field(ui, |ui| {
-        ui.set_min_width(388.0);
+        ui.set_min_width(388.0_f32.min(ui.available_width().max(0.0)));
         ui.set_min_height(142.0);
         egui::Grid::new("prefs-instruments-list")
             .num_columns(4)
@@ -3044,11 +3781,24 @@ impl RenderAsState {
         }
     }
 
-    /// `filename` with the format's extension appended (an existing
-    /// matching extension is not duplicated).
-    pub fn file_name_with_extension(&self) -> String {
-        let ext = self.extension();
+    /// Whether `filename` is a plain file name the dialog may
+    /// save: no path separators or traversal (`..`, `/`), no
+    /// Windows-reserved characters or device names, a non-empty
+    /// stem, and a bounded length. Save/Enter stay disabled
+    /// while this is false.
+    pub fn filename_valid(&self) -> bool {
         let name = self.filename.trim();
+        if name.is_empty() || name.chars().count() > 200 {
+            return false;
+        }
+        if name == "." || name == ".." || name.ends_with('.') {
+            return false;
+        }
+        if name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        }) {
+            return false;
+        }
         let stem = match name.rsplit_once('.') {
             Some((stem, e))
                 if ["wav", "flac", "mp3", "ogg", "opus", "aif", "aiff"]
@@ -3058,6 +3808,62 @@ impl RenderAsState {
                 stem
             }
             _ => name,
+        };
+        if stem.trim().is_empty() {
+            return false;
+        }
+        let upper = stem.trim().to_ascii_uppercase();
+        !matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+    }
+
+    /// `filename` with the format's extension appended (an existing
+    /// matching extension is not duplicated). Path components are
+    /// stripped and an empty stem becomes "Untitled", so even a
+    /// caller that bypasses [`RenderAsState::filename_valid`]
+    /// cannot be handed a traversal path.
+    pub fn file_name_with_extension(&self) -> String {
+        let ext = self.extension();
+        let name = self.filename.trim();
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+        let stem = match name.rsplit_once('.') {
+            Some((stem, e))
+                if ["wav", "flac", "mp3", "ogg", "opus", "aif", "aiff"]
+                    .iter()
+                    .any(|k| e.eq_ignore_ascii_case(k)) =>
+            {
+                stem
+            }
+            _ => name,
+        };
+        let stem = stem.trim().trim_end_matches('.').trim();
+        let stem = if stem.is_empty() || stem == ".." {
+            "Untitled"
+        } else {
+            stem
         };
         format!("{stem}.{ext}")
     }
@@ -3080,7 +3886,14 @@ pub fn show_render_as(
     open: &mut bool,
 ) -> Option<RenderAction> {
     if !*open {
+        clear_focus_once(ctx, "render-as");
         return None;
+    }
+    if !RENDER_FORMATS
+        .iter()
+        .any(|(value, _)| *value == state.format)
+    {
+        state.format = "wav".to_string();
     }
     let mut action = None;
     // Reference 51: ~422px wide save dialog; Save/Cancel/Custom.../
@@ -3102,39 +3915,89 @@ pub fn show_render_as(
             } else {
                 std::path::PathBuf::from(state.folder.trim())
             };
-            let mut names: Vec<String> = std::fs::read_dir(&dir)
-                .map(|rd| {
-                    rd.flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.sort();
+            // Cached folder listing: re-reading, sorting and
+            // stat-ing a large folder every frame (the folder
+            // field is user-typed, e.g. "/usr/lib") stalls the
+            // dialog. Refresh only when the folder or its mtime
+            // changes; collection itself is capped.
+            #[derive(Clone)]
+            struct Listing {
+                dir: String,
+                mtime_nanos: u128,
+                total: usize,
+                rows: Vec<(String, bool, String)>,
+            }
+            let dir_key = dir.to_string_lossy().into_owned();
+            let mtime_nanos = std::fs::metadata(&dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let cache_id = egui::Id::new("render-as-folder-listing");
+            let cached = ui
+                .ctx()
+                .data(|d| d.get_temp::<std::sync::Arc<Listing>>(cache_id))
+                .filter(|listing| listing.dir == dir_key && listing.mtime_nanos == mtime_nanos);
+            let listing = match cached {
+                Some(listing) => listing,
+                None => {
+                    let mut rows: Vec<(String, bool, String)> = Vec::new();
+                    let mut total = 0usize;
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            total += 1;
+                            if rows.len() < 500 {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                let is_dir = entry.path().is_dir();
+                                let modified = entry
+                                    .metadata()
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| format_modified_date(d.as_secs()))
+                                    .unwrap_or_default();
+                                rows.push((name, is_dir, modified));
+                            }
+                            if total >= 20_000 {
+                                break;
+                            }
+                        }
+                    }
+                    rows.sort_by(|a, b| a.0.cmp(&b.0));
+                    let listing = Listing {
+                        dir: dir_key,
+                        mtime_nanos,
+                        total,
+                        rows,
+                    };
+                    let listing = std::sync::Arc::new(listing);
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(cache_id, listing.clone()));
+                    listing
+                }
+            };
+            let names = &listing.rows;
             // File list follows the (resizable) dialog height.
-            let list_h = (ui.available_height() - 300.0).clamp(70.0, 560.0);
+            let list_h = (ui.available_height() - 300.0).clamp(30.0, 560.0);
             sunken_field(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(402.0);
+                        ui.set_min_width(402.0_f32.min(ui.available_width().max(0.0)));
                         ui.set_min_height(list_h);
                         ui.horizontal(|ui| {
                             ui.label("Name");
                             ui.add_space(226.0);
                             ui.label("Date modified");
                         });
-                        if names.len() > 50 {
-                            ui.weak(format!("(showing 50 of {} entries)", names.len()));
+                        if listing.total > 50 {
+                            ui.weak(format!("(showing 50 of {} entries)", listing.total));
                         }
-                        for name in names.iter().take(50) {
-                            let is_dir = dir.join(name).is_dir();
-                            let modified = std::fs::metadata(dir.join(name))
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| format_modified_date(d.as_secs()))
-                                .unwrap_or_default();
+                        for (name, is_dir, modified) in names.iter().take(50) {
+                            let is_dir = *is_dir;
+                            let modified = modified.clone();
                             ui.horizontal(|ui| {
                                 if ui
                                     .add_enabled(
@@ -3155,6 +4018,9 @@ pub fn show_render_as(
                     });
             });
             ui.add_space(8.0);
+            // Field column shrinks in a narrow window so the
+            // Save/Cancel column stays on-screen.
+            let field_w = (ui.available_width() - 170.0).clamp(70.0, 235.0);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     egui::Grid::new("render-as-grid")
@@ -3162,7 +4028,7 @@ pub fn show_render_as(
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("File name:");
-                            let resp = text_field(ui, &mut state.filename, 235.0);
+                            let resp = text_field(ui, &mut state.filename, field_w);
                             focus_once(ui.ctx(), "render-as", &resp);
                             ui.end_row();
 
@@ -3172,7 +4038,7 @@ pub fn show_render_as(
                                 "render-format",
                                 &mut state.format,
                                 &RENDER_FORMATS,
-                                235.0,
+                                field_w,
                             ) {
                                 state.description =
                                     render_format_description(&state.format).to_string();
@@ -3192,15 +4058,16 @@ pub fn show_render_as(
                                     "48,000 Hz, 24 Bit, Stereo",
                                     "96,000 Hz, 24 Bit, Stereo",
                                 ],
-                                235.0,
+                                field_w,
                             );
                             ui.end_row();
 
                             ui.label("Description:");
                             ui.add(
                                 egui::TextEdit::multiline(&mut state.description)
-                                    .desired_width(235.0)
+                                    .desired_width(field_w)
                                     .desired_rows(2)
+                                    .char_limit(8192)
                                     .background_color(field()),
                             );
                             ui.end_row();
@@ -3227,7 +4094,7 @@ pub fn show_render_as(
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    let can_save = !state.filename.trim().is_empty();
+                    let can_save = state.filename_valid();
                     if dialog_button_enabled(ui, can_save, "Save").clicked() {
                         action = Some(RenderAction::Save);
                     }
@@ -3260,9 +4127,15 @@ pub fn show_render_as(
             });
         },
     );
+    if action.is_none() && !*open {
+        // Title-bar X is Cancel, and must not leave the
+        // focus-once flag armed (the next opening would not
+        // focus the file name field).
+        action = Some(RenderAction::Cancel);
+    }
     if action.is_none() && esc_pressed(ctx) {
         action = Some(RenderAction::Cancel);
-    } else if action.is_none() && enter_pressed(ctx) && !state.filename.trim().is_empty() {
+    } else if action.is_none() && enter_pressed(ctx) && state.filename_valid() {
         action = Some(RenderAction::Save);
     }
     if action.is_some() {
@@ -3275,6 +4148,9 @@ pub fn show_render_as(
 /// `M/D/YYYY` for a Unix timestamp, for the Render As file list's
 /// Date modified column (no date crate in the manifest).
 fn format_modified_date(secs: u64) -> String {
+    // Clamp absurd timestamps (year 9999) before the civil-date
+    // arithmetic so no intermediate can overflow.
+    let secs = secs.min(253_402_300_799);
     let days = (secs / 86_400) as i64;
     // Civil-from-days (Howard Hinnant's algorithm).
     let z = days + 719_468;
@@ -3458,10 +4334,30 @@ pub struct RecordPlan {
 /// Expand a take naming template: `{track}`, `{project}` and `{n}`
 /// are substituted; unknown placeholders are left as-is.
 pub fn expand_take_template(template: &str, track: &str, project: &str, n: u32) -> String {
-    template
-        .replace("{track}", track)
-        .replace("{project}", project)
-        .replace("{n}", &n.to_string())
+    // Single pass: substituted values are never re-scanned, so a
+    // track literally named "{n}" stays "{n}" instead of being
+    // expanded by a later replace.
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        if let Some(stripped) = tail.strip_prefix("{track}") {
+            out.push_str(track);
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("{project}") {
+            out.push_str(project);
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("{n}") {
+            out.push_str(&n.to_string());
+            rest = stripped;
+        } else {
+            out.push('{');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Parse a measure.beat.tick position ("5.1.000", ticks are
@@ -3469,29 +4365,50 @@ pub fn expand_take_template(template: &str, track: &str, project: &str, n: u32) 
 /// 1-based. A bare number is taken as a beat count.
 pub fn parse_position_beats(position: &str, beats_per_measure: f64) -> Result<f64, String> {
     let text = position.trim();
-    if text.is_empty() {
-        return Err("position is empty".to_string());
+    if text.is_empty() || text.chars().count() > 32 {
+        return Err("position is empty or too long".to_string());
     }
+    let beats_per_measure = if beats_per_measure.is_finite() {
+        beats_per_measure.clamp(1.0, 32.0)
+    } else {
+        4.0
+    };
     let parts: Vec<&str> = text.split('.').collect();
     match parts.len() {
         // Bare beat count, integer or decimal ("12", "12.5").
-        1 | 2 => text
-            .parse::<f64>()
-            .map_err(|_| format!("invalid position {position:?}")),
-        3 => {
-            let measure: f64 = parts[0]
+        // "inf" / "NaN" / "1e999" parse as f64, so finiteness and
+        // range are checked explicitly: a NaN start beat used to
+        // sail through plan validation.
+        1 | 2 => {
+            let beats: f64 = text
                 .parse()
-                .map_err(|_| format!("invalid measure in {position:?}"))?;
-            let beat: f64 = parts[1]
-                .parse()
-                .map_err(|_| format!("invalid beat in {position:?}"))?;
-            let ticks: f64 = parts[2]
-                .parse()
-                .map_err(|_| format!("invalid ticks in {position:?}"))?;
-            if measure < 1.0 || beat < 1.0 || !(0.0..1000.0).contains(&ticks) {
+                .map_err(|_| format!("invalid position {position:?}"))?;
+            if !beats.is_finite() || !(0.0..=10_000_000.0).contains(&beats) {
                 return Err(format!("position {position:?} is out of range"));
             }
-            Ok((measure - 1.0) * beats_per_measure.max(1.0) + (beat - 1.0) + ticks / 1000.0)
+            Ok(beats)
+        }
+        3 => {
+            let measure: i64 = parts[0]
+                .parse()
+                .map_err(|_| format!("invalid measure in {position:?}"))?;
+            let beat: i64 = parts[1]
+                .parse()
+                .map_err(|_| format!("invalid beat in {position:?}"))?;
+            let ticks: i64 = parts[2]
+                .parse()
+                .map_err(|_| format!("invalid ticks in {position:?}"))?;
+            if !(1..=1_000_000).contains(&measure)
+                || !(1..=64).contains(&beat)
+                || !(0..1000).contains(&ticks)
+            {
+                return Err(format!("position {position:?} is out of range"));
+            }
+            Ok(
+                (measure - 1) as f64 * beats_per_measure
+                    + (beat - 1) as f64
+                    + ticks as f64 / 1000.0,
+            )
         }
         _ => Err(format!(
             "position {position:?} should look like measure.beat.tick"
@@ -3501,16 +4418,39 @@ pub fn parse_position_beats(position: &str, beats_per_measure: f64) -> Result<f6
 
 /// Format timeline beats as a measure.beat.tick position string.
 pub fn format_position_beats(beats: f64, beats_per_measure: f64) -> String {
-    let bpm = beats_per_measure.max(1.0);
-    let beats = beats.max(0.0);
+    let bpm = if beats_per_measure.is_finite() {
+        beats_per_measure.clamp(1.0, 32.0)
+    } else {
+        4.0
+    };
+    // inf / huge beats used to saturate `as i64` and then panic
+    // on `+ 1` in debug builds.
+    let beats = if beats.is_finite() {
+        beats.clamp(0.0, 1.0e12)
+    } else if beats == f64::INFINITY {
+        1.0e12
+    } else {
+        0.0
+    };
     let measure = (beats / bpm).floor();
     let within = beats - measure * bpm;
-    let beat = within.floor();
-    let ticks = ((within - beat) * 1000.0).round() as i64;
+    let mut beat = within.floor();
+    let mut ticks = ((within - beat) * 1000.0).round() as i64;
+    let mut measure = measure as i64;
     if ticks >= 1000 {
-        return format_position_beats(beats + 0.001, beats_per_measure);
+        ticks -= 1000;
+        beat += 1.0;
+        if beat >= bpm {
+            beat = 0.0;
+            measure = measure.saturating_add(1);
+        }
     }
-    format!("{}.{}.{:03}", measure as i64 + 1, beat as i64 + 1, ticks)
+    format!(
+        "{}.{}.{:03}",
+        measure.saturating_add(1),
+        beat as i64 + 1,
+        ticks
+    )
 }
 
 impl RecordState {
@@ -3542,17 +4482,43 @@ impl RecordState {
         if file_name.contains(['/', '\\']) {
             return Err("take file name must not contain a path separator".to_string());
         }
+        if file_name == "." || file_name == ".." || file_name.chars().count() > 200 {
+            return Err("take file name is not a plain file name".to_string());
+        }
+        if file_name.chars().any(|c| c.is_control()) {
+            return Err("take file name contains control characters".to_string());
+        }
+        if self.take_number == 0 || self.take_number > 9999 {
+            return Err("take number is out of range".to_string());
+        }
+        if self.count_in_bars > 64 {
+            return Err("count-in is out of range".to_string());
+        }
+        if ![22_050, 44_100, 48_000, 88_200, 96_000, 192_000].contains(&self.sample_rate) {
+            return Err("sample rate is not supported".to_string());
+        }
+        if ![16, 24, 32].contains(&self.bit_depth) {
+            return Err("bit depth is not supported".to_string());
+        }
+        if !["stereo", "left", "right", "mono"].contains(&self.input_channel.as_str()) {
+            return Err("input channel is not supported".to_string());
+        }
         let start_beat = if self.from_start {
             0.0
         } else {
             parse_position_beats(&self.position, beats_per_measure)?
         };
         let punch = if self.punch_enabled {
+            // NaN comparisons are all false, so a NaN punch region
+            // used to pass both checks below.
+            if !self.punch_in_beat.is_finite() || !self.punch_out_beat.is_finite() {
+                return Err("punch beats must be finite".to_string());
+            }
             if self.punch_out_beat <= self.punch_in_beat {
                 return Err("punch-out beat must be after punch-in beat".to_string());
             }
-            if self.punch_in_beat < 0.0 {
-                return Err("punch-in beat must not be negative".to_string());
+            if self.punch_in_beat < 0.0 || self.punch_out_beat > 10_000_000.0 {
+                return Err("punch beats are out of range".to_string());
             }
             Some((self.punch_in_beat, self.punch_out_beat))
         } else {
@@ -3570,7 +4536,12 @@ impl RecordState {
             sample_rate: self.sample_rate,
             bit_depth: self.bit_depth,
             start_beat,
-            count_in_beats: self.count_in_bars as f64 * beats_per_measure.max(1.0),
+            count_in_beats: self.count_in_bars as f64
+                * if beats_per_measure.is_finite() {
+                    beats_per_measure.clamp(1.0, 32.0)
+                } else {
+                    4.0
+                },
             punch,
             beatmapped: self.beatmapped,
             monitor: self.monitor,
@@ -3606,7 +4577,13 @@ fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f3
                 Color32::from_gray(96)
             },
         );
-        let level = level.clamp(0.0, 1.0);
+        // NaN.clamp is NaN, and `frac > NaN` is false for every
+        // segment: a NaN level lit the whole meter red.
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let segments = 28;
         for seg in 0..segments {
             let frac = (seg + 1) as f32 / segments as f32;
@@ -3631,7 +4608,11 @@ fn record_meter(ui: &mut Ui, level_l: f32, level_r: f32, peak_l: f32, peak_r: f3
                 colour,
             );
         }
-        let peak = peak.clamp(0.0, 1.0);
+        let peak = if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if peak > 0.0 {
             let y = bar.bottom() - bar.height() * peak;
             painter.line_segment(
@@ -3683,10 +4664,36 @@ pub fn show_record_full(
     lists: &RecordLists<'_>,
 ) -> Option<RecordAction> {
     if !*open {
+        clear_focus_once(ctx, "record");
         return None;
     }
-    state.level = lists.level_l.clamp(0.0, 1.0);
-    state.level_r = lists.level_r.clamp(0.0, 1.0);
+    if ![22_050, 44_100, 48_000, 88_200, 96_000, 192_000].contains(&state.sample_rate) {
+        state.sample_rate = 44_100;
+    }
+    if ![16, 24, 32].contains(&state.bit_depth) {
+        state.bit_depth = 16;
+    }
+    if !["stereo", "left", "right", "mono"].contains(&state.input_channel.as_str()) {
+        state.input_channel = "stereo".to_string();
+    }
+    state.take_number = state.take_number.clamp(1, 999);
+    state.count_in_bars = state.count_in_bars.min(16);
+    for beat in [&mut state.punch_in_beat, &mut state.punch_out_beat] {
+        if !beat.is_finite() {
+            *beat = 0.0;
+        }
+    }
+    let sane_level = |level: f32| {
+        if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    state.level = sane_level(lists.level_l);
+    state.level_r = sane_level(lists.level_r);
+    state.peak_l = sane_level(state.peak_l);
+    state.peak_r = sane_level(state.peak_r);
     state.peak_l = (state.peak_l * 0.98).max(state.level);
     state.peak_r = (state.peak_r * 0.98).max(state.level_r);
     let mut action = None;
@@ -3700,11 +4707,19 @@ pub fn show_record_full(
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+        if ui.available_width() < 420.0 {
+            // Long checkbox/error labels must not force the
+            // window wider than a tiny screen.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        }
+        // Centre column shrinks in a narrow window so the
+        // Start/Cancel column stays on-screen.
+        let content_w = (ui.available_width() - 145.0).clamp(120.0, 362.0);
         ui.horizontal_top(|ui| {
             record_meter(ui, state.level, state.level_r, state.peak_l, state.peak_r);
             ui.add_space(6.0);
             ui.vertical(|ui| {
-                ui.set_min_width(362.0);
+                ui.set_width(content_w);
                 ui.add_enabled_ui(!state.recording, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Record type:");
@@ -3719,7 +4734,7 @@ pub fn show_record_full(
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("File name:");
-                            let name_resp = text_field(ui, &mut state.filename, 272.0);
+                            let name_resp = text_field(ui, &mut state.filename, (content_w - 90.0).clamp(60.0, 272.0));
                             focus_once(ui.ctx(), "record", &name_resp);
                             if name_resp.changed() {
                                 // An edited name wins over the take template.
@@ -3755,6 +4770,7 @@ pub fn show_record_full(
                             !state.from_start,
                             egui::TextEdit::singleline(&mut state.position)
                                 .desired_width(75.0)
+                                .char_limit(32)
                                 .min_size(egui::vec2(75.0, 21.0))
                                 .background_color(field()),
                         );
@@ -3777,7 +4793,7 @@ pub fn show_record_full(
                                 &mut state.device,
                                 lists.midi_inputs,
                                 NO_DEVICE,
-                                272.0,
+                                (content_w - 110.0).clamp(60.0, 272.0),
                             );
                         } else {
                             combo_device(
@@ -3786,7 +4802,7 @@ pub fn show_record_full(
                                 &mut state.device,
                                 lists.input_devices,
                                 NO_DEVICE,
-                                272.0,
+                                (content_w - 110.0).clamp(60.0, 272.0),
                             );
                         }
                     });
@@ -3853,7 +4869,7 @@ pub fn show_record_full(
         let mut change_open = ui
             .ctx()
             .data(|d| d.get_temp::<bool>(change_id).unwrap_or(false));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!state.recording, |ui| {
                 ui.checkbox(&mut state.monitor, "Monitor");
             });
@@ -3938,6 +4954,14 @@ pub fn show_record_full(
         }
             });
     });
+    if action.is_none() && !*open {
+        // Title-bar X is Cancel: without this, `recording` stayed
+        // true and the next opening showed Stop with the setup
+        // fields disabled although no take was running.
+        state.recording = false;
+        action = Some(RecordAction::Cancel);
+        close = true;
+    }
     if action.is_none() && esc_pressed(ctx) {
         state.recording = false;
         action = Some(RecordAction::Cancel);
@@ -4046,6 +5070,14 @@ pub fn show_tempo_key(
 ) -> Option<()> {
     if !*open {
         return None;
+    }
+    state.key_root = state.key_root.rem_euclid(12);
+    if !state.tempo_bpm.is_finite() {
+        state.tempo_bpm = 120.0;
+    }
+    state.num = state.num.clamp(1, 32);
+    if ![1, 2, 4, 8, 16, 32].contains(&state.den) {
+        state.den = 4;
     }
     let mut confirmed = false;
     let mut close = false;
@@ -4245,6 +5277,7 @@ pub fn show_event_list(
     playing: bool,
 ) -> Vec<EventListAction> {
     style_dialog_ui(ui);
+    let input_guard = capture_body_input_guard(ui.ctx());
     let mut actions = Vec::new();
     if let Some(act) = dialog_title_bar(ui, title, false) {
         if act == DialogTitleAction::Close {
@@ -4253,10 +5286,12 @@ pub fn show_event_list(
     }
     // Grey banner strip (reference: product banner left, About right).
     let banner_h = 20.0;
-    let (banner, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), banner_h),
-        egui::Sense::hover(),
-    );
+    let banner_w = if ui.available_width().is_finite() {
+        ui.available_width().max(0.0)
+    } else {
+        0.0
+    };
+    let (banner, _) = ui.allocate_exact_size(egui::vec2(banner_w, banner_h), egui::Sense::hover());
     let painter = ui.painter_at(banner);
     painter.rect_filled(banner, CornerRadius::ZERO, remap(Color32::from_gray(0x8A)));
     painter.text(
@@ -4267,8 +5302,11 @@ pub fn show_event_list(
         Color32::WHITE,
     );
     let about_rect = egui::Rect::from_min_size(
-        egui::pos2(banner.right() - 52.0, banner.top() + 2.0),
-        egui::vec2(50.0, 16.0),
+        egui::pos2(
+            (banner.right() - 52.0).max(banner.left()),
+            banner.top() + 2.0,
+        ),
+        egui::vec2(50.0_f32.min(banner_w), 16.0),
     );
     let about = ui
         .interact(
@@ -4295,6 +5333,11 @@ pub fn show_event_list(
     // Track filter + position + toolbar row.
     let filter_id = egui::Id::new("event-list-track-filter");
     let mut filter: i32 = ui.ctx().data(|d| d.get_temp(filter_id).unwrap_or(-1));
+    if filter >= track_names.len() as i32 {
+        // Stale filter from a project with more tracks: the combo
+        // read "All Tracks" while the grid hid every track row.
+        filter = -1;
+    }
     ui.horizontal(|ui| {
         ui.label("Track:");
         let selected = if filter < 0 {
@@ -4346,6 +5389,9 @@ pub fn show_event_list(
         .collect();
     let selected_id = egui::Id::new("event-list-selected-row");
     let mut selected: Option<usize> = ui.ctx().data(|d| d.get_temp(selected_id).unwrap_or(None));
+    if selected.is_some_and(|index| index >= visible.len()) {
+        selected = None;
+    }
     let grid_w = ui.available_width();
     sunken_field(ui, |ui| {
         ui.set_min_size(egui::vec2((grid_w - 10.0).max(200.0), grid_h));
@@ -4382,26 +5428,29 @@ pub fn show_event_list(
                 );
             }
         });
+        // Virtualised rows: a project with tens of thousands of
+        // events must not lay out every row every frame.
         egui::ScrollArea::vertical()
             .id_salt("event-list-rows")
             .auto_shrink([false, false])
-            .max_height(grid_h - 20.0)
-            .show(ui, |ui| {
+            .max_height((grid_h - 20.0).max(30.0))
+            .show_rows(ui, 16.0, visible.len(), |ui, range| {
                 if visible.is_empty() {
                     ui.weak("No events. Paint events or add MIDI notes to see them here.");
                 }
-                for (vi, row) in visible.iter().enumerate() {
+                for vi in range {
+                    let row = visible[vi];
                     let colour = event_row_colour(row.kind);
                     let cells = [
                         row.track.to_string(),
-                        row.hmsf.clone(),
-                        row.mbt.clone(),
-                        row.channel.clone(),
-                        row.message.clone(),
-                        row.data[0].clone(),
-                        row.data[1].clone(),
-                        row.data[2].clone(),
-                        row.data[3].clone(),
+                        combo_display(&row.hmsf),
+                        combo_display(&row.mbt),
+                        combo_display(&row.channel),
+                        combo_display(&row.message),
+                        combo_display(&row.data[0]),
+                        combo_display(&row.data[1]),
+                        combo_display(&row.data[2]),
+                        combo_display(&row.data[3]),
                     ];
                     let mut row_clicked = false;
                     ui.horizontal(|ui| {
@@ -4422,7 +5471,6 @@ pub fn show_event_list(
                                 [rect.right_top(), rect.right_bottom()],
                                 Stroke::new(1.0_f32, remap(Color32::from_gray(0xD8))),
                             );
-                            // Clip long cell text to its column.
                             let clip = painter.with_clip_rect(rect);
                             clip.text(
                                 egui::pos2(rect.left() + 4.0, rect.center().y),
@@ -4439,7 +5487,11 @@ pub fn show_event_list(
                     if row_clicked {
                         selected = Some(vi);
                         actions.push(EventListAction::RowClicked {
-                            beat: row.beat,
+                            beat: if row.beat.is_finite() {
+                                row.beat.max(0.0)
+                            } else {
+                                0.0
+                            },
                             select: row.select,
                             track: row.track,
                         });
@@ -4492,11 +5544,18 @@ pub fn show_event_list(
             if start_resp.changed() || end_resp.changed() {
                 edited = true;
             }
-            if edited && end > start {
+            if edited && start.is_finite() && end.is_finite() {
+                // Never silently drop the edit: an end dragged
+                // before the start clamps to a minimum loop.
+                let start = start.max(0.0);
+                let end = end.max(start + 0.0625);
                 actions.push(EventListAction::LoopEdited(start, end));
             }
         });
     });
+    if esc_pressed_guarded(ui.ctx(), input_guard) {
+        actions.push(EventListAction::Close);
+    }
     actions
 }
 
@@ -4554,6 +5613,11 @@ pub fn show_project_properties(
     outputs: &[String],
 ) -> Vec<ProjectPropsAction> {
     style_dialog_ui(ui);
+    let input_guard = capture_body_input_guard(ui.ctx());
+    *tab = (*tab).min(1);
+    if !fields.latency_ms.is_finite() {
+        *fields.latency_ms = 0.0;
+    }
     let mut actions = Vec::new();
     match dialog_title_bar(ui, "Project Properties", true) {
         Some(DialogTitleAction::Help) => actions.push(ProjectPropsAction::Help),
@@ -4585,6 +5649,7 @@ pub fn show_project_properties(
                         egui::TextEdit::multiline(fields.comments)
                             .desired_width(field_w)
                             .desired_rows(9)
+                            .char_limit(65_536)
                             .background_color(field()),
                     );
                     ui.end_row();
@@ -4778,6 +5843,11 @@ pub fn show_project_properties(
     if apply {
         actions.push(ProjectPropsAction::Apply);
     }
+    if actions.is_empty() && esc_pressed_guarded(ui.ctx(), input_guard) {
+        actions.push(ProjectPropsAction::Cancel);
+    } else if actions.is_empty() && enter_pressed_guarded(ui.ctx(), input_guard) {
+        actions.push(ProjectPropsAction::Ok);
+    }
     actions
 }
 
@@ -4787,7 +5857,7 @@ fn device_combo(ui: &mut Ui, id: &str, value: &mut String, names: &[String]) {
     let selected = if value.is_empty() {
         "System default".to_string()
     } else {
-        value.clone()
+        combo_display(value)
     };
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
@@ -4824,6 +5894,8 @@ pub enum AboutAction {
 /// bottom right. Alkali branding throughout; no reference artwork.
 pub fn show_about(ui: &mut Ui, tab: &mut usize, info: &AboutInfo) -> Vec<AboutAction> {
     style_dialog_ui(ui);
+    let input_guard = capture_body_input_guard(ui.ctx());
+    *tab = (*tab).min(2);
     let mut actions = Vec::new();
     if let Some(DialogTitleAction::Close) = dialog_title_bar(ui, "About Alkali", false) {
         actions.push(AboutAction::Close);
@@ -4864,9 +5936,9 @@ pub fn show_about(ui: &mut Ui, tab: &mut usize, info: &AboutInfo) -> Vec<AboutAc
                     .num_columns(2)
                     .spacing([10.0, 4.0])
                     .show(ui, |ui| {
-                        for (label, value) in &info.computer {
-                            ui.label(format!("{label}:"));
-                            ui.label(value);
+                        for (label, value) in info.computer.iter().take(100) {
+                            ui.label(format!("{}:", combo_display(label)));
+                            ui.add(egui::Label::new(combo_display(value)).truncate());
                             ui.end_row();
                         }
                     });
@@ -4897,6 +5969,11 @@ pub fn show_about(ui: &mut Ui, tab: &mut usize, info: &AboutInfo) -> Vec<AboutAc
     if ok {
         actions.push(AboutAction::Ok);
     }
+    if actions.is_empty() && esc_pressed_guarded(ui.ctx(), input_guard) {
+        actions.push(AboutAction::Close);
+    } else if actions.is_empty() && enter_pressed_guarded(ui.ctx(), input_guard) {
+        actions.push(AboutAction::Ok);
+    }
     actions
 }
 
@@ -4907,6 +5984,51 @@ pub fn show_about(ui: &mut Ui, tab: &mut usize, info: &AboutInfo) -> Vec<AboutAc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_window_geometry_clamps_to_tiny_screen() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        // About / Project / Event List desired geometry at
+        // 320x240: size and min fit the screen, position starts
+        // on screen with the whole window visible.
+        for (desired, min, pos) in [
+            ([454.0, 400.0], [454.0, 400.0], [680.0, 220.0]),
+            ([430.0, 470.0], [430.0, 470.0], [620.0, 180.0]),
+            ([1060.0, 600.0], [760.0, 360.0], [300.0, 80.0]),
+        ] {
+            let (size, min, pos) = clamped_window_geometry(screen, desired, min, pos);
+            assert!(size[0] <= 312.0 && size[1] <= 232.0, "{size:?}");
+            assert!(
+                min[0] <= size[0] && min[1] <= size[1],
+                "{min:?} vs {size:?}"
+            );
+            assert!(
+                pos[0] >= 4.0 && pos[0] + size[0] <= 316.0,
+                "{pos:?} {size:?}"
+            );
+            assert!(
+                pos[1] >= 4.0 && pos[1] + size[1] <= 236.0,
+                "{pos:?} {size:?}"
+            );
+        }
+        // Normal screen: geometry passes through unchanged.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let (size, min, pos) =
+            clamped_window_geometry(screen, [454.0, 400.0], [454.0, 400.0], [680.0, 220.0]);
+        assert_eq!(
+            (size, min, pos),
+            ([454.0, 400.0], [454.0, 400.0], [680.0, 220.0])
+        );
+        // Corrupt geometry cannot produce NaN/off-screen output.
+        let (size, _, pos) = clamped_window_geometry(
+            screen,
+            [f32::NAN, -5.0],
+            [f32::INFINITY, 0.0],
+            [f32::NAN, 1e9],
+        );
+        assert!(size.iter().all(|v| v.is_finite() && *v >= 24.0));
+        assert!(pos.iter().all(|v| v.is_finite()));
+    }
 
     #[test]
     fn ogg_format_is_named_opus_not_ogg() {
@@ -4942,6 +6064,7 @@ mod tests {
             multimedia_keyboard: false,
             prompt_region_marker_names: true,
             large_render_64bit: true,
+            decoded_audio_limit_gb: 8,
             recent_enabled: false,
             recent_projects: 9,
             temp_folder: "/tmp/alkali-temp".to_string(),
@@ -5090,6 +6213,7 @@ mod tests {
         assert_eq!(fx.playback_device.as_deref(), Some("USB Interface"));
         assert_eq!(fx.record_device.as_deref(), Some("Mic In"));
         assert_eq!(fx.latency_offset_ms, -12.5);
+        assert_eq!(fx.decoded_audio_limit_gb, 8);
         assert_eq!(fx.quick_fade_samples, None);
         assert_eq!(fx.midi_input_channel, Some(3));
         assert_eq!(
@@ -5121,6 +6245,7 @@ mod tests {
         assert_eq!(d.recent_limit, Some(6));
         assert_eq!(d.playback_device, None);
         assert_eq!(d.latency_offset_ms, 0.0);
+        assert_eq!(d.decoded_audio_limit_gb, 2);
         assert_eq!(d.quick_fade_samples, Some(441));
         assert_eq!(d.midi_input_channel, None);
         assert_eq!(d.sync.generate_timecode_device, None);
@@ -5292,5 +6417,211 @@ mod tests {
         let mut changed = baseline.clone();
         changed.autosave = !changed.autosave;
         assert!(state.is_dirty_vs(&changed));
+    }
+    #[test]
+    fn adversarial_prefs_corrupt_json_keeps_good_fields() {
+        // One bad field must not discard the rest.
+        let p = PrefsState::from_json(
+            r#"{
+                "autosave": false,
+                "autosave_minutes": -5,
+                "buffer_seconds": "loud",
+                "sample_rate": 48000,
+                "editing_apps": ["only-one"],
+                "envelope_colors": [[1,2],[3,4,5],[6,7,8]],
+                "disabled_instruments": ["Keep", 42, null, "Also"],
+                "theme_mode": 7,
+                "midi_input_channel": 99999999999999999999,
+                "unknown_future_field": {"nested": true}
+            }"#,
+        )
+        .unwrap();
+        assert!(!p.autosave, "good bool kept");
+        assert_eq!(p.autosave_minutes, 5, "negative u32 defaults");
+        assert_eq!(p.buffer_seconds, PrefsState::default().buffer_seconds);
+        assert_eq!(p.sample_rate, 48_000, "good number kept");
+        assert_eq!(p.editing_apps, ["", "", ""], "wrong-length array defaults");
+        assert_eq!(p.envelope_colors, ENVELOPE_DEFAULT_COLORS);
+        assert_eq!(p.disabled_instruments, vec!["Also", "Keep"]);
+        assert_eq!(p.theme_mode, "light");
+        assert_eq!(p.midi_input_channel, -1);
+        // Non-object JSON yields defaults, not an error that would
+        // take the whole settings file down with it.
+        for text in ["[]", "null", "42", "\"prefs\"", "true"] {
+            assert_eq!(
+                PrefsState::from_json(text).unwrap(),
+                PrefsState::default(),
+                "{text}"
+            );
+        }
+        // Syntax errors still error; absurd size still errors.
+        assert!(PrefsState::from_json("{not json").is_err());
+        assert!(PrefsState::from_json(&" ".repeat(4_000_001)).is_err());
+        // Extreme-but-valid numbers clamp in normalize.
+        let p = PrefsState::from_json(
+            r#"{"autosave_minutes": 4294967295, "buffer_seconds": 1e30,
+                "tempo_min_bpm": -1e30, "preview_loop_repeats": 0}"#,
+        )
+        .unwrap();
+        assert_eq!(p.autosave_minutes, 120);
+        assert_eq!(p.buffer_seconds, 2.0);
+        assert_eq!(p.tempo_min_bpm, 40.0);
+        assert_eq!(p.preview_loop_repeats, 1);
+    }
+
+    #[test]
+    fn adversarial_prefs_nonfinite_never_panics() {
+        let mut p = PrefsState {
+            buffer_seconds: f32::NAN,
+            latency_offset_ms: f32::INFINITY,
+            loop_min_seconds: f32::NAN,
+            loop_max_seconds: f32::NEG_INFINITY,
+            tempo_min_bpm: f32::NAN,
+            tempo_max_bpm: f32::NAN,
+            midi_input_channel: 256,
+            sync_generate_frame_rate: "inf".to_string(),
+            sync_trigger_frame_rate: "NaN".to_string(),
+            ..PrefsState::default()
+        };
+        // Helpers are safe even before normalize.
+        assert!(p.clamp_tempo(f32::NAN).is_finite());
+        assert!(p.clamp_tempo(f32::INFINITY).is_finite());
+        assert_eq!(p.classify_import(f32::NAN), ImportKind::OneShot);
+        assert_eq!(p.classify_import(f32::INFINITY), ImportKind::Beatmapped);
+        assert_eq!(p.grid_beats(f32::NAN), 1.0);
+        let mut measures = p.clone();
+        measures.grid = "Measures".to_string();
+        assert_eq!(measures.grid_beats(f32::INFINITY), 4.0);
+        assert!(p
+            .preview_plan("loop", f64::NAN, f64::NAN, f64::NAN)
+            .max_seconds
+            .is_finite());
+        assert!(p
+            .preview_plan("beatmapped", 60.0, f64::INFINITY, f64::NAN)
+            .max_seconds
+            .is_finite());
+        assert!(p.streaming_ring_frames() >= 1);
+        let fx = p.effects();
+        assert!(fx.buffer_seconds.is_finite());
+        assert!(fx.tempo_min_bpm.is_finite() && fx.tempo_max_bpm.is_finite());
+        assert_eq!(
+            fx.midi_input_channel,
+            Some(15),
+            "256 clamps, never truncates to 0"
+        );
+        assert_eq!(fx.sync.generate_frame_rate, 25.0);
+        assert_eq!(fx.sync.trigger_frame_rate, 25.0);
+        p.normalize();
+        assert!(p.buffer_seconds.is_finite());
+        assert!(p.tempo_min_bpm <= p.tempo_max_bpm);
+        // Inverted tempo range (dragged in the dialog) is safe.
+        p.tempo_min_bpm = 300.0;
+        p.tempo_max_bpm = 40.0;
+        assert_eq!(p.clamp_tempo(120.0), 120.0);
+        // Hand-edited theme spelling canonicalises.
+        p.theme_mode = " Dark ".to_string();
+        p.theme_light = false;
+        p.normalize();
+        assert_eq!(p.theme_mode, "dark");
+        p.set_theme_mode(" AUTO ");
+        assert_eq!(p.theme_mode, "auto");
+    }
+
+    #[test]
+    fn adversarial_record_position_and_plan() {
+        for bad in [
+            "",
+            " ",
+            "inf",
+            "-inf",
+            "NaN",
+            "1e999",
+            "-5",
+            "0.1.000",
+            "1.0.000",
+            "1.1.1000",
+            "1.1.-1",
+            "1.5.1.000",
+            "999999999.1.000",
+            "a.b.c",
+            "1..1",
+            "1.1.000.0",
+            "12,5",
+        ] {
+            assert!(
+                parse_position_beats(bad, 4.0).is_err(),
+                "position {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(parse_position_beats("1.1.000", f64::NAN).unwrap(), 0.0);
+        assert_eq!(parse_position_beats("2.1.000", f64::INFINITY).unwrap(), 4.0);
+        // Formatting never panics, however absurd the input.
+        for beats in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e30, 0.0] {
+            let text = format_position_beats(beats, 4.0);
+            assert!(text.split('.').count() == 3, "{beats} -> {text}");
+        }
+        assert_eq!(format_position_beats(3.9999, 4.0), "2.1.000");
+        assert_eq!(format_position_beats(6.5, f64::NAN), "2.3.500");
+
+        let base = RecordState::default();
+        for mutate in [
+            (|s: &mut RecordState| s.position = "NaN".into()) as fn(&mut RecordState),
+            |s: &mut RecordState| s.position = "inf".into(),
+            |s: &mut RecordState| {
+                s.punch_enabled = true;
+                s.punch_in_beat = f64::NAN;
+                s.punch_out_beat = 8.0;
+            },
+            |s: &mut RecordState| {
+                s.punch_enabled = true;
+                s.punch_in_beat = 0.0;
+                s.punch_out_beat = f64::INFINITY;
+            },
+            |s: &mut RecordState| s.take_template = "..".into(),
+            |s: &mut RecordState| s.take_template = ".".into(),
+            |s: &mut RecordState| s.sample_rate = 0,
+            |s: &mut RecordState| s.bit_depth = 8,
+            |s: &mut RecordState| s.input_channel = "surround".into(),
+            |s: &mut RecordState| s.take_number = 0,
+            |s: &mut RecordState| s.count_in_bars = u32::MAX,
+        ] {
+            let mut state = base.clone();
+            mutate(&mut state);
+            assert!(state.plan(4.0, "Song").is_err(), "{state:?}");
+        }
+        // Template substitution is single-pass.
+        assert_eq!(
+            expand_take_template("{track} {n}", "{n}", "{track}", 3),
+            "{n} 3"
+        );
+        assert_eq!(expand_take_template("{{n}}", "t", "p", 2), "{2}");
+        assert_eq!(expand_take_template("{unknown}", "t", "p", 2), "{unknown}");
+    }
+
+    #[test]
+    fn adversarial_render_filename_validation() {
+        let mut r = RenderAsState::default();
+        for bad in [
+            "", "  ", ".", "..", "../evil", "a/b", "a\\b", "/abs", ".wav", "name.", "CON",
+            "con.wav", "lpt1", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\u{0}b",
+        ] {
+            r.filename = bad.to_string();
+            assert!(!r.filename_valid(), "{bad:?} must be invalid");
+            let out = r.file_name_with_extension();
+            assert!(
+                !out.contains(['/', '\\']) && !out.starts_with('.'),
+                "{bad:?} -> {out:?} must stay a plain file name"
+            );
+        }
+        for good in ["mix", "mix.wav", "My Song (final)", "take-2_v3", "console"] {
+            r.filename = good.to_string();
+            assert!(r.filename_valid(), "{good:?} must be valid");
+        }
+        r.filename = "../../etc/passwd".to_string();
+        assert_eq!(r.file_name_with_extension(), "passwd.wav");
+        r.filename = String::new();
+        assert_eq!(r.file_name_with_extension(), "Untitled.wav");
+        r.filename = "x".repeat(201);
+        assert!(!r.filename_valid());
     }
 }
