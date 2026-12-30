@@ -1008,21 +1008,18 @@ mod tests {
 
     #[test]
     fn detect_editors_scans_path() {
-        let path_var = std::env::join_paths(["/usr/bin", "/opt/tools"])
+        // Absolute directories on every platform: Windows rejects
+        // Unix-style `/usr/bin` entries as non-absolute.
+        let tools_dir = std::env::temp_dir().join("alkali-path-tools");
+        let bin_dir = std::env::temp_dir().join("alkali-path-bin");
+        let path_var = std::env::join_paths([&bin_dir, &tools_dir])
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let audacity = std::path::Path::new("/opt/tools")
-            .join("audacity")
-            .to_string_lossy()
-            .into_owned();
-        let vlc = std::path::Path::new("/usr/bin")
-            .join("vlc")
-            .to_string_lossy()
-            .into_owned();
+        let audacity = tools_dir.join("audacity").to_string_lossy().into_owned();
+        let vlc = bin_dir.join("vlc").to_string_lossy().into_owned();
         let found = detect_editors_in_path(&path_var, |p| {
-            p == std::path::Path::new("/opt/tools").join("audacity")
-                || p == std::path::Path::new("/usr/bin").join("vlc")
+            p == tools_dir.join("audacity") || p == bin_dir.join("vlc")
         });
         assert_eq!(
             found,
